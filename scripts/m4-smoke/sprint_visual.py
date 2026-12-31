@@ -10,7 +10,12 @@ Safety guarantees:
 - Refuses to launch when another Okilum process is running (exits 75), so it
   never steals focus from a running Okilum.
 - Skips immediately (exits 0) when the macOS screen is locked or no console
-  WindowServer session is active, so it never delays or blocks installs.
+  WindowServer session is active (including if locked mid-check), so it never
+  delays or blocks installs.
+- Distinguishes tool failures (missing swiftc/helper, missing Screen Recording
+  permission, screencapture/OCR crash) from build failures (app crash, missing
+  window/first frame, valid screenshot lacking expected labels): tool failures
+  log a visible line and let the install proceed; only build failures block.
 """
 from __future__ import annotations
 
@@ -393,6 +398,63 @@ def _write_evidence(
         print(f"Sprint visual check: could not write evidence: {error}", file=sys.stderr)
 
 
+def _write_status(status_file: Optional[Path], status: str, reason: str) -> None:
+    if status_file is None:
+        return
+    try:
+        status_file.parent.mkdir(parents=True, exist_ok=True)
+        status_file.write_text(f"{status}\n{reason}\n", encoding="utf-8")
+    except OSError as error:
+        print(f"Sprint visual check: could not write status file: {error}", file=sys.stderr)
+
+
+def _finish_tool_error(
+    payload: Dict[str, Any],
+    reason: str,
+    *,
+    evidence_dir: Optional[Path],
+    status_file: Optional[Path],
+    screenshot: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    payload["status"] = "TOOL_ERROR"
+    payload["reason"] = reason
+    _write_evidence(evidence_dir, payload, screenshot)
+    _write_status(status_file, "TOOL_ERROR", reason)
+    print(f"Sprint visual check: visual check did not run: {reason}", flush=True)
+    return 0, payload
+
+
+def _finish_skipped(
+    payload: Dict[str, Any],
+    reason: str,
+    *,
+    evidence_dir: Optional[Path],
+    status_file: Optional[Path],
+) -> Tuple[int, Dict[str, Any]]:
+    payload["status"] = "SKIPPED"
+    payload["reason"] = reason
+    _write_evidence(evidence_dir, payload)
+    _write_status(status_file, "SKIPPED", reason)
+    print(f"Sprint visual check: SKIPPED ({reason}); proceeding with install.", flush=True)
+    return 0, payload
+
+
+def _finish_build_failure(
+    payload: Dict[str, Any],
+    reason: str,
+    *,
+    evidence_dir: Optional[Path],
+    status_file: Optional[Path],
+    screenshot: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    payload["status"] = "FAILED"
+    payload["reason"] = reason
+    _write_evidence(evidence_dir, payload, screenshot)
+    _write_status(status_file, "FAILED", reason)
+    print(f"Sprint visual check: FAILED ({reason})", file=sys.stderr)
+    return 1, payload
+
+
 def run_visual_check(
     app: Path,
     build: str,
@@ -400,15 +462,16 @@ def run_visual_check(
     cache_dir: Optional[Path] = None,
     evidence_dir: Optional[Path] = None,
     explicit_helper: Optional[Path] = None,
+    status_file: Optional[Path] = None,
     timeout_s: float = TIMEOUT_S,
     settle_timeout_s: float = SETTLE_TIMEOUT_S,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run the pre-swap visual check against a staged bundle.
 
     Returns `(exit_code, result_dict)`:
-    - `0`: PASS or SKIPPED (screen locked)
+    - `0`: PASS, SKIPPED (screen locked), or TOOL_ERROR (check could not run; install proceeds)
     - `75`: DEFERRED (another Okilum process is running; refuses to steal focus)
-    - `1`: FAIL (crash, timeout, capture failure, missing landmarks)
+    - `1`: FAILED (build failure: app crash, missing window/first frame, or missing landmarks)
     """
     started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     base_result: Dict[str, Any] = {
@@ -421,22 +484,26 @@ def run_visual_check(
 
     helper = ensure_helper(cache_dir=cache_dir, explicit_helper=explicit_helper)
     if helper is None:
-        base_result["reason"] = "Vision OCR helper (vision_ocr.swift) could not be built or found"
-        _write_evidence(evidence_dir, base_result)
-        print(f"Sprint visual check: FAILED ({base_result['reason']})", file=sys.stderr)
-        return 1, base_result
+        return _finish_tool_error(
+            base_result,
+            "Vision OCR helper (vision_ocr.swift) could not be built or found",
+            evidence_dir=evidence_dir,
+            status_file=status_file,
+        )
 
     if is_screen_locked(helper):
-        base_result["status"] = "SKIPPED"
-        base_result["reason"] = "screen locked or no active console session"
-        _write_evidence(evidence_dir, base_result)
-        print("Sprint visual check: SKIPPED (screen locked); proceeding with install.", flush=True)
-        return 0, base_result
+        return _finish_skipped(
+            base_result,
+            "screen locked or no active console session",
+            evidence_dir=evidence_dir,
+            status_file=status_file,
+        )
 
     if other_okilum_running():
         base_result["status"] = "DEFERRED"
         base_result["reason"] = "another Okilum process is running; refusing to steal focus"
         _write_evidence(evidence_dir, base_result)
+        _write_status(status_file, "DEFERRED", base_result["reason"])
         print(
             "Sprint visual check: DEFERRED (another Okilum process is running; refusing to steal focus).",
             flush=True,
@@ -445,17 +512,21 @@ def run_visual_check(
 
     sr_ok = check_screen_recording(helper)
     if sr_ok is False:
-        base_result["reason"] = "Screen Recording permission is not granted for pre-swap visual check"
-        _write_evidence(evidence_dir, base_result)
-        print(f"Sprint visual check: FAILED ({base_result['reason']})", file=sys.stderr)
-        return 1, base_result
+        return _finish_tool_error(
+            base_result,
+            "Screen Recording permission is not granted",
+            evidence_dir=evidence_dir,
+            status_file=status_file,
+        )
 
     executable = app / "Contents/MacOS/okilum"
     if not executable.is_file():
-        base_result["reason"] = f"staged executable missing: {executable}"
-        _write_evidence(evidence_dir, base_result)
-        print(f"Sprint visual check: FAILED ({base_result['reason']})", file=sys.stderr)
-        return 1, base_result
+        return _finish_build_failure(
+            base_result,
+            f"staged executable missing: {executable}",
+            evidence_dir=evidence_dir,
+            status_file=status_file,
+        )
 
     with tempfile.TemporaryDirectory(prefix="okilum-sprint-visual.") as directory:
         root = Path(directory).resolve()
@@ -469,12 +540,12 @@ def run_visual_check(
             first_frame_ready = False
             while time.monotonic() - started < timeout_s:
                 if process.poll() is not None:
-                    base_result["reason"] = (
-                        f"build {build} exited {process.returncode} before first frame"
+                    return _finish_build_failure(
+                        base_result,
+                        f"build {build} exited {process.returncode} before first frame",
+                        evidence_dir=evidence_dir,
+                        status_file=status_file,
                     )
-                    _write_evidence(evidence_dir, base_result)
-                    print(f"Sprint visual check: FAILED ({base_result['reason']})", file=sys.stderr)
-                    return 1, base_result
 
                 if not first_frame_ready and trace_path.exists():
                     try:
@@ -506,13 +577,20 @@ def run_visual_check(
                 time.sleep(0.05)
 
             if not window_info.get("found") or not window_info.get("window_id"):
-                base_result["reason"] = (
+                if is_screen_locked(helper):
+                    return _finish_skipped(
+                        base_result,
+                        "screen locked during visual check",
+                        evidence_dir=evidence_dir,
+                        status_file=status_file,
+                    )
+                return _finish_build_failure(
+                    base_result,
                     f"build {build} had no visible window ({int(MIN_WINDOW_W)}x{int(MIN_WINDOW_H)}+) "
-                    f"after first frame within {timeout_s:g}s"
+                    f"after first frame within {timeout_s:g}s",
+                    evidence_dir=evidence_dir,
+                    status_file=status_file,
                 )
-                _write_evidence(evidence_dir, base_result)
-                print(f"Sprint visual check: FAILED ({base_result['reason']})", file=sys.stderr)
-                return 1, base_result
 
             base_result["window"] = {
                 "window_id": window_info.get("window_id"),
@@ -528,15 +606,18 @@ def run_visual_check(
                 "missing": ["screenshot"],
                 "line_count": 0,
             }
+            last_failure_kind = "tool"
             captured_any = False
             while True:
                 ok_cap, cap_err = capture_window_screenshot(window_id, shot_path)
                 if not ok_cap:
+                    last_failure_kind = "tool"
                     last_verdict = {"ok": False, "reason": cap_err, "missing": ["screenshot"], "line_count": 0}
                 else:
                     captured_any = True
                     ocr_lines = run_vision_ocr(helper, shot_path)
                     if ocr_lines is None:
+                        last_failure_kind = "tool"
                         last_verdict = {
                             "ok": False,
                             "reason": "Vision OCR failed on pre-swap screenshot",
@@ -544,6 +625,7 @@ def run_visual_check(
                             "line_count": 0,
                         }
                     else:
+                        last_failure_kind = "build"
                         last_verdict = validate_visual_ocr(ocr_lines)
                         if last_verdict["ok"]:
                             break
@@ -557,6 +639,7 @@ def run_visual_check(
                 base_result["status"] = "OK"
                 base_result["reason"] = last_verdict["reason"]
                 _write_evidence(evidence_dir, base_result, shot_path if captured_any else None)
+                _write_status(status_file, "OK", last_verdict["reason"])
                 print(
                     f"Sprint visual check: OK (build {build}, {base_result['elapsed_ms']:.0f} ms, "
                     f"{last_verdict['line_count']} OCR lines)",
@@ -564,16 +647,40 @@ def run_visual_check(
                 )
                 return 0, base_result
 
-            base_result["status"] = "FAILED"
-            base_result["reason"] = last_verdict["reason"]
-            _write_evidence(evidence_dir, base_result, shot_path if captured_any else None)
-            print(f"Sprint visual check: FAILED ({last_verdict['reason']})", file=sys.stderr)
-            return 1, base_result
+            # If the screen locked while capturing or reading OCR, do not block install.
+            if is_screen_locked(helper):
+                return _finish_skipped(
+                    base_result,
+                    "screen locked during visual check",
+                    evidence_dir=evidence_dir,
+                    status_file=status_file,
+                )
+
+            if last_failure_kind == "tool":
+                return _finish_tool_error(
+                    base_result,
+                    last_verdict["reason"],
+                    evidence_dir=evidence_dir,
+                    status_file=status_file,
+                    screenshot=shot_path if captured_any else None,
+                )
+
+            return _finish_build_failure(
+                base_result,
+                last_verdict["reason"],
+                evidence_dir=evidence_dir,
+                status_file=status_file,
+                screenshot=shot_path if captured_any else None,
+            )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Pre-swap visual verification for macOS Sprint.")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    prep_cmd = subparsers.add_parser("prepare", help="Precompile and cache the Vision OCR helper.")
+    prep_cmd.add_argument("--cache-dir", type=Path, default=None)
+    prep_cmd.add_argument("--helper", type=Path, default=None)
 
     lock_cmd = subparsers.add_parser("screen-locked", help="Exit 0 if the screen is locked, 1 if unlocked.")
     lock_cmd.add_argument("--cache-dir", type=Path, default=None)
@@ -585,6 +692,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_cmd.add_argument("--cache-dir", type=Path, default=None)
     run_cmd.add_argument("--evidence-dir", type=Path, default=None)
     run_cmd.add_argument("--helper", type=Path, default=None)
+    run_cmd.add_argument("--status-file", type=Path, default=None)
     run_cmd.add_argument("--timeout", type=float, default=TIMEOUT_S)
 
     args = parser.parse_args(argv)
@@ -594,6 +702,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGHUP, _stop)
+
+    if args.command == "prepare":
+        helper = ensure_helper(cache_dir=args.cache_dir, explicit_helper=args.helper)
+        if helper is None:
+            print(
+                "Sprint visual check: visual check did not run: "
+                "Vision OCR helper (vision_ocr.swift) could not be built or found",
+                flush=True,
+            )
+        return 0
 
     if args.command == "screen-locked":
         helper = ensure_helper(cache_dir=args.cache_dir, explicit_helper=args.helper)
@@ -609,6 +727,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cache_dir=args.cache_dir,
             evidence_dir=args.evidence_dir,
             explicit_helper=args.helper,
+            status_file=args.status_file,
             timeout_s=args.timeout,
         )
         return code

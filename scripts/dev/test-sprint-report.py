@@ -3487,7 +3487,7 @@ exec {shlex.quote(sys.executable)} "$@"
 
     # --- Issue #4281: Mac Sprint pre-swap visual verification ---
 
-    def _run_pre_swap_visual_case(self, *, visual_env, probe_script, lease_mock=None):
+    def _run_pre_swap_visual_case(self, *, visual_env, probe_script, lease_mock=None, extra_mocks=None):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory).resolve()
             root = state / 'sprint'
@@ -3496,7 +3496,12 @@ exec {shlex.quote(sys.executable)} "$@"
             probe_calls = state / 'visual-probe-calls'
             lease_calls = state / 'lease-calls'
             visual_probe = state / 'sprint_visual.py'
-            visual_probe.write_text(probe_script.replace('__PROBE_CALLS__', repr(str(probe_calls))))
+            visual_probe.write_text(
+                probe_script
+                .replace('__PROBE_CALLS__', repr(str(probe_calls)))
+                .replace('__STATE__', repr(str(state)))
+                .replace('__APP__', repr(str(app)))
+            )
             mocks = {
                 'ditto': '#!/bin/bash\ncp -R "$1" "$2"\n',
                 'plutil': '#!/bin/bash\nexit 0\n',
@@ -3508,6 +3513,7 @@ exec {shlex.quote(sys.executable)} "$@"
                     'shift\n'
                     'exec "$@"\n'
                 ),
+                **(extra_mocks or {}),
             }
             res = self.run_helpers(
                 state,
@@ -3521,8 +3527,10 @@ exec {shlex.quote(sys.executable)} "$@"
                 'init_swap_paths\n'
                 'stage_next_bundle\n'
                 'visual_rc=0; run_pre_swap_visual_check || visual_rc=$?\n'
-                'if ((visual_rc == 0)); then swap_sprint_bundle; fi\n'
-                'printf "VISUAL_RC=%s INSTALLED=%s\\n" "$visual_rc" "$(cat "$app/Contents/marker")"\n',
+                'recheck_rc=0\n'
+                'if ((visual_rc == 0 && visual_check_ran)); then recheck_before_swap || recheck_rc=$?; fi\n'
+                'if ((visual_rc == 0 && recheck_rc == 0)); then swap_sprint_bundle; fi\n'
+                'printf "VISUAL_RC=%s RECHECK_RC=%s INSTALLED=%s\\n" "$visual_rc" "$recheck_rc" "$(cat "$app/Contents/marker")"\n',
                 env=visual_env,
                 mocks=mocks,
             )
@@ -3538,21 +3546,24 @@ exec {shlex.quote(sys.executable)} "$@"
             probe_script='import sys\nopen(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\nsys.exit(1)\n',
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn('VISUAL_RC=0 INSTALLED=staged-new', res.stdout)
+        self.assertIn('VISUAL_RC=0 RECHECK_RC=0 INSTALLED=staged-new', res.stdout)
         self.assertEqual(calls, '')
         self.assertEqual(leases, '')
 
-    def test_pre_swap_visual_check_blocks_swap_on_failure(self):
+    def test_pre_swap_visual_check_blocks_swap_on_build_failure(self):
         res, calls, leases = self._run_pre_swap_visual_case(
             visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
             probe_script=(
                 'import sys\n'
                 'open(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'if sys.argv[1] == "run":\n'
+                '    sf = sys.argv[sys.argv.index("--status-file") + 1]\n'
+                '    open(sf, "w").write("FAILED\\nmissing landmarks\\n")\n'
                 'sys.exit(1)\n'
             ),
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn('VISUAL_RC=1 INSTALLED=installed-old', res.stdout)
+        self.assertIn('VISUAL_RC=1 RECHECK_RC=0 INSTALLED=installed-old', res.stdout)
         self.assertIn('screen-locked', calls)
         self.assertIn('run ', calls)
         self.assertIn('--need focus', leases)
@@ -3563,11 +3574,14 @@ exec {shlex.quote(sys.executable)} "$@"
             probe_script=(
                 'import sys\n'
                 'open(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
-                'sys.exit(1 if sys.argv[1] == "screen-locked" else 0)\n'
+                'if sys.argv[1] == "screen-locked": sys.exit(1)\n'
+                'sf = sys.argv[sys.argv.index("--status-file") + 1]\n'
+                'open(sf, "w").write("OK\\nall landmarks\\n")\n'
+                'sys.exit(0)\n'
             ),
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn('VISUAL_RC=0 INSTALLED=staged-new', res.stdout)
+        self.assertIn('VISUAL_RC=0 RECHECK_RC=0 INSTALLED=staged-new', res.stdout)
         self.assertIn('screen-locked', calls)
         self.assertIn('run ', calls)
         self.assertIn('--need focus', leases)
@@ -3582,7 +3596,7 @@ exec {shlex.quote(sys.executable)} "$@"
             ),
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn('VISUAL_RC=0 INSTALLED=staged-new', res.stdout)
+        self.assertIn('VISUAL_RC=0 RECHECK_RC=0 INSTALLED=staged-new', res.stdout)
         self.assertIn('skipped (screen locked)', res.stdout)
         self.assertIn('screen-locked', calls)
         self.assertNotIn('run ', calls)
@@ -3594,11 +3608,14 @@ exec {shlex.quote(sys.executable)} "$@"
             probe_script=(
                 'import sys\n'
                 'open(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
-                'sys.exit(1 if sys.argv[1] == "screen-locked" else 75)\n'
+                'if sys.argv[1] == "screen-locked": sys.exit(1)\n'
+                'sf = sys.argv[sys.argv.index("--status-file") + 1]\n'
+                'open(sf, "w").write("DEFERRED\\nrunning okilum\\n")\n'
+                'sys.exit(75)\n'
             ),
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn('VISUAL_RC=75 INSTALLED=installed-old', res.stdout)
+        self.assertIn('VISUAL_RC=75 RECHECK_RC=0 INSTALLED=installed-old', res.stdout)
         self.assertIn('run ', calls)
 
     def test_pre_swap_visual_check_skips_under_no_launch(self):
@@ -3607,10 +3624,92 @@ exec {shlex.quote(sys.executable)} "$@"
             probe_script='import sys\nopen(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\nsys.exit(1)\n',
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn('VISUAL_RC=0 INSTALLED=staged-new', res.stdout)
+        self.assertIn('VISUAL_RC=0 RECHECK_RC=0 INSTALLED=staged-new', res.stdout)
         self.assertIn('OKILUM_SPRINT_NO_LAUNCH=1', res.stdout)
         self.assertEqual(calls, '')
         self.assertEqual(leases, '')
+
+    def test_pre_swap_visual_check_machine_lease_refusal_lets_install_proceed(self):
+        res, calls, _leases = self._run_pre_swap_visual_case(
+            visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
+            probe_script=(
+                'import sys\n'
+                'open(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'sys.exit(1 if sys.argv[1] == "screen-locked" else 0)\n'
+            ),
+            lease_mock='#!/bin/bash\necho "lease busy" >&2\nexit 75\n',
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('VISUAL_RC=0 RECHECK_RC=0 INSTALLED=staged-new', res.stdout)
+        self.assertIn('visual check did not run: focus lease or runner exited 75', res.stdout)
+        self.assertIn('screen-locked', calls)
+        self.assertNotIn('run ', calls)
+
+    def test_pre_swap_visual_check_tool_error_lets_install_proceed(self):
+        res, _calls, _leases = self._run_pre_swap_visual_case(
+            visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
+            probe_script=(
+                'import sys\n'
+                'if sys.argv[1] == "screen-locked": sys.exit(1)\n'
+                'sf = sys.argv[sys.argv.index("--status-file") + 1]\n'
+                'open(sf, "w").write("TOOL_ERROR\\nScreen Recording permission missing\\n")\n'
+                'print("Sprint visual check: visual check did not run: Screen Recording permission missing")\n'
+                'sys.exit(0)\n'
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('VISUAL_RC=0 RECHECK_RC=0 INSTALLED=staged-new', res.stdout)
+        self.assertIn('visual check did not run:', res.stdout)
+
+    def test_pre_swap_visual_check_defers_if_okilum_appears_during_check(self):
+        # Okilum starts while the visual check is running: recheck_before_swap must defer (75) without swapping.
+        ps_mock = (
+            '#!/bin/bash\n'
+            'if [[ "$*" == "-axo pid=,uid=,lstart=,comm=" && -f "$HOME/okilum-started-mid-check" ]]; then\n'
+            '    printf "42424 %s Thu Dec 31 05:00:00 2026 %s/Applications/Okilum.app/Contents/MacOS/okilum\\n" "$(id -u)" "$HOME"\n'
+            '    exit 0\n'
+            'fi\n'
+            'case "$*" in -axo*|"-ww -axo command=") exit 0;; esac\n'
+            'exec /bin/ps "$@"\n'
+        )
+        res, _calls, _leases = self._run_pre_swap_visual_case(
+            visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
+            probe_script=(
+                'import pathlib, sys\n'
+                'if sys.argv[1] == "screen-locked": sys.exit(1)\n'
+                'pathlib.Path(__STATE__, "okilum-started-mid-check").write_text("1")\n'
+                'sf = sys.argv[sys.argv.index("--status-file") + 1]\n'
+                'open(sf, "w").write("OK\\nall landmarks\\n")\n'
+                'sys.exit(0)\n'
+            ),
+            extra_mocks={'ps': ps_mock},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('VISUAL_RC=0 RECHECK_RC=75 INSTALLED=installed-old', res.stdout)
+        self.assertIn('Okilum started or process state changed during the pre-swap visual check', res.stdout)
+
+    def test_pre_swap_visual_helper_prepares_before_wait_for_install(self):
+        source = script_source()
+        prep_idx = source.index('prepare_pre_swap_visual_helper\nset_stage wait-for-install')
+        wait_idx = source.index('set_stage wait-for-install')
+        self.assertLess(prep_idx, wait_idx)
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            probe_calls = state / 'prep-calls'
+            visual_probe = state / 'sprint_visual.py'
+            visual_probe.write_text(
+                f'import sys\nopen({str(probe_calls)!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+            )
+            res = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\n'
+                f'visual_probe={shlex.quote(str(visual_probe))}\n'
+                'prepare_pre_swap_visual_helper\n',
+                env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('prepare --cache-dir', probe_calls.read_text())
 
 
 def run_in_parts(count=6):

@@ -1,8 +1,8 @@
 """Unit tests for macOS Sprint pre-swap visual verification (#4281)."""
+import io
 import json
 import os
 from pathlib import Path
-import stat
 import sys
 import tempfile
 import unittest
@@ -17,20 +17,27 @@ import sprint_visual
 
 def _make_fake_helper(directory: Path, *, locked: bool = False, on_console: bool = True,
                       session_available: bool = True, screen_recording: bool = True,
-                      ocr_lines=None, window_found: bool = True) -> Path:
+                      ocr_lines=None, window_found: bool = True,
+                      lock_after_calls: int = 0) -> Path:
     if ocr_lines is None:
         ocr_lines = [
             {"text": "SidebarCheck", "x": 0.05, "y": 0.14, "w": 0.10, "h": 0.02, "confidence": 0.99},
             {"text": "Sprint visual check", "x": 0.30, "y": 0.12, "w": 0.25, "h": 0.03, "confidence": 0.99},
             {"text": "Pre-swap verification body for isolated visual check.", "x": 0.30, "y": 0.20, "w": 0.45, "h": 0.02, "confidence": 0.99},
         ]
+    counter_file = directory / "lock_calls.txt"
     helper = directory / "fake_vision_ocr"
     helper.write_text(
         f"""#!/usr/bin/env python3
-import json, sys
+import json, pathlib, sys
 mode = sys.argv[1]
 if mode == "--screen-locked":
-    print(json.dumps({{"locked": {locked!r}, "on_console": {on_console!r}, "session_available": {session_available!r}}}))
+    counter = pathlib.Path({str(counter_file)!r})
+    n = int(counter.read_text()) if counter.exists() else 0
+    n += 1
+    counter.write_text(str(n))
+    is_locked = {locked!r} or ({lock_after_calls!r} > 0 and n > {lock_after_calls!r})
+    print(json.dumps({{"locked": is_locked, "on_console": {on_console!r}, "session_available": {session_available!r}}}))
 elif mode == "--check-permissions":
     print(json.dumps({{"accessibility": True, "screen_recording": {screen_recording!r}}}))
 elif mode == "--find-window-pid":
@@ -135,12 +142,14 @@ class SprintVisualGuardTests(unittest.TestCase):
                 helper = _make_fake_helper(root, **kwargs)
                 app = _make_fake_app(root)
                 evidence = root / "evidence"
+                status_file = root / "status"
                 with patch.object(sprint_visual, "isolated_process") as spawn:
                     code, payload = sprint_visual.run_visual_check(
-                        app, "900", explicit_helper=helper, evidence_dir=evidence
+                        app, "900", explicit_helper=helper, evidence_dir=evidence, status_file=status_file
                     )
                 self.assertEqual(code, 0)
                 self.assertEqual(payload["status"], "SKIPPED")
+                self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "SKIPPED")
                 spawn.assert_not_called()
                 self.assertTrue((evidence / "result.json").is_file())
 
@@ -149,11 +158,15 @@ class SprintVisualGuardTests(unittest.TestCase):
             root = Path(tmp)
             helper = _make_fake_helper(root, locked=False)
             app = _make_fake_app(root)
+            status_file = root / "status"
             with patch.object(sprint_visual, "other_okilum_running", return_value=True), \
                     patch.object(sprint_visual, "isolated_process") as spawn:
-                code, payload = sprint_visual.run_visual_check(app, "901", explicit_helper=helper)
+                code, payload = sprint_visual.run_visual_check(
+                    app, "901", explicit_helper=helper, status_file=status_file
+                )
             self.assertEqual(code, sprint_visual.SPRINT_DEFERRED)
             self.assertEqual(payload["status"], "DEFERRED")
+            self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "DEFERRED")
             spawn.assert_not_called()
 
     def test_other_okilum_running_fails_safe_on_ps_error(self):
@@ -177,6 +190,140 @@ class SprintVisualGuardTests(unittest.TestCase):
             self.assertFalse(sprint_visual.other_okilum_running(exclude_pids=(204,)))
 
 
+class SprintVisualToolVsBuildFailureTests(unittest.TestCase):
+    def test_tool_failure_missing_helper_lets_install_proceed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = _make_fake_app(root)
+            status_file = root / "status"
+            buf = io.StringIO()
+            with patch.object(sprint_visual, "ensure_helper", return_value=None), \
+                    patch("sys.stdout", buf):
+                code, payload = sprint_visual.run_visual_check(app, "910", status_file=status_file)
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["status"], "TOOL_ERROR")
+            self.assertIn("visual check did not run:", buf.getvalue())
+            self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "TOOL_ERROR")
+
+    def test_tool_failure_missing_screen_recording_permission_lets_install_proceed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root, screen_recording=False)
+            app = _make_fake_app(root)
+            status_file = root / "status"
+            buf = io.StringIO()
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch.object(sprint_visual, "isolated_process") as spawn, \
+                    patch("sys.stdout", buf):
+                code, payload = sprint_visual.run_visual_check(
+                    app, "911", explicit_helper=helper, status_file=status_file
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["status"], "TOOL_ERROR")
+            self.assertIn("visual check did not run:", buf.getvalue())
+            self.assertIn("Screen Recording", buf.getvalue())
+            spawn.assert_not_called()
+
+    def test_tool_failure_screencapture_crash_lets_install_proceed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root)
+            app = _make_fake_app(root, write_trace=True)
+            status_file = root / "status"
+            buf = io.StringIO()
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch.object(sprint_visual, "capture_window_screenshot", return_value=(False, "screencapture exited 1")), \
+                    patch("sys.stdout", buf):
+                code, payload = sprint_visual.run_visual_check(
+                    app, "912", explicit_helper=helper, status_file=status_file, timeout_s=5.0, settle_timeout_s=0.1
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["status"], "TOOL_ERROR")
+            self.assertIn("visual check did not run: screencapture exited 1", buf.getvalue())
+            self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "TOOL_ERROR")
+
+    def test_tool_failure_vision_ocr_crash_lets_install_proceed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root)
+            app = _make_fake_app(root, write_trace=True)
+            status_file = root / "status"
+            buf = io.StringIO()
+
+            def fake_capture(_wid, target_png):
+                target_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 2048)
+                return True, ""
+
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch.object(sprint_visual, "capture_window_screenshot", side_effect=fake_capture), \
+                    patch.object(sprint_visual, "run_vision_ocr", return_value=None), \
+                    patch("sys.stdout", buf):
+                code, payload = sprint_visual.run_visual_check(
+                    app, "913", explicit_helper=helper, status_file=status_file, timeout_s=5.0, settle_timeout_s=0.1
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["status"], "TOOL_ERROR")
+            self.assertIn("visual check did not run: Vision OCR failed", buf.getvalue())
+            self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "TOOL_ERROR")
+
+    def test_build_failure_no_window_within_timeout_blocks_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root, window_found=False)
+            app = _make_fake_app(root, write_trace=True)
+            status_file = root / "status"
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False):
+                code, payload = sprint_visual.run_visual_check(
+                    app, "914", explicit_helper=helper, status_file=status_file, timeout_s=0.25
+                )
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["status"], "FAILED")
+            self.assertIn("had no visible window", payload["reason"])
+            self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "FAILED")
+
+    def test_screen_locked_mid_check_during_ocr_skips_instead_of_failing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # First --screen-locked call returns unlocked, second (mid-check re-check) returns locked.
+            helper = _make_fake_helper(root, ocr_lines=[], lock_after_calls=1)
+            app = _make_fake_app(root, write_trace=True)
+            status_file = root / "status"
+
+            def fake_capture(_wid, target_png):
+                target_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 2048)
+                return True, ""
+
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch.object(sprint_visual, "capture_window_screenshot", side_effect=fake_capture):
+                code, payload = sprint_visual.run_visual_check(
+                    app, "915", explicit_helper=helper, status_file=status_file, timeout_s=5.0, settle_timeout_s=0.1
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["status"], "SKIPPED")
+            self.assertIn("screen locked during visual check", payload["reason"])
+
+    def test_screen_locked_mid_check_during_window_wait_skips_instead_of_failing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root, window_found=False, lock_after_calls=1)
+            app = _make_fake_app(root, write_trace=True)
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False):
+                code, payload = sprint_visual.run_visual_check(
+                    app, "916", explicit_helper=helper, timeout_s=0.25
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["status"], "SKIPPED")
+            self.assertIn("screen locked during visual check", payload["reason"])
+
+    def test_prepare_subcommand_never_fails(self):
+        buf = io.StringIO()
+        with patch.object(sprint_visual, "ensure_helper", return_value=None), \
+                patch("sys.stdout", buf):
+            rc = sprint_visual.main(["prepare"])
+        self.assertEqual(rc, 0)
+        self.assertIn("visual check did not run:", buf.getvalue())
+
+
 class SprintVisualEndToEndTests(unittest.TestCase):
     def test_passes_with_isolated_profile_single_screenshot_and_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -184,6 +331,7 @@ class SprintVisualEndToEndTests(unittest.TestCase):
             helper = _make_fake_helper(root)
             app = _make_fake_app(root, write_trace=True)
             evidence = root / "evidence"
+            status_file = root / "status"
             captures = []
 
             def fake_capture(window_id, target_png):
@@ -194,13 +342,15 @@ class SprintVisualEndToEndTests(unittest.TestCase):
             with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
                     patch.object(sprint_visual, "capture_window_screenshot", side_effect=fake_capture):
                 code, payload = sprint_visual.run_visual_check(
-                    app, "902", explicit_helper=helper, evidence_dir=evidence, timeout_s=5.0, settle_timeout_s=1.0
+                    app, "902", explicit_helper=helper, evidence_dir=evidence,
+                    status_file=status_file, timeout_s=5.0, settle_timeout_s=1.0
                 )
 
             self.assertEqual(code, 0, payload)
             self.assertEqual(payload["status"], "OK")
             self.assertEqual(captures, [4242])
             self.assertTrue((evidence / "pre-swap.png").is_file())
+            self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "OK")
             saved = json.loads((evidence / "result.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["status"], "OK")
             self.assertEqual(saved["build"], "902")
@@ -211,6 +361,7 @@ class SprintVisualEndToEndTests(unittest.TestCase):
             helper = _make_fake_helper(root, ocr_lines=[])
             app = _make_fake_app(root, write_trace=True)
             evidence = root / "evidence"
+            status_file = root / "status"
 
             def fake_capture(_window_id, target_png):
                 target_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 2048)
@@ -219,11 +370,13 @@ class SprintVisualEndToEndTests(unittest.TestCase):
             with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
                     patch.object(sprint_visual, "capture_window_screenshot", side_effect=fake_capture):
                 code, payload = sprint_visual.run_visual_check(
-                    app, "903", explicit_helper=helper, evidence_dir=evidence, timeout_s=5.0, settle_timeout_s=0.1
+                    app, "903", explicit_helper=helper, evidence_dir=evidence,
+                    status_file=status_file, timeout_s=5.0, settle_timeout_s=0.1
                 )
 
             self.assertEqual(code, 1)
             self.assertEqual(payload["status"], "FAILED")
+            self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "FAILED")
             self.assertIn("Missing visual landmark", payload["reason"])
             self.assertTrue((evidence / "pre-swap.png").is_file())
 
@@ -232,11 +385,14 @@ class SprintVisualEndToEndTests(unittest.TestCase):
             root = Path(tmp)
             helper = _make_fake_helper(root)
             app = _make_fake_app(root, exit_early=True)
+            status_file = root / "status"
             with patch.object(sprint_visual, "other_okilum_running", return_value=False):
                 code, payload = sprint_visual.run_visual_check(
-                    app, "904", explicit_helper=helper, timeout_s=5.0
+                    app, "904", explicit_helper=helper, status_file=status_file, timeout_s=5.0
                 )
             self.assertEqual(code, 1)
+            self.assertEqual(payload["status"], "FAILED")
+            self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "FAILED")
             self.assertIn("exited 2 before first frame", payload["reason"])
 
 
