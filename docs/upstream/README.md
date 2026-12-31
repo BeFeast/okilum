@@ -80,8 +80,9 @@ input/editor rebase plan are in
 |---|---|---|---|
 | `gpui/0004-right-to-left-decoration-ends` | 2026-12-26 (#4407) | not submitted, needs separate approval | [gpui-right-to-left-decorations.md](gpui-right-to-left-decorations.md) |
 | `gpui/0005-right-to-left-colors` | 2026-12-27 (#4442) | not submitted, needs separate approval; the colors are repaired upstream in `87398e7bc` | [gpui-right-to-left-colors.md](gpui-right-to-left-colors.md) |
+| `gpui/0006-input-burst-presentation` | #3564 | not submitted, needs separate approval | [Wayland input frames](gpui-0.3.0-wayland-input-frame-proposal.md) |
 
-Their tests in GPUI Kit are the test-only patches `0229-rtl-underline-tests.diff`
+The tests for 0004 and 0005 in GPUI Kit are the test-only patches `0229-rtl-underline-tests.diff`
 and `0238-rtl-color-tests.diff`.
 
 ## Pending 0008 — rendered-text find
