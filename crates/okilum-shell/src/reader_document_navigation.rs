@@ -601,7 +601,6 @@ impl Reader {
         self.clear_landing_notice();
         self.pane.query_navigation.forget_stand_in();
         self.pane.navigation.pending_landing = None;
-        self.pane.navigation.preparing_flight = None;
         self.pane.navigation.landing_generation =
             self.pane.navigation.landing_generation.wrapping_add(1);
     }

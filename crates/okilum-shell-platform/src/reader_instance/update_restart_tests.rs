@@ -866,8 +866,8 @@ fn i4548_hung_serve_hold_releases_links_after_timeout(cx: &mut TestAppContext) {
         opened.borrow().is_empty(),
         "link should still wait during normal restore window"
     );
-    // Simulate a hung restore that never drops `_hold`: link must be served after a few seconds.
-    for _ in 0..10 {
+    // Simulate a hung restore that never drops `_hold`: the link is served at the limit.
+    for _ in 0..5 {
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         if !opened.borrow().is_empty() {

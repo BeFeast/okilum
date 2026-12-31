@@ -131,8 +131,6 @@ pub(super) struct Surface {
     pub queued_open_note: Option<String>,
     /// Where an external link queued with `queued_open_note` lands (#1049).
     pub queued_landing: Option<okilum_core::deep_link::Position>,
-    /// In-flight guard for a positioned link queued behind an initial load (#4539).
-    pub queued_flight: Option<crate::reader_instance::InFlight>,
     pub usable_document: bool,
     pub last_recorded_document: Option<(PathBuf, String, u64)>,
     /// Completions that finished while this pane was inactive, in arrival
@@ -220,7 +218,6 @@ impl Surface {
             pending_open_document: None,
             queued_open_note: None,
             queued_landing: None,
-            queued_flight: None,
             usable_document: false,
             last_recorded_document: None,
             deferred: Vec::new(),
@@ -235,7 +232,7 @@ impl Surface {
     }
 
     /// The place being read, on the topic page if the note is shown as one.
-    pub(crate) fn place(&self, cx: &App) -> reader_ui_state::Position {
+    pub(super) fn place(&self, cx: &App) -> reader_ui_state::Position {
         self.query_navigation.place(&self.content, cx)
     }
 

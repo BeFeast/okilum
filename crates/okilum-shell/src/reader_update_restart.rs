@@ -93,21 +93,17 @@ pub(crate) fn prepare(cx: &mut App) -> anyhow::Result<Vec<OsString>> {
     Ok(args)
 }
 
-/// More windows show this target than the `seen` saved ones handled so far, so a
-/// link opened one of them (#4548). Single files in one folder are not the same target.
-fn already_opened_by_link(((root, note), single_file): &Recorded, seen: usize, cx: &App) -> bool {
-    let open = cx.windows();
-    reader_open::readers(cx)
-        .into_iter()
-        .filter(|r| {
-            let r = r.read(cx);
-            r.vault_root == *root
-                && r.single_file == *single_file
-                && (!single_file || r.selected_file() == note.as_deref().unwrap_or_default())
-                && open.contains(&r.reader_window)
-        })
-        .count()
-        > seen
+/// More windows show or load this target than the `seen` saved ones handled so far, so
+/// a link opened one of them (#4548). A vault window is the same target whatever note it
+/// shows; single files of one folder are different targets.
+fn already_opened_by_link(target: &Recorded, seen: usize, cx: &App) -> bool {
+    let open = capture(cx).into_iter().map(|w| same_target(&w.recorded()));
+    open.filter(|open| open == target).count() > seen
+}
+
+fn same_target(window: &Recorded) -> Recorded {
+    let ((root, note), single_file) = as_saved(window);
+    ((root, note.filter(|_| single_file)), single_file)
 }
 
 pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
@@ -143,10 +139,9 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
         }
         for window in windows {
             let saved = as_saved(&window);
+            let target = same_target(&window);
             let ((root, note), single_file) = window;
-            // A vault window is the same target whatever note it shows.
-            let shown = note.clone().filter(|_| single_file);
-            let target = ((root.clone(), shown), single_file);
+            hold.links_settled(cx).await;
             let count = handled.entry(target.clone()).or_default();
             let seen = *count;
             *count += 1;
@@ -173,6 +168,8 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
             let resolving = cx.update(|cx| reader_open::resolve(quick.clone(), cx));
             match resolving.await {
                 Ok(opts) => {
+                    // A folder that hangs does so while it is resolved.
+                    hold.links_settled(cx).await;
                     if hold.timed_out() && cx.update(|cx| already_opened_by_link(&target, seen, cx))
                     {
                         cx.update(|cx| list::replace(&saved, None, cx));

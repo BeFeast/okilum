@@ -58,12 +58,30 @@ pub const SERVE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 pub struct ServeHold {
     _release: Option<async_channel::Sender<()>>,
     timed_out: std::sync::Arc<AtomicBool>,
+    waited: Cell<std::time::Duration>,
 }
 
 impl ServeHold {
     /// Whether the serve gate expired before this restore finished (#4548).
     pub fn timed_out(&self) -> bool {
         self.timed_out.load(Ordering::Acquire)
+    }
+
+    /// After the gate expired, wait until the links served meanwhile have their
+    /// windows, so that this restore sees them. A link that hangs too is not waited
+    /// for longer than [`SERVE_HOLD_TIMEOUT`] in all.
+    pub async fn links_settled(&self, cx: &mut gpui::AsyncApp) {
+        let step = std::time::Duration::from_millis(100);
+        let opening = |cx: &mut App| {
+            (cx.try_global::<Serving>()).is_some_and(|s| !s.0.in_flight.borrow().is_empty())
+        };
+        while self.timed_out()
+            && self.waited.get() < SERVE_HOLD_TIMEOUT
+            && cx.update(|cx| opening(cx))
+        {
+            cx.background_executor().timer(step).await;
+            self.waited.set(self.waited.get() + step);
+        }
     }
 }
 
@@ -84,11 +102,6 @@ pub fn take_in_flight(cx: &mut App) -> Option<InFlight> {
         .flatten()
 }
 
-/// Replace the active in-flight guard and return the previous one.
-pub fn set_in_flight(flight: Option<InFlight>, cx: &mut App) -> Option<InFlight> {
-    std::mem::replace(&mut cx.default_global::<ActiveInFlight>().0, flight)
-}
-
 /// Make `flight` active for the synchronous duration of `f`; if `f` does not
 /// take it, it drops when `f` returns (settling the request).
 pub fn with_in_flight<R>(
@@ -96,10 +109,10 @@ pub fn with_in_flight<R>(
     cx: &mut App,
     f: impl FnOnce(&mut App) -> R,
 ) -> R {
-    let previous = set_in_flight(flight, cx);
+    let previous = std::mem::replace(&mut cx.default_global::<ActiveInFlight>().0, flight);
     let result = f(cx);
     // Drop any unclaimed flight before restoring the previous one.
-    let _ = set_in_flight(previous, cx);
+    let _ = std::mem::replace(&mut cx.default_global::<ActiveInFlight>().0, previous);
     result
 }
 
@@ -212,6 +225,7 @@ pub fn hold_serve(cx: &mut App) -> ServeHold {
         return ServeHold {
             _release: None,
             timed_out,
+            waited: Cell::default(),
         };
     };
     let (tx, rx) = async_channel::bounded(1);
@@ -219,6 +233,7 @@ pub fn hold_serve(cx: &mut App) -> ServeHold {
     ServeHold {
         _release: Some(tx),
         timed_out,
+        waited: Cell::default(),
     }
 }
 
