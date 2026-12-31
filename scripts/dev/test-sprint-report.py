@@ -1596,7 +1596,9 @@ class SprintTargetAndSwapTests(ProcessFixtures, unittest.TestCase):
             tools = home / 'bin'
             tools.mkdir()
             archive_root = home / 'archive'
-            archived = ('scripts/dev/mac-heavy-build.py', 'scripts/m4-smoke/sprint_start.py', 'scripts/m4-smoke/lib.py')
+            archived = ('scripts/dev/mac-heavy-build.py', 'scripts/m4-smoke/sprint_start.py',
+                        'scripts/m4-smoke/sprint_visual.py', 'scripts/m4-smoke/vision_ocr.swift',
+                        'scripts/m4-smoke/lib.py')
             for name in archived:
                 destination = archive_root / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -3482,6 +3484,133 @@ exec {shlex.quote(sys.executable)} "$@"
                 report = MODULE['collect'](ctx, 'launch')
             self.assertNotIn('Direct binary execution', report)
             self.assertFalse(binary_calls.exists(), 'collect(launch) must not run okilum binary under NO_LAUNCH=1')
+
+    # --- Issue #4281: Mac Sprint pre-swap visual verification ---
+
+    def _run_pre_swap_visual_case(self, *, visual_env, probe_script, lease_mock=None):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            app = self.make_bundle(state / 'Applications/Okilum.app', build='100', marker='installed-old')
+            stage = self.make_bundle(root / 'staging.noindex/Okilum.app', build='101', marker='staged-new')
+            probe_calls = state / 'visual-probe-calls'
+            lease_calls = state / 'lease-calls'
+            visual_probe = state / 'sprint_visual.py'
+            visual_probe.write_text(probe_script.replace('__PROBE_CALLS__', repr(str(probe_calls))))
+            mocks = {
+                'ditto': '#!/bin/bash\ncp -R "$1" "$2"\n',
+                'plutil': '#!/bin/bash\nexit 0\n',
+                'codesign': '#!/bin/bash\nexit 0\n',
+                'machine-lease': lease_mock or (
+                    '#!/bin/bash\n'
+                    f'echo "$*" >> {shlex.quote(str(lease_calls))}\n'
+                    'while [[ $# -gt 0 && $1 != -- ]]; do shift; done\n'
+                    'shift\n'
+                    'exec "$@"\n'
+                ),
+            }
+            res = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\n'
+                f'app={shlex.quote(str(app))}\n'
+                f'bundle_stage={shlex.quote(str(stage))}\n'
+                f'visual_probe={shlex.quote(str(visual_probe))}\n'
+                f'bootstrap={shlex.quote(str(state / "boot"))}; mkdir -p "$bootstrap"\n'
+                'build=101\n'
+                'set_stage() { stage=$1; }\n'
+                'init_swap_paths\n'
+                'stage_next_bundle\n'
+                'visual_rc=0; run_pre_swap_visual_check || visual_rc=$?\n'
+                'if ((visual_rc == 0)); then swap_sprint_bundle; fi\n'
+                'printf "VISUAL_RC=%s INSTALLED=%s\\n" "$visual_rc" "$(cat "$app/Contents/marker")"\n',
+                env=visual_env,
+                mocks=mocks,
+            )
+            return (
+                res,
+                probe_calls.read_text() if probe_calls.exists() else '',
+                lease_calls.read_text() if lease_calls.exists() else '',
+            )
+
+    def test_pre_swap_visual_check_disabled_by_default(self):
+        res, calls, leases = self._run_pre_swap_visual_case(
+            visual_env={},
+            probe_script='import sys\nopen(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\nsys.exit(1)\n',
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('VISUAL_RC=0 INSTALLED=staged-new', res.stdout)
+        self.assertEqual(calls, '')
+        self.assertEqual(leases, '')
+
+    def test_pre_swap_visual_check_blocks_swap_on_failure(self):
+        res, calls, leases = self._run_pre_swap_visual_case(
+            visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
+            probe_script=(
+                'import sys\n'
+                'open(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'sys.exit(1)\n'
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('VISUAL_RC=1 INSTALLED=installed-old', res.stdout)
+        self.assertIn('screen-locked', calls)
+        self.assertIn('run ', calls)
+        self.assertIn('--need focus', leases)
+
+    def test_pre_swap_visual_check_passes_and_swaps(self):
+        res, calls, leases = self._run_pre_swap_visual_case(
+            visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
+            probe_script=(
+                'import sys\n'
+                'open(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'sys.exit(1 if sys.argv[1] == "screen-locked" else 0)\n'
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('VISUAL_RC=0 INSTALLED=staged-new', res.stdout)
+        self.assertIn('screen-locked', calls)
+        self.assertIn('run ', calls)
+        self.assertIn('--need focus', leases)
+
+    def test_pre_swap_visual_check_skips_when_screen_locked_without_lease(self):
+        res, calls, leases = self._run_pre_swap_visual_case(
+            visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
+            probe_script=(
+                'import sys\n'
+                'open(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'sys.exit(0 if sys.argv[1] == "screen-locked" else 1)\n'
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('VISUAL_RC=0 INSTALLED=staged-new', res.stdout)
+        self.assertIn('skipped (screen locked)', res.stdout)
+        self.assertIn('screen-locked', calls)
+        self.assertNotIn('run ', calls)
+        self.assertEqual(leases, '')
+
+    def test_pre_swap_visual_check_defers_without_swapping_when_okilum_running(self):
+        res, calls, _leases = self._run_pre_swap_visual_case(
+            visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
+            probe_script=(
+                'import sys\n'
+                'open(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'sys.exit(1 if sys.argv[1] == "screen-locked" else 75)\n'
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('VISUAL_RC=75 INSTALLED=installed-old', res.stdout)
+        self.assertIn('run ', calls)
+
+    def test_pre_swap_visual_check_skips_under_no_launch(self):
+        res, calls, leases = self._run_pre_swap_visual_case(
+            visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1', 'OKILUM_SPRINT_NO_LAUNCH': '1'},
+            probe_script='import sys\nopen(__PROBE_CALLS__, "a").write(" ".join(sys.argv[1:]) + "\\n")\nsys.exit(1)\n',
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('VISUAL_RC=0 INSTALLED=staged-new', res.stdout)
+        self.assertIn('OKILUM_SPRINT_NO_LAUNCH=1', res.stdout)
+        self.assertEqual(calls, '')
+        self.assertEqual(leases, '')
 
 
 def run_in_parts(count=6):

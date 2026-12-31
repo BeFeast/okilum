@@ -1641,6 +1641,46 @@ stage_next_bundle() {
     codesign --verify --deep --strict -v "$staged_next"
     unregister "$staged_next"
 }
+run_pre_swap_visual_check() {
+    [[ ${OKILUM_SPRINT_VISUAL_CHECK:-0} == 1 ]] || return 0
+    if sprint_no_launch; then
+        echo 'Sprint visual check: skipped (OKILUM_SPRINT_NO_LAUNCH=1).'
+        return 0
+    fi
+    if [[ -z ${visual_probe:-} || ! -f $visual_probe ]]; then
+        echo 'Sprint visual check: probe script missing; installed Okilum was not replaced.' >&2
+        return 1
+    fi
+    local -a lock_args=(--cache-dir "$root/cache")
+    local -a run_args=(--cache-dir "$root/cache" --evidence-dir "$root/visual-check")
+    if [[ -n ${OKILUM_SPRINT_VISUAL_HELPER:-} ]]; then
+        lock_args+=(--helper "$OKILUM_SPRINT_VISUAL_HELPER")
+        run_args+=(--helper "$OKILUM_SPRINT_VISUAL_HELPER")
+    fi
+    # Check screen lock before acquiring a focus lease so locked screens never block install.
+    if python3 "$visual_probe" screen-locked "${lock_args[@]}"; then
+        echo 'Sprint visual check: skipped (screen locked); proceeding with install.'
+        return 0
+    fi
+    set_stage visual-check
+    local visual_rc=0
+    if command -v machine-lease >/dev/null; then
+        machine-lease run --machine m4 --project okilum --what 'Sprint pre-swap visual check' \
+            --minutes 2 --need focus -- python3 "$visual_probe" run "$staged_next" "${build:-0}" \
+            "${run_args[@]}" || visual_rc=$?
+    else
+        python3 "$visual_probe" run "$staged_next" "${build:-0}" "${run_args[@]}" || visual_rc=$?
+    fi
+    if ((visual_rc == SPRINT_DEFERRED)); then
+        echo 'Sprint deferred: pre-swap visual check deferred (running Okilum detected).'
+        return "$SPRINT_DEFERRED"
+    fi
+    if ((visual_rc != 0)); then
+        echo 'Sprint visual check FAILED; installed Okilum was not replaced.' >&2
+        return "$visual_rc"
+    fi
+    return 0
+}
 swap_sprint_bundle() {
     local swap_rc=0
     verify_target_bundle_path "$app" || return 1
@@ -2317,9 +2357,11 @@ git checkout --detach "refs/remotes/origin/$branch"
 sha=$(git rev-parse HEAD)
 # The delivery tools come from main, even when Sprint builds an older branch.
 git archive refs/remotes/origin/main scripts/dev/mac-heavy-build.py scripts/m4-smoke/lib.py \
-    scripts/m4-smoke/sprint_start.py | tar -x -C "$bootstrap"
+    scripts/m4-smoke/sprint_start.py scripts/m4-smoke/sprint_visual.py \
+    scripts/m4-smoke/vision_ocr.swift | tar -x -C "$bootstrap"
 heavy_build="$bootstrap/scripts/dev/mac-heavy-build.py"
 start_probe="$bootstrap/scripts/m4-smoke/sprint_start.py"
+visual_probe="$bootstrap/scripts/m4-smoke/sprint_visual.py"
 previous_plist="$app/Contents/Info.plist"
 if [[ ! -f $previous_plist ]]; then previous_plist="$legacy_app/Contents/Info.plist"; fi
 installed_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$previous_plist" 2>/dev/null) || installed_build=0
@@ -2598,6 +2640,8 @@ while :; do
 done
 ((ready == 0)) || exit "$ready"
 if ((WAIT_FOR_CLOSE)); then mark_waiting 0; fi
+visual_rc=0; run_pre_swap_visual_check || visual_rc=$?
+((visual_rc == 0)) || exit "$visual_rc"
 swap_sprint_bundle
 printf 'Installed Sprint app: %s (source %s)\n' "$app" "$sha"
 if [[ $legacy_app != "$app" && -e $legacy_app/Contents/MacOS/$SYNC_HELPER ]]; then

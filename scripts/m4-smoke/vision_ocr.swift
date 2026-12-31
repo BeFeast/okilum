@@ -38,6 +38,12 @@ struct PermissionsOut: Codable {
     let screen_recording: Bool
 }
 
+struct ScreenLockOut: Codable {
+    let locked: Bool
+    let on_console: Bool
+    let session_available: Bool
+}
+
 struct InputSourceOut: Codable {
     let id: String?
     let ascii_capable: Bool
@@ -112,6 +118,21 @@ func checkPermissions() {
         sr = true
     }
     emitJSON(PermissionsOut(accessibility: ax, screen_recording: sr))
+}
+
+func checkScreenLocked() {
+    guard let raw = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+        emitJSON(ScreenLockOut(locked: true, on_console: false, session_available: false))
+        return
+    }
+    let lockedVal = (raw["CGSSessionScreenIsLocked"] as? Bool)
+        ?? ((raw["CGSSessionScreenIsLocked"] as? Int).map { $0 != 0 })
+        ?? false
+    let onConsoleKey = kCGSessionOnConsoleKey as String
+    let onConsoleVal = (raw[onConsoleKey] as? Bool)
+        ?? ((raw[onConsoleKey] as? Int).map { $0 != 0 })
+        ?? true
+    emitJSON(ScreenLockOut(locked: lockedVal, on_console: onConsoleVal, session_available: true))
 }
 
 func findWindow(target: String) {
@@ -380,13 +401,15 @@ func clickPoint(x: Double, y: Double) {
 
 let args = CommandLine.arguments
 if args.count < 2 {
-    fputs("Usage: vision_ocr (--check-permissions | --find-window <name> | --find-window-pid <pid> | --ocr <png> [--crop x,y,w,h] | --crop-save <src> <dst> x,y,w,h | --tree-selection <png> [x,y,w,h] | --click <x> <y>)\n", stderr)
+    fputs("Usage: vision_ocr (--check-permissions | --screen-locked | --find-window <name> | --find-window-pid <pid> | --ocr <png> [--crop x,y,w,h] | --crop-save <src> <dst> x,y,w,h | --tree-selection <png> [x,y,w,h] | --click <x> <y>)\n", stderr)
     exit(1)
 }
 
 switch args[1] {
 case "--check-permissions":
     checkPermissions()
+case "--screen-locked":
+    checkScreenLocked()
 case "--find-window":
     let target = args.count > 2 ? args[2] : "Okilum"
     findWindow(target: target)

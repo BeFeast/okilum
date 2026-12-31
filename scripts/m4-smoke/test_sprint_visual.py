@@ -1,0 +1,244 @@
+"""Unit tests for macOS Sprint pre-swap visual verification (#4281)."""
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import sprint_visual
+
+
+def _make_fake_helper(directory: Path, *, locked: bool = False, on_console: bool = True,
+                      session_available: bool = True, screen_recording: bool = True,
+                      ocr_lines=None, window_found: bool = True) -> Path:
+    if ocr_lines is None:
+        ocr_lines = [
+            {"text": "SidebarCheck", "x": 0.05, "y": 0.14, "w": 0.10, "h": 0.02, "confidence": 0.99},
+            {"text": "Sprint visual check", "x": 0.30, "y": 0.12, "w": 0.25, "h": 0.03, "confidence": 0.99},
+            {"text": "Pre-swap verification body for isolated visual check.", "x": 0.30, "y": 0.20, "w": 0.45, "h": 0.02, "confidence": 0.99},
+        ]
+    helper = directory / "fake_vision_ocr"
+    helper.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+mode = sys.argv[1]
+if mode == "--screen-locked":
+    print(json.dumps({{"locked": {locked!r}, "on_console": {on_console!r}, "session_available": {session_available!r}}}))
+elif mode == "--check-permissions":
+    print(json.dumps({{"accessibility": True, "screen_recording": {screen_recording!r}}}))
+elif mode == "--find-window-pid":
+    pid = int(sys.argv[2])
+    if {window_found!r}:
+        print(json.dumps({{"found": True, "window_id": 4242, "pid": pid, "owner": "Okilum", "title": "VisualCheck", "x": 0.0, "y": 0.0, "w": 1200.0, "h": 760.0}}))
+    else:
+        print(json.dumps({{"found": False}}))
+elif mode == "--ocr":
+    print(json.dumps({ocr_lines!r}))
+else:
+    sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    helper.chmod(0o755)
+    return helper
+
+
+def _make_fake_app(directory: Path, *, write_trace: bool = True, exit_early: bool = False) -> Path:
+    app = directory / "Staged-Okilum.app"
+    exe = app / "Contents/MacOS/okilum"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    if exit_early:
+        exe.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n", encoding="utf-8")
+    elif write_trace:
+        exe.write_text(
+            """#!/usr/bin/env python3
+import json, os, signal, time
+from pathlib import Path
+state = Path(os.environ["OKILUM_STATE_DIR"])
+log = state / "reader-diagnostic.log"
+events = [
+    {"launch": "l1", "phase": "process_start", "elapsed_ms": 0.0, "details": {}},
+    {"launch": "l1", "phase": "reader_first_paint", "elapsed_ms": 42.0, "details": {}},
+    {"launch": "l1", "phase": "ui_scale", "elapsed_ms": 55.0, "details": {"reason": "first_frame"}},
+]
+log.write_text("\\n".join(json.dumps(e) for e in events) + "\\n", encoding="utf-8")
+signal.signal(signal.SIGTERM, lambda *_: exit(0))
+time.sleep(30)
+""",
+            encoding="utf-8",
+        )
+    else:
+        exe.write_text(
+            "#!/usr/bin/env python3\nimport signal, time\nsignal.signal(signal.SIGTERM, lambda *_: exit(0))\ntime.sleep(30)\n",
+            encoding="utf-8",
+        )
+    exe.chmod(0o755)
+    return app
+
+
+class SprintVisualValidationTests(unittest.TestCase):
+    def test_validate_visual_ocr_accepts_all_landmarks_in_expected_regions(self):
+        verdict = sprint_visual.validate_visual_ocr(
+            [
+                {"text": "SidebarCheck", "x": 0.04, "y": 0.16},
+                {"text": "Sprint visual check", "x": 0.28, "y": 0.14},
+                {"text": "Pre-swap verification body for isolated visual check.", "x": 0.28, "y": 0.22},
+            ]
+        )
+        self.assertTrue(verdict["ok"], verdict)
+        self.assertEqual(verdict["missing"], [])
+
+    def test_validate_visual_ocr_rejects_blank_window(self):
+        verdict = sprint_visual.validate_visual_ocr([])
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(len(verdict["missing"]), 3)
+
+    def test_validate_visual_ocr_rejects_missing_sidebar_or_wrong_region(self):
+        verdict = sprint_visual.validate_visual_ocr(
+            [
+                {"text": "SidebarCheck", "x": 0.60, "y": 0.16},
+                {"text": "Sprint visual check", "x": 0.28, "y": 0.14},
+                {"text": "Pre-swap verification body for isolated visual check.", "x": 0.28, "y": 0.22},
+            ]
+        )
+        self.assertFalse(verdict["ok"])
+        self.assertFalse(verdict["sidebar_found"])
+        self.assertIn("sidebar entry 'SidebarCheck'", verdict["missing"])
+
+    def test_validate_visual_ocr_rejects_missing_body_text(self):
+        verdict = sprint_visual.validate_visual_ocr(
+            [
+                {"text": "SidebarCheck", "x": 0.04, "y": 0.16},
+                {"text": "Sprint visual check", "x": 0.28, "y": 0.14},
+            ]
+        )
+        self.assertFalse(verdict["ok"])
+        self.assertFalse(verdict["body_found"])
+
+
+class SprintVisualGuardTests(unittest.TestCase):
+    def test_locked_screen_skips_without_spawning_okilum(self):
+        for kwargs in (
+            {"locked": True, "on_console": True, "session_available": True},
+            {"locked": False, "on_console": False, "session_available": True},
+            {"locked": False, "on_console": True, "session_available": False},
+        ):
+            with self.subTest(**kwargs), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                helper = _make_fake_helper(root, **kwargs)
+                app = _make_fake_app(root)
+                evidence = root / "evidence"
+                with patch.object(sprint_visual, "isolated_process") as spawn:
+                    code, payload = sprint_visual.run_visual_check(
+                        app, "900", explicit_helper=helper, evidence_dir=evidence
+                    )
+                self.assertEqual(code, 0)
+                self.assertEqual(payload["status"], "SKIPPED")
+                spawn.assert_not_called()
+                self.assertTrue((evidence / "result.json").is_file())
+
+    def test_running_okilum_defers_without_stealing_focus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root, locked=False)
+            app = _make_fake_app(root)
+            with patch.object(sprint_visual, "other_okilum_running", return_value=True), \
+                    patch.object(sprint_visual, "isolated_process") as spawn:
+                code, payload = sprint_visual.run_visual_check(app, "901", explicit_helper=helper)
+            self.assertEqual(code, sprint_visual.SPRINT_DEFERRED)
+            self.assertEqual(payload["status"], "DEFERRED")
+            spawn.assert_not_called()
+
+    def test_other_okilum_running_fails_safe_on_ps_error(self):
+        with patch.object(sprint_visual.subprocess, "run", side_effect=OSError("ps missing")):
+            self.assertTrue(sprint_visual.other_okilum_running())
+
+    def test_other_okilum_running_matches_user_okilum_and_ignores_unrelated(self):
+        uid = os.getuid()
+        fake_stdout = (
+            f"101 {uid} /usr/bin/python3\n"
+            f"102 {uid + 1} /Applications/Okilum.app/Contents/MacOS/okilum\n"
+            f"103 {uid} /Applications/Okilum.app/Contents/Library/Helpers/okilum-sync-supervisor\n"
+        )
+        with patch.object(sprint_visual.subprocess, "run") as run_mock:
+            run_mock.return_value.returncode = 0
+            run_mock.return_value.stdout = fake_stdout
+            self.assertFalse(sprint_visual.other_okilum_running())
+
+            run_mock.return_value.stdout = fake_stdout + f"204 {uid} /Applications/Okilum.app/Contents/MacOS/okilum\n"
+            self.assertTrue(sprint_visual.other_okilum_running())
+            self.assertFalse(sprint_visual.other_okilum_running(exclude_pids=(204,)))
+
+
+class SprintVisualEndToEndTests(unittest.TestCase):
+    def test_passes_with_isolated_profile_single_screenshot_and_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root)
+            app = _make_fake_app(root, write_trace=True)
+            evidence = root / "evidence"
+            captures = []
+
+            def fake_capture(window_id, target_png):
+                captures.append(window_id)
+                target_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 2048)
+                return True, ""
+
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch.object(sprint_visual, "capture_window_screenshot", side_effect=fake_capture):
+                code, payload = sprint_visual.run_visual_check(
+                    app, "902", explicit_helper=helper, evidence_dir=evidence, timeout_s=5.0, settle_timeout_s=1.0
+                )
+
+            self.assertEqual(code, 0, payload)
+            self.assertEqual(payload["status"], "OK")
+            self.assertEqual(captures, [4242])
+            self.assertTrue((evidence / "pre-swap.png").is_file())
+            saved = json.loads((evidence / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "OK")
+            self.assertEqual(saved["build"], "902")
+
+    def test_fails_when_ocr_shows_blank_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root, ocr_lines=[])
+            app = _make_fake_app(root, write_trace=True)
+            evidence = root / "evidence"
+
+            def fake_capture(_window_id, target_png):
+                target_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 2048)
+                return True, ""
+
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch.object(sprint_visual, "capture_window_screenshot", side_effect=fake_capture):
+                code, payload = sprint_visual.run_visual_check(
+                    app, "903", explicit_helper=helper, evidence_dir=evidence, timeout_s=5.0, settle_timeout_s=0.1
+                )
+
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["status"], "FAILED")
+            self.assertIn("Missing visual landmark", payload["reason"])
+            self.assertTrue((evidence / "pre-swap.png").is_file())
+
+    def test_fails_when_staged_app_exits_before_first_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root)
+            app = _make_fake_app(root, exit_early=True)
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False):
+                code, payload = sprint_visual.run_visual_check(
+                    app, "904", explicit_helper=helper, timeout_s=5.0
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("exited 2 before first frame", payload["reason"])
+
+
+if __name__ == "__main__":
+    unittest.main()
