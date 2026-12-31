@@ -3251,20 +3251,27 @@ mod update_restart_round2 {
     #[cfg(unix)]
     #[gpui::test]
     fn i4548_window_that_did_not_load_keeps_the_saved_file(cx: &mut gpui::TestAppContext) {
-        i4548_saved_entry_outlives_a_load_that_ends_early(cx, true);
+        assert!(i4548_saved_entry_outlives_a_load_that_ends_early(cx, true));
     }
 
     #[cfg(unix)]
-    #[gpui::test]
-    fn i4548_window_that_did_not_load_keeps_the_saved_vault(cx: &mut gpui::TestAppContext) {
-        i4548_saved_entry_outlives_a_load_that_ends_early(cx, false);
+    #[test]
+    fn i4548_window_that_did_not_load_keeps_the_saved_vault() {
+        // The load can be over before a step sees its window; not with every seed.
+        let cancelled = (1..=12)
+            .filter(|seed| {
+                let (_, mut cx) = seeded_cx(*seed);
+                i4548_saved_entry_outlives_a_load_that_ends_early(&mut cx, false)
+            })
+            .count();
+        assert!(cancelled > 0, "no load was cancelled");
     }
 
     #[cfg(unix)]
     fn i4548_saved_entry_outlives_a_load_that_ends_early(
         cx: &mut gpui::TestAppContext,
         single_file: bool,
-    ) {
+    ) -> bool {
         use std::os::unix::fs::PermissionsExt as _;
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         quit_cancelled();
@@ -3286,7 +3293,8 @@ mod update_restart_round2 {
         };
         let queue = Queue::new(lock, rx);
         let release = cx.update(|cx| {
-            reader_startup_fixture::test_init(cx);
+            // Opens the window before its first note is ready.
+            reader_open_fixture::test_init(cx);
             reader_startup_fixture::install_open(cx);
             reader_startup_fixture::install_open_windows(state.clone(), cx);
             reader_startup_fixture::set_test_session_directory(state.clone(), cx);
@@ -3299,9 +3307,11 @@ mod update_restart_round2 {
             .restore(state.clone(), cx);
             release
         });
+        // The limit is over, so the link is served at once.
+        drain_timers(cx, 60);
         let mut req = bare_intent();
         req.vault = Some(folder.clone());
-        req.note = Some("B.md".into());
+        req.note = single_file.then(|| "B.md".into());
         req.single_file = single_file;
         assert!(matches!(
             connect_reserved(state.clone(), req, None).unwrap(),
@@ -3311,16 +3321,30 @@ mod update_restart_round2 {
             drain_timers(cx, 80);
         } else {
             // Cancel the vault's load as soon as its window is there.
+            let mut idle = 0;
             for _ in 0..20_000 {
                 if cx.update(|cx| !cx.windows().is_empty()) {
                     break;
                 }
                 if !cx.executor().tick() {
-                    cx.executor().advance_clock(Duration::from_millis(20));
+                    // The request comes from a thread of its own. Moving the
+                    // clock runs every ready task at once, the whole load too.
+                    std::thread::sleep(Duration::from_millis(2));
+                    idle += 1;
+                    if idle % 50 == 0 {
+                        cx.executor().advance_clock(Duration::from_millis(20));
+                    }
                 }
             }
             cx.update(|cx| reader_startup_fixture::cancel_loading(&folder, cx));
             drain_timers(cx, 30);
+            let snaps = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx));
+            let phase = snaps.first().and_then(|snap| snap.load_phase.clone());
+            if phase.as_deref() != Some("Preparation cancelled") {
+                cx.quit();
+                queue.restart();
+                return false;
+            }
         }
         assert_eq!(cx.update(|cx| cx.windows().len()), 1, "the link's window");
         drop(release);
@@ -3340,6 +3364,7 @@ mod update_restart_round2 {
         queue.restart();
         assert_eq!(open, 1, "no second window of the same target");
         assert!(saved.contains("SavedFolder"), "must stay saved: {saved}");
+        true
     }
 
     #[gpui::test]
@@ -3380,7 +3405,8 @@ mod update_restart_round2 {
             };
             let queue = Queue::new(lock, rx);
             let mut release = Some(cx.update(|cx| {
-                reader_startup_fixture::test_init(cx);
+                // Opens the window before its first note is ready.
+                reader_open_fixture::test_init(cx);
                 reader_startup_fixture::install_open(cx);
                 reader_startup_fixture::install_open_windows(state.clone(), cx);
                 reader_startup_fixture::set_test_session_directory(state.clone(), cx);
@@ -3391,13 +3417,14 @@ mod update_restart_round2 {
             }));
             drain_timers(&mut cx, 60);
             let mut req = bare_intent();
-            req.vault = Some(folder.clone());
-            req.note = Some("B.md".into());
+            // By path: with a folder and a note the file is read before the window opens.
+            req.open_path = Some(folder.join("B.md"));
             req.single_file = true;
             assert!(matches!(
                 connect_reserved(state.clone(), req, None).unwrap(),
                 Instance::Forwarded
             ));
+            let mut idle = 0;
             for _ in 0..5000 {
                 let loading = cx.update(|cx| {
                     cx.windows().len() == 1
@@ -3408,7 +3435,13 @@ mod update_restart_round2 {
                     break;
                 }
                 if !dispatcher.tick(false) {
-                    cx.executor().advance_clock(Duration::from_millis(20));
+                    // The request comes from a thread of its own. Moving the
+                    // clock runs every ready task at once, the whole load too.
+                    std::thread::sleep(Duration::from_millis(2));
+                    idle += 1;
+                    if idle % 50 == 0 {
+                        cx.executor().advance_clock(Duration::from_millis(20));
+                    }
                 }
             }
             assert!(
