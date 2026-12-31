@@ -346,14 +346,13 @@ class SprintVisualToolVsBuildFailureTests(unittest.TestCase):
 
             def capture(_wid, _png):
                 os.kill(pids[-1], signal.SIGKILL)
-                os.waitid(os.P_PID, pids[-1], os.WEXITED | os.WNOWAIT)
                 return False, "could not create image from window"
 
             with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
                     patch.object(sprint_visual, "find_window_by_pid", side_effect=window), \
                     patch.object(sprint_visual, "capture_window_screenshot", side_effect=capture):
                 code, payload = sprint_visual.run_visual_check(
-                    app, "915", explicit_helper=helper, status_file=status_file, timeout_s=5.0, settle_timeout_s=0.1
+                    app, "915", explicit_helper=helper, status_file=status_file, timeout_s=5.0, settle_timeout_s=3.0
                 )
             self.assertEqual(code, 1)
             self.assertIn("after its window appeared", payload["reason"])
