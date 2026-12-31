@@ -76,6 +76,10 @@ pub(crate) fn connect_reserved(
             update_rolled_back_stage: updater::appimage::rolled_back_stage(),
             #[cfg(not(target_os = "linux"))]
             update_rolled_back_stage: None,
+            #[cfg(target_os = "linux")]
+            update_restored_manually: updater::appimage::rolled_back_manually(),
+            #[cfg(not(target_os = "linux"))]
+            update_restored_manually: false,
         },
         reservation,
         opts.reopen.clone(),
@@ -89,7 +93,10 @@ pub(crate) fn open(request: Request, cx: &mut App) {
     }
     #[cfg(target_os = "linux")]
     if request.update_rolled_back {
-        updater::appimage::start_rolled_back_forwarded(request.update_rolled_back_stage.as_deref());
+        updater::appimage::start_rolled_back_forwarded(
+            request.update_rolled_back_stage.as_deref(),
+            request.update_restored_manually,
+        );
     }
     if let Some(link) = &request.link {
         return reader_open::open_deep_link(link, cx);
