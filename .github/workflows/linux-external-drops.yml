@@ -10,6 +10,7 @@ on:
       - 'crates/okilum-shell-platform/src/note_paste*'
       - 'crates/okilum-shell-platform/src/note_paste/**'
       - 'scripts/ci/gpui-linux-vendor-tests.sh'
+      - 'scripts/ci/gpui-wgpu-vendor-tests.sh'
       - '.github/workflows/linux-external-drops.yml'
   workflow_dispatch:
 permissions:
@@ -37,3 +38,4 @@ jobs:
       - run: bash scripts/vendor-setup.sh
       - run: bash scripts/vendor-setup.sh --verify
       - run: xvfb-run -a bash scripts/ci/gpui-linux-vendor-tests.sh
+      - run: bash scripts/ci/gpui-wgpu-vendor-tests.sh

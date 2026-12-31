@@ -97,7 +97,8 @@ LEAST = {
 # Actions that a workflow downloads into this folder first.
 UPSTREAM_ACTIONS = '.forgejo-local-actions/'
 # Crates generated under `vendor/`; their tests are not in this repository.
-VENDORED = {'gpui_platform_windows', 'gpui-component/Cargo.toml', '/crate/Cargo.toml'}
+VENDORED = {'gpui_platform_windows', 'gpui-component/Cargo.toml', '/crate/Cargo.toml',
+            '/gpui_renderer_wgpu/Cargo.toml'}
 
 
 # --- What `cargo test` selects ---------------------------------------------------
