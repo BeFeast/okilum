@@ -1641,6 +1641,92 @@ stage_next_bundle() {
     codesign --verify --deep --strict -v "$staged_next"
     unregister "$staged_next"
 }
+visual_check_ran=0
+prepare_pre_swap_visual_helper() {
+    [[ ${OKILUM_SPRINT_VISUAL_CHECK:-0} == 1 ]] || return 0
+    if sprint_no_launch; then return 0; fi
+    if [[ -z ${visual_probe:-} || ! -f $visual_probe ]]; then
+        echo 'Sprint visual check: visual check did not run: probe script missing.'
+        return 0
+    fi
+    local -a prep_args=(--cache-dir "$root/cache")
+    if [[ -n ${OKILUM_SPRINT_VISUAL_HELPER:-} ]]; then
+        prep_args+=(--helper "$OKILUM_SPRINT_VISUAL_HELPER")
+    fi
+    python3 "$visual_probe" prepare "${prep_args[@]}" || true
+}
+recheck_before_swap() {
+    local other_rc remaining
+    if ((CLOSED_BY_SPRINT)) && ! app_is_idle; then
+        defer_for_user "$APP_IDLE" replacement || true
+        return "$SPRINT_DEFERRED"
+    fi
+    if ! remaining=$(bundle_processes okilum) || [[ -n $remaining ]]; then
+        echo 'Sprint deferred: Okilum started or process state changed during the pre-swap visual check.'
+        return "$SPRINT_DEFERRED"
+    fi
+    other_rc=0; check_no_other_running_instances || other_rc=$?
+    if ((other_rc == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi
+    ((other_rc == 0)) || return "$other_rc"
+    snapshot_sync_helper
+    if ! python3 "$reporter" --sparkle-quiet "$app"; then
+        echo 'Sprint deferred: Sparkle installer appeared during the pre-swap visual check or process list is unavailable.'
+        return "$SPRINT_DEFERRED"
+    fi
+    return 0
+}
+run_pre_swap_visual_check() {
+    visual_check_ran=0
+    [[ ${OKILUM_SPRINT_VISUAL_CHECK:-0} == 1 ]] || return 0
+    if sprint_no_launch; then
+        echo 'Sprint visual check: skipped (OKILUM_SPRINT_NO_LAUNCH=1).'
+        return 0
+    fi
+    if [[ -z ${visual_probe:-} || ! -f $visual_probe ]]; then
+        echo 'Sprint visual check: visual check did not run: probe script missing.'
+        return 0
+    fi
+    local status_file="$bootstrap/visual-status"
+    rm -f "$status_file"
+    local -a lock_args=(--cache-dir "$root/cache")
+    local -a run_args=(--cache-dir "$root/cache" --evidence-dir "$root/visual-check" --status-file "$status_file")
+    if [[ -n ${OKILUM_SPRINT_VISUAL_HELPER:-} ]]; then
+        lock_args+=(--helper "$OKILUM_SPRINT_VISUAL_HELPER")
+        run_args+=(--helper "$OKILUM_SPRINT_VISUAL_HELPER")
+    fi
+    # Check screen lock before acquiring a focus lease so locked screens never block install.
+    if python3 "$visual_probe" screen-locked "${lock_args[@]}"; then
+        echo 'Sprint visual check: skipped (screen locked); proceeding with install.'
+        return 0
+    fi
+    set_stage visual-check
+    visual_check_ran=1
+    local visual_rc=0 visual_status=''
+    if command -v machine-lease >/dev/null; then
+        machine-lease run --machine m4 --project okilum --what 'Sprint pre-swap visual check' \
+            --minutes 2 --need focus -- python3 "$visual_probe" run "$staged_next" "${build:-0}" \
+            "${run_args[@]}" || visual_rc=$?
+    else
+        python3 "$visual_probe" run "$staged_next" "${build:-0}" "${run_args[@]}" || visual_rc=$?
+    fi
+    if [[ -f $status_file ]]; then
+        IFS= read -r visual_status < "$status_file" || true
+    fi
+    if [[ $visual_status == DEFERRED ]]; then
+        echo 'Sprint deferred: pre-swap visual check deferred (running Okilum detected).'
+        return "$SPRINT_DEFERRED"
+    fi
+    if [[ $visual_status == FAILED ]]; then
+        echo 'Sprint visual check FAILED; installed Okilum was not replaced.' >&2
+        return 1
+    fi
+    if ((visual_rc != 0)); then
+        # Probe exited without recording FAILED/DEFERRED (for example machine-lease refused focus).
+        printf 'Sprint visual check: visual check did not run: focus lease or runner exited %s.\n' "$visual_rc"
+        return 0
+    fi
+    return 0
+}
 swap_sprint_bundle() {
     local swap_rc=0
     verify_target_bundle_path "$app" || return 1
@@ -2317,9 +2403,11 @@ git checkout --detach "refs/remotes/origin/$branch"
 sha=$(git rev-parse HEAD)
 # The delivery tools come from main, even when Sprint builds an older branch.
 git archive refs/remotes/origin/main scripts/dev/mac-heavy-build.py scripts/m4-smoke/lib.py \
-    scripts/m4-smoke/sprint_start.py | tar -x -C "$bootstrap"
+    scripts/m4-smoke/sprint_start.py scripts/m4-smoke/sprint_visual.py \
+    scripts/m4-smoke/vision_ocr.swift | tar -x -C "$bootstrap"
 heavy_build="$bootstrap/scripts/dev/mac-heavy-build.py"
 start_probe="$bootstrap/scripts/m4-smoke/sprint_start.py"
+visual_probe="$bootstrap/scripts/m4-smoke/sprint_visual.py"
 previous_plist="$app/Contents/Info.plist"
 if [[ ! -f $previous_plist ]]; then previous_plist="$legacy_app/Contents/Info.plist"; fi
 installed_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$previous_plist" 2>/dev/null) || installed_build=0
@@ -2576,6 +2664,8 @@ mark_waiting() {
     done
     waiting_for_close=$1
 }
+# Precompile the Swift helper before waiting for Okilum to close (up to 90s cold).
+prepare_pre_swap_visual_helper
 set_stage wait-for-install
 if ((WAIT_FOR_CLOSE)); then
     mark_waiting 1
@@ -2598,6 +2688,12 @@ while :; do
 done
 ((ready == 0)) || exit "$ready"
 if ((WAIT_FOR_CLOSE)); then mark_waiting 0; fi
+visual_rc=0; run_pre_swap_visual_check || visual_rc=$?
+((visual_rc == 0)) || exit "$visual_rc"
+if ((visual_check_ran)); then
+    recheck_rc=0; recheck_before_swap || recheck_rc=$?
+    ((recheck_rc == 0)) || exit "$recheck_rc"
+fi
 swap_sprint_bundle
 printf 'Installed Sprint app: %s (source %s)\n' "$app" "$sha"
 if [[ $legacy_app != "$app" && -e $legacy_app/Contents/MacOS/$SYNC_HELPER ]]; then

@@ -23,6 +23,7 @@ SPRINT_SCRIPTS = (
     "scripts/dev/mac-heavy-build.py",
     "scripts/m4-smoke/lib.py",
     "scripts/m4-smoke/sprint_start.py",
+    "scripts/m4-smoke/sprint_visual.py",
     "scripts/updater/sparkle.py",
     "scripts/syncthing/bundle.py",
     "scripts/third-party-notices.py",
