@@ -1933,6 +1933,27 @@ fn process_running_from_unsealed_tree_does_not_replace_it_and_next_start_repairs
 /// there is room. A present but mismatched proof still always rejects the tree.
 #[test]
 fn proofless_sealed_tree_starts_when_extract_dir_is_full_or_unwritable() {
+    // It points TMPDIR of the whole process at a folder that it deletes at the
+    // end, so other tests lost their temporary files. Run it in a process of its own.
+    const ALONE: &str = "OKILUM_TEST_OWN_PROCESS";
+    if std::env::var_os(ALONE).is_none() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!(
+            "{module}::proofless_sealed_tree_starts_when_extract_dir_is_full_or_unwritable"
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let _env = crate::unpacked::test_support::unpack_env_lock();
 
     // 1. Ordinary start: intact 8785 without proof.
