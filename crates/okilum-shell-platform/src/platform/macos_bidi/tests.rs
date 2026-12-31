@@ -393,21 +393,14 @@ fn first_strong_is_rtl(text: &str) -> bool {
 
 #[test]
 fn macos_rtl_trailing_space_repair_places_every_space_between_its_words() {
-    for negative_trailing in [true, false] {
-        let mode = if negative_trailing {
-            "coretext-negative-x"
-        } else {
-            "coretext-right-side"
-        };
-        let shape = |s: &str| repair(s, coretext_layout(s, negative_trailing));
-        for &(text, rtl) in CASES {
-            for split in [false, true] {
-                if !split && first_strong_is_rtl(text) != rtl {
-                    continue;
-                }
-                let label = format!("{mode} split={split}");
-                assert_every_space_separates_its_words(text, rtl, split, &shape, &label);
+    let shape = |s: &str| repair(s, coretext_layout(s, true));
+    for &(text, rtl) in CASES {
+        for split in [false, true] {
+            if !split && first_strong_is_rtl(text) != rtl {
+                continue;
             }
+            let label = format!("coretext-negative-x split={split}");
+            assert_every_space_separates_its_words(text, rtl, split, &shape, &label);
         }
     }
 }
@@ -501,5 +494,20 @@ fn native_shaper_places_every_space_between_its_words() {
             let label = format!("native split={split}");
             assert_every_space_separates_its_words(text, rtl, split, &shape, &label);
         }
+    }
+}
+
+/// A layout without glyphs left of the origin is right already, whatever the first
+/// strong letter says: here it is inside an isolate of a left-to-right line.
+#[test]
+fn macos_repair_moves_nothing_that_lies_inside_the_line() {
+    for text in ["\u{2067}שלום\u{2069} world ", "שלום עולם "] {
+        let xs = |layout: &LineLayout| -> Vec<Pixels> {
+            let glyphs = layout.runs.iter().flat_map(|run| run.glyphs.iter());
+            glyphs.map(|glyph| glyph.position.x).collect()
+        };
+        let before = coretext_layout(text, false);
+        let expected = xs(&before);
+        assert_eq!(xs(&repair(text, before)), expected, "{text:?}");
     }
 }

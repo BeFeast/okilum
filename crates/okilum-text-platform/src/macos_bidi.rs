@@ -54,8 +54,7 @@ pub fn repair(text: &str, mut layout: LineLayout) -> LineLayout {
         .map(|glyph| glyph.position.x)
         .reduce(Pixels::min);
 
-    // Case 1: CoreText placed trailing whitespace at negative x (left of 0),
-    // shifting visible glyphs left by `T` while keeping `width = visible + T`.
+    // Only what CoreText was seen to do: any other layout is left alone.
     if let Some(min_x) = min_trailing_x.filter(|&x| x < Pixels::ZERO) {
         let shift = -min_x;
         for run in &mut layout.runs {
@@ -65,35 +64,7 @@ pub fn repair(text: &str, mut layout: LineLayout) -> LineLayout {
             }
             run.glyphs = ShapedGlyphs::from_vec(glyphs);
         }
-        return layout;
     }
-
-    // Case 2: Trailing whitespace was placed to the right of the visible text
-    // instead of at the left end (`x = 0`) of a right-to-left line.
-    let max_visible_x = layout
-        .runs
-        .iter()
-        .flat_map(|run| run.glyphs.iter())
-        .filter(|glyph| glyph.index < trimmed)
-        .map(|glyph| glyph.position.x)
-        .reduce(Pixels::max);
-    if let (Some(ws_start), Some(max_vis)) = (min_trailing_x, max_visible_x) {
-        if ws_start > max_vis && ws_start < layout.width {
-            let ws_width = layout.width - ws_start;
-            for run in &mut layout.runs {
-                let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
-                for glyph in &mut glyphs {
-                    if glyph.index >= trimmed {
-                        glyph.position.x -= ws_start;
-                    } else {
-                        glyph.position.x += ws_width;
-                    }
-                }
-                run.glyphs = ShapedGlyphs::from_vec(glyphs);
-            }
-        }
-    }
-
     layout
 }
 
