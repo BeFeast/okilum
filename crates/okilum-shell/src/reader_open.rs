@@ -3,6 +3,8 @@ use super::reader_instance as inst;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context as _, Result};
+use okilum_core::deep_link::Position as LinkPosition;
+use okilum_shell_kit::reader_open_windows::Recorded;
 
 mod missing_note;
 #[cfg(all(feature = "reader-test-support", not(test)))]
@@ -128,7 +130,14 @@ pub(crate) fn parse_args(
                     continue;
                 }
                 Some("--reopen") => {
-                    opts.reopen = super::reader_instance::parse_reopen(&value()?)?;
+                    let requests = super::reader_instance::parse_reopen(&value()?)?;
+                    if let Some(landings) =
+                        okilum_shell_platform::reader_instance::restart_landings(&requests)
+                    {
+                        opts.restart_landings = landings;
+                    } else {
+                        opts.reopen = requests;
+                    }
                     continue;
                 }
                 Some("--update-restart-attempt") => {
@@ -1514,6 +1523,9 @@ fn focus_existing(opts: &super::Opts, cx: &mut App) -> bool {
                 if !reader.document_ready()
                     && reader.loading.as_ref().is_some_and(|load| !load.active)
                 {
+                    if cfg!(target_os = "linux") && reader.pane.queued_landing.take().is_some() {
+                        reader.pane.queued_open_note = None;
+                    }
                     reader.start_loading(opts.clone(), window, cx);
                     if let Some(saved) = opts.saved.clone() {
                         super::reader_open_windows::stands_for(handle, saved, cx);
@@ -1652,11 +1664,15 @@ pub(crate) fn open_reader_window(
             let _ = token;
         }
         let selected = opts.note.clone().unwrap_or_default();
+        let landing = shared.as_ref().and_then(|_| opts.landing.clone());
         let explicit_selection = opts.explicit_duplicate_selection;
         let root_path = opts.vault.clone();
         let full_vault = !opts.single_file;
         if let Some(saved) = opts.saved.clone() {
             super::reader_open_windows::stands_for(window.window_handle(), saved, cx);
+        }
+        if flight.is_some() {
+            crate::reader_update_restart::link_opened(window.window_handle(), &opts, cx);
         }
         let reader = cx.new(|cx| super::Reader::new(opts, window, cx));
         if full_vault {
@@ -1669,7 +1685,7 @@ pub(crate) fn open_reader_window(
         }
         if let Some(session) = shared {
             reader.update(cx, |reader, cx| {
-                reader.attach_session(session, selected, explicit_selection, window, cx)
+                reader.attach_session(session, (selected, landing), explicit_selection, window, cx)
             });
         }
         // The draw below is the window's first frame: let it show the note.
@@ -1826,6 +1842,8 @@ pub(super) fn duplicate_selected_window(
     duplicate_window_with_selection(source, (Some(note), Some(root)), None, None, cx)
 }
 
+type RestoredWindow = (usize, Recorded, Option<LinkPosition>);
+
 /// `duplicate_window` for a restored window opened behind `behind`
 /// (`open_reader_window`). The source shares its session only once its vault
 /// is prepared and its incremental baseline is built (`share_session`), which
@@ -1834,7 +1852,7 @@ pub(crate) fn duplicate_window_behind(
     source: WeakEntity<super::Reader>,
     note: Option<String>,
     behind: Option<AnyWindowHandle>,
-    restored: Option<(usize, super::reader_open_windows::Recorded)>,
+    restored: Option<RestoredWindow>,
     cx: &mut App,
 ) -> Task<bool> {
     duplicate_window_with_selection(source, (note, None), behind, restored, cx)
@@ -1844,10 +1862,13 @@ fn duplicate_window_with_selection(
     source: WeakEntity<super::Reader>,
     (note, selected_root): (Option<String>, Option<PathBuf>),
     behind: Option<AnyWindowHandle>,
-    restored: Option<(usize, super::reader_open_windows::Recorded)>,
+    restored: Option<RestoredWindow>,
     cx: &mut App,
 ) -> Task<bool> {
-    let (frame_slot, saved) = restored.unzip();
+    let (frame_slot, saved, landing) = restored
+        .map_or_else(Default::default, |(slot, saved, landing)| {
+            (Some(slot), Some(saved), landing)
+        });
     cx.spawn(async move |cx| loop {
         let outcome = source.update(cx, |reader, cx| {
             if selected_root
@@ -1863,6 +1884,7 @@ fn duplicate_window_with_selection(
                     note.clone()
                         .unwrap_or_else(|| reader.pane.current_rel.clone()),
                 ),
+                landing: landing.clone(),
                 session_directory: reader.session_directory.clone(),
                 use_html: reader.pane.use_html,
                 defer_loading: true,
@@ -2089,6 +2111,7 @@ fn choose_link_vault(
         ..window_options(cx)
     };
     let result = cx.open_window(options, move |window, cx| {
+        inst::hold_for_window(window.window_handle(), flight, cx);
         window.set_window_title("Okilum — Open link");
         let view = cx.new(|_| LinkVaultChoice {
             vault,
@@ -2104,7 +2127,6 @@ fn choose_link_vault(
         match result.await {
             Ok(handle) => {
                 cx.update(|cx| {
-                    inst::hold_for_window(handle.into(), flight, cx);
                     cx.global_mut::<LinkChooser>().0 = Some(handle.into());
                 });
             }

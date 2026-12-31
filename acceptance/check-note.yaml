@@ -1,0 +1,74 @@
+# Read a note with a missing destination, check it, and jump to its source.
+# Replace the note in Edit, then check the unsaved text before saving.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+generate:
+  - path: Notes/Release.md
+    kind: text
+    text: &original |-
+      # Release plan
+
+      See [the draft](missing-release.md).
+open: Notes/Release.md
+region: [0, 0, 1366, 768]
+ready_text: Release plan
+steps:
+  - id: open-document-actions
+    click: [1058, 69]
+    wait: 0.8
+    region: [740, 92, 610, 670]
+    text: Check note
+  - id: report-missing-document
+    click_word: {word: Check, region: [740, 92, 610, 670]}
+    wait: 0.8
+    text:
+      - Line 3
+      - Document not found
+  - id: jump-to-diagnostic
+    click_word: {word: Document, below: Check}
+    wait: 2
+    # The source replaces the list, so the list's own words must be gone.
+    text: Line 3
+    text_absent: Document not found
+    vault_text:
+      Notes/Release.md: *original
+  - id: close-source-location
+    keys: [Escape]
+    wait: 2
+    text_absent: Line 3
+  - id: open-edit
+    keys: [e]
+    mods: [ctrl]
+    wait: 0.8
+    text: missing-release.md
+  # Keep the normal focus-loss save and the idle autosave from committing the
+  # edit, so the disk and the visible buffer are distinct for the assertion.
+  - id: refuse-folder-writes
+    vault_chmod: {Notes: '555'}
+  - id: select-source
+    keys: [a]
+    mods: [ctrl]
+    wait: 0.2
+  - id: replace-in-edit
+    type: Updated release plan.
+    text: Updated release plan
+  - id: reopen-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.5
+  - id: find-check-edited-note
+    type: Check note
+    wait: 1
+    region: [364, 146, 638, 34]
+    text: Check note
+  - id: report-clean-unsaved-source
+    keys: [Return]
+    wait: 0.8
+    text: No issues found
+    vault_text:
+      Notes/Release.md: *original
+  - id: restore-folder-permissions
+    vault_chmod: {Notes: '755'}

@@ -34,7 +34,7 @@ pub mod recovery;
 pub mod xdg;
 pub use failed_update::{
     decide_release, BuildIdentity, FailedUpdate, FailedUpdateTracker, ReleasePolicy,
-    RollbackEventOutcome, FAILED_LAST_TIME_SENTENCE, RESTORED_MESSAGE,
+    RollbackEventOutcome, FAILED_LAST_TIME_SENTENCE, MANUAL_RESTORED_MESSAGE, RESTORED_MESSAGE,
 };
 pub use launch_notice::{take_launch_notice, LaunchNotice, Refusal};
 pub use recovery::{

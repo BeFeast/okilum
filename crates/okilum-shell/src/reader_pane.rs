@@ -78,6 +78,7 @@ pub(super) struct Surface {
     /// evidence is cleared separately during same-document verification.
     pub link_presentations: prepared_links::States,
     pub link_preparation_generation: u64,
+    pub note_check_task: Option<Task<()>>,
     pub link_original_source: Option<Arc<str>>,
     pub link_rendered_source: Option<Arc<str>>,
     pub link_identities: Arc<Vec<okilum_core::document_links::prepared::LinkIdentity>>,
@@ -186,6 +187,7 @@ impl Surface {
             prepared_links: Arc::default(),
             link_presentations: Arc::default(),
             link_preparation_generation: 0,
+            note_check_task: None,
             link_original_source: None,
             link_rendered_source: None,
             link_identities: Arc::default(),

@@ -104,6 +104,7 @@ pub enum PaletteItem {
     CopyForAgent,
     CopyLinkToBlock,
     ShareNote,
+    CheckNote,
     AgentQueueEdit,
     PasteFromJira,
     OpenTerminal,
@@ -149,6 +150,7 @@ pub struct PaletteCommandContext<'a> {
     pub read_copy_available: bool,
     pub use_html: bool,
     pub markdown_editing: bool,
+    pub can_check_note: bool,
     pub read_only: bool,
     pub single_file: bool,
     pub has_selected_file: bool,
@@ -195,6 +197,7 @@ pub fn palette_key(
         PaletteItem::CopyForAgent => "copy-for-agent".into(),
         PaletteItem::CopyLinkToBlock => "copy-link-to-block".into(),
         PaletteItem::ShareNote => "share-note".into(),
+        PaletteItem::CheckNote => "check-note".into(),
         PaletteItem::AgentQueueEdit => "agent-queue-edit".into(),
         PaletteItem::PasteFromJira => "paste-from-jira".into(),
         PaletteItem::SwitchWindowMode => "switch-window-mode".into(),
@@ -247,6 +250,9 @@ pub fn assemble_items(
         }
     }
     if !query.is_empty() {
+        if commands.can_check_note && "check note".contains(&query) {
+            items.push((PaletteSection::Files, PaletteItem::CheckNote));
+        }
         if (commands.read_copy_available || commands.markdown_editing)
             && "copy as jira".contains(&query)
         {
@@ -1153,6 +1159,7 @@ mod tests {
             read_copy_available: false,
             use_html: false,
             markdown_editing: false,
+            can_check_note: false,
             read_only: true,
             single_file: false,
             has_selected_file: true,
@@ -1205,6 +1212,7 @@ mod tests {
             read_copy_available,
             use_html: false,
             markdown_editing: false,
+            can_check_note: false,
             read_only: false,
             single_file,
             has_selected_file: true,

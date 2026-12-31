@@ -169,6 +169,7 @@ mod launches {
             update_refused: None,
             update_rolled_back: false,
             update_rolled_back_stage: None,
+            update_restored_manually: false,
         }
     }
 

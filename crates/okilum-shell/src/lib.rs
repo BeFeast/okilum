@@ -38,8 +38,6 @@ mod folder_service;
 mod test_build;
 use okilum_shell_kit::headless_probe;
 use okilum_shell_logs::{kubernetes_workspace, reader_log_kubernetes, reader_log_sftp};
-#[cfg(target_os = "linux")]
-use okilum_shell_platform::gpu_warmup;
 mod linux_sprint;
 mod open_in;
 mod prepared_links;
@@ -92,6 +90,7 @@ mod reader_feedback;
 mod reader_file_copy;
 mod reader_files;
 mod reader_find_field;
+mod reader_note_check;
 use okilum_shell_text::reader_fonts;
 mod reader_har;
 #[cfg(target_os = "linux")]
@@ -469,6 +468,7 @@ struct Opts {
     retry: bool,
     /// Exact window set supplied by the updater, independent of launch defaults.
     restart_windows: Vec<reader_update_restart::Window>,
+    restart_landings: Vec<Option<okilum_core::deep_link::Position>>,
     /// Windows Restart now attempt this relaunch may report on (#3756).
     update_restart_attempt: Option<String>,
     /// An explicit CLI/OS open created this empty Markdown file (#1835).
@@ -975,11 +975,6 @@ pub fn run() {
     if let Some(call) = okilum_cored::app_call() {
         std::process::exit(call.run(linux_sprint::enabled(), linux_sprint::initialize));
     }
-    // The GPU pipeline warm-up helper (#3563): compile, report, exit.
-    #[cfg(target_os = "linux")]
-    if let Some(code) = gpu_warmup::child_entry() {
-        std::process::exit(code);
-    }
     // OpenSSH runs this binary as SSH_ASKPASS for a remote Markdown link
     // (#1610): forward the prompt to the running app and exit before any
     // app, updater or GUI initialization.
@@ -1231,15 +1226,6 @@ pub fn run() {
     };
     drop(instance_phase);
     let _instance_lock = instance.clone();
-    // A helper process compiles GPUI's pipelines into Mesa's shader cache
-    // while GPUI starts; the launch callback waits for it (#3563).
-    #[cfg(target_os = "linux")]
-    if _instance_lock.is_some() {
-        let trace = diagnostics.clone();
-        gpu_warmup::start(Arc::new(move |event, details| {
-            trace.event(event, details);
-        }));
-    }
     // Only the instance that owns the profile answers paired computers (#2589).
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let serves_sync = _instance_lock.is_some();
@@ -1670,10 +1656,6 @@ pub fn run() {
         .detach();
         cx.activate(true);
         drop(appearance_phase);
-        // Before any window (Reader, entry, draft, harness) creates a renderer,
-        // after CPU-only app init so the warmup helper overlaps with it (#3906).
-        #[cfg(target_os = "linux")]
-        gpu_warmup::wait(Some(|event, details| diagnostics.event(event, details)));
         #[cfg(feature = "project-ui-harness")]
         if project::open_harness(cx) {
             return;

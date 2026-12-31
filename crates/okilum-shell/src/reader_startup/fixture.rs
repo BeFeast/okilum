@@ -107,6 +107,12 @@ impl UpdateRestart {
         }])
     }
 
+    /// These windows and then those of `other`.
+    pub fn and(mut self, other: Self) -> Self {
+        self.0.extend(other.0);
+        self
+    }
+
     pub fn restore(self, state: PathBuf, cx: &mut App) {
         let opts = Opts {
             restart_windows: self.0,
@@ -115,6 +121,13 @@ impl UpdateRestart {
             ..Default::default()
         };
         crate::reader_update_restart::restore(opts, cx).detach();
+    }
+
+    /// Hold the next `restore` until the returned sender is dropped (#4548).
+    pub fn hold_next_restore(cx: &mut App) -> async_channel::Sender<()> {
+        let (tx, rx) = async_channel::bounded(1);
+        cx.set_global(crate::reader_update_restart::RestoreHold(Some(rx)));
+        tx
     }
 }
 

@@ -717,6 +717,7 @@ mod update_restart_round2 {
             update_refused: None,
             update_rolled_back: false,
             update_rolled_back_stage: None,
+            update_restored_manually: false,
         }
     }
 
@@ -974,6 +975,7 @@ mod update_restart_round2 {
             update_refused: None,
             update_rolled_back: false,
             update_rolled_back_stage: None,
+            update_restored_manually: false,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![dashboard_req]).unwrap()
@@ -1036,6 +1038,7 @@ mod update_restart_round2 {
             update_refused: None,
             update_rolled_back: false,
             update_rolled_back_stage: None,
+            update_restored_manually: false,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![topic_req]).unwrap()
@@ -2361,6 +2364,7 @@ mod update_restart_round2 {
             update_refused: None,
             update_rolled_back: false,
             update_rolled_back_stage: None,
+            update_restored_manually: false,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![reopen_req]).unwrap()
@@ -2700,5 +2704,755 @@ mod update_restart_round2 {
         );
         cx.quit();
         queue.restart();
+    }
+
+    #[test]
+    fn i4547_refuses_update_restart_on_another_vault_during_deleted_note_question() {
+        use gpui_component::WindowExt as _;
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        let (dispatcher, mut cx) = seeded_cx(1);
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let v1 = fixture.path().join("DelVault1");
+        let v2 = fixture.path().join("DelVault2");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+        let (v1, v2) = (v1.canonicalize().unwrap(), v2.canonicalize().unwrap());
+        std::fs::write(v1.join("first.md"), "# First\nonly in memory\n").unwrap();
+        std::fs::write(v2.join("target.md"), "# Target\n").unwrap();
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        cx.update(|cx| {
+            okilum_shell::reader_editor_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_ui_state(&state, cx);
+            reader_open_fixture::reader_ui_state::set_vault_open("current", cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+        });
+        let (_editor, visual) = okilum_shell::reader_editor_fixture::EditorReader::open(
+            okilum_shell::reader_editor_fixture::Opts {
+                vault: Some(v1.clone()),
+                note: Some("first.md".into()),
+                session_directory: Some(state.clone()),
+                ..Default::default()
+            },
+            &mut cx,
+        );
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let v1_reader = reader_open_fixture::reader_of(&v1, cx).unwrap();
+            reader_open_fixture::focused(v1_reader, cx);
+            queue.clone().serve(cx, dispatch_request);
+        });
+        std::fs::remove_file(v1.join("first.md")).unwrap();
+
+        let mut req = bare_intent();
+        req.vault = Some(v2.clone());
+        req.note = Some("target.md".into());
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+        let mut dialog_open = false;
+        for _ in 0..400 {
+            if visual.update(|window, cx| window.has_active_dialog(cx)) {
+                dialog_open = true;
+                break;
+            }
+            if !dispatcher.tick(false) {
+                visual.executor().advance_clock(Duration::from_millis(50));
+            }
+        }
+        assert!(
+            dialog_open,
+            "deleted-note question must open for replace_vault"
+        );
+
+        let armed = Rc::new(std::cell::Cell::new(false));
+        let armed_copy = armed.clone();
+        let err = visual
+            .update(|_, cx| {
+                run_update_restart(
+                    cx,
+                    okilum_shell::reader_loading_fixture::reader_update_restart::prepare,
+                    |_| {
+                        armed_copy.set(true);
+                        Ok(())
+                    },
+                )
+            })
+            .expect_err("update restart must be refused while deleted-note question is open");
+        assert!(!armed.get(), "arm must not run when restart is refused");
+        let reason = okilum_shell_kit::restart_refusal::text(&err, None);
+        assert!(
+            reason.contains("deleted note") && reason.contains("stay open"),
+            "unexpected refusal reason: {reason}"
+        );
+        assert!(
+            visual.update(|window, cx| window.has_active_dialog(cx)),
+            "question must stay open after refused restart"
+        );
+
+        click_selector(visual, "deleted-note-dont-save");
+        for _ in 0..400 {
+            let done = visual.update(|_, cx| {
+                let snaps = reader_startup_fixture::reader_snapshots(cx);
+                snaps.len() == 1 && snaps[0].vault_root == v2 && snaps[0].current_rel == "target.md"
+            });
+            if done {
+                break;
+            }
+            if !dispatcher.tick(false) {
+                visual.executor().advance_clock(Duration::from_millis(50));
+            }
+        }
+        let args = visual
+            .update(|_, cx| {
+                run_update_restart(
+                    cx,
+                    okilum_shell::reader_loading_fixture::reader_update_restart::prepare,
+                    |args| Ok(args.to_vec()),
+                )
+            })
+            .expect("restart must succeed after answering deleted-note question");
+        assert!(
+            args.iter().any(|a| a == v2.as_os_str()) && args.iter().any(|a| a == "target.md"),
+            "restart args must carry vault 2 target.md: {args:?}"
+        );
+        quit_cancelled();
+        cx.quit();
+        queue.restart();
+    }
+
+    #[test]
+    fn i4547_refuses_update_restart_when_note_deleted_during_load() {
+        use gpui_component::WindowExt as _;
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        let (dispatcher, mut cx) = seeded_cx(1);
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let vault = fixture.path().join("DelMidLoad");
+        std::fs::create_dir_all(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        std::fs::write(vault.join("first.md"), "# First\nonly in memory\n").unwrap();
+        std::fs::write(vault.join("asked.md"), "# Asked\n").unwrap();
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        cx.update(|cx| {
+            okilum_shell::reader_editor_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_ui_state(&state, cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+        });
+        let (_editor, visual) = okilum_shell::reader_editor_fixture::EditorReader::open(
+            okilum_shell::reader_editor_fixture::Opts {
+                vault: Some(vault.clone()),
+                note: Some("first.md".into()),
+                session_directory: Some(state.clone()),
+                ..Default::default()
+            },
+            &mut cx,
+        );
+        visual.run_until_parked();
+        visual.update(|_, cx| queue.clone().serve(cx, dispatch_request));
+
+        // Request asked.md while first.md still exists on disk; delete first.md
+        // once asked.md begins preparing so the question opens in accept_prepared_document_using.
+        let mut req = bare_intent();
+        req.vault = Some(vault.clone());
+        req.note = Some("asked.md".into());
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+        let mut deleted_mid_load = false;
+        let mut dialog_open = false;
+        for _ in 0..400 {
+            let (captured, has_dialog) = visual.update(|window, cx| {
+                (
+                    okilum_shell::reader_loading_fixture::reader_update_restart::capture(cx),
+                    window.has_active_dialog(cx),
+                )
+            });
+            if !deleted_mid_load && captured_has(&captured, &vault, Some("asked.md")) && !has_dialog
+            {
+                std::fs::remove_file(vault.join("first.md")).unwrap();
+                deleted_mid_load = true;
+            }
+            if has_dialog {
+                dialog_open = true;
+                break;
+            }
+            if !dispatcher.tick(false) {
+                visual.executor().advance_clock(Duration::from_millis(50));
+            }
+        }
+        assert!(
+            deleted_mid_load,
+            "must delete first.md while asked.md is preparing"
+        );
+        assert!(
+            dialog_open,
+            "deleted-note question must open at end of load"
+        );
+
+        let armed = Rc::new(std::cell::Cell::new(false));
+        let armed_copy = armed.clone();
+        let err = visual
+            .update(|_, cx| {
+                run_update_restart(
+                    cx,
+                    okilum_shell::reader_loading_fixture::reader_update_restart::prepare,
+                    |_| {
+                        armed_copy.set(true);
+                        Ok(())
+                    },
+                )
+            })
+            .expect_err("update restart must be refused while end-of-load question is open");
+        assert!(!armed.get(), "arm must not run when restart is refused");
+        let reason = okilum_shell_kit::restart_refusal::text(&err, None);
+        assert!(
+            reason.contains("deleted note") && reason.contains("stay open"),
+            "unexpected refusal reason: {reason}"
+        );
+
+        click_selector(visual, "deleted-note-dont-save");
+        for _ in 0..400 {
+            let done = visual.update(|_, cx| {
+                let snaps = reader_startup_fixture::reader_snapshots(cx);
+                snaps.len() == 1 && snaps[0].current_rel == "asked.md"
+            });
+            if done {
+                break;
+            }
+            if !dispatcher.tick(false) {
+                visual.executor().advance_clock(Duration::from_millis(50));
+            }
+        }
+        let args = visual
+            .update(|_, cx| {
+                run_update_restart(
+                    cx,
+                    okilum_shell::reader_loading_fixture::reader_update_restart::prepare,
+                    |args| Ok(args.to_vec()),
+                )
+            })
+            .expect("restart must succeed after answering end-of-load question");
+        assert!(
+            args.iter().any(|a| a == "asked.md"),
+            "restart args must carry asked.md: {args:?}"
+        );
+        quit_cancelled();
+        cx.quit();
+        queue.restart();
+    }
+
+    #[test]
+    fn i4547_refuses_update_restart_for_in_memory_deleted_note_and_clears_on_answer_or_close() {
+        use gpui_component::WindowExt as _;
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        let (dispatcher, mut cx) = seeded_cx(1);
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let v1 = fixture.path().join("DelMem1");
+        let v2 = fixture.path().join("DelMem2");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+        let (v1, v2) = (v1.canonicalize().unwrap(), v2.canonicalize().unwrap());
+        std::fs::write(v1.join("first.md"), "# First\nonly in memory\n").unwrap();
+        std::fs::write(v1.join("asked.md"), "# Asked\n").unwrap();
+        std::fs::write(v2.join("other.md"), "# Other\n").unwrap();
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        cx.update(|cx| {
+            okilum_shell::reader_editor_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_ui_state(&state, cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+        });
+        let (_editor, visual) = okilum_shell::reader_editor_fixture::EditorReader::open(
+            okilum_shell::reader_editor_fixture::Opts {
+                vault: Some(v1.clone()),
+                note: Some("first.md".into()),
+                session_directory: Some(state.clone()),
+                ..Default::default()
+            },
+            &mut cx,
+        );
+        visual.run_until_parked();
+        // Open a second window (no deleted note) to verify refusal applies across
+        // windows and clears when the asking window is answered or closed.
+        visual.update(|_, cx| {
+            let _ = reader_open_fixture::open_window(
+                Opts {
+                    vault: Some(v2.clone()),
+                    note: Some("other.md".into()),
+                    session_directory: Some(state.clone()),
+                    cache_base_override: Some(fixture.path().join("cache")),
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        for _ in 0..30 {
+            visual.executor().advance_clock(Duration::from_millis(100));
+            visual.run_until_parked();
+        }
+        visual.update(|_, cx| queue.clone().serve(cx, dispatch_request));
+        std::fs::remove_file(v1.join("first.md")).unwrap();
+
+        let trigger = |state: &std::path::Path,
+                       v1: &std::path::Path,
+                       visual: &mut gpui::VisualTestContext| {
+            let mut req = bare_intent();
+            req.vault = Some(v1.to_path_buf());
+            req.note = Some("asked.md".into());
+            assert!(matches!(
+                connect_reserved(state.to_path_buf(), req, None).unwrap(),
+                Instance::Forwarded
+            ));
+            for _ in 0..400 {
+                if visual.update(|window, cx| window.has_active_dialog(cx)) {
+                    return true;
+                }
+                if !dispatcher.tick(false) {
+                    visual.executor().advance_clock(Duration::from_millis(50));
+                }
+            }
+            false
+        };
+
+        assert!(trigger(&state, &v1, visual), "question must open");
+        assert!(
+            visual
+                .update(|_, cx| {
+                    okilum_shell::reader_loading_fixture::reader_update_restart::prepare(cx)
+                })
+                .is_err(),
+            "restart must be refused while window 1 asks about unedited deleted note"
+        );
+        // Question answered (Cancel): refusal clears and restart succeeds.
+        click_selector(visual, "deleted-note-cancel");
+        assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(
+            visual
+                .update(|_, cx| {
+                    okilum_shell::reader_loading_fixture::reader_update_restart::prepare(cx)
+                })
+                .is_ok(),
+            "restart must succeed after Cancel"
+        );
+
+        // Trigger again, verify refusal, then close window 1 -> refusal clears for window 2.
+        assert!(trigger(&state, &v1, visual), "question must open again");
+        assert!(
+            visual
+                .update(|_, cx| {
+                    okilum_shell::reader_loading_fixture::reader_update_restart::prepare(cx)
+                })
+                .is_err(),
+            "restart must be refused while window 1 asks again"
+        );
+        visual.update(|window, _| window.remove_window());
+        drain_timers(&mut cx, 10);
+        let args = cx
+            .update(okilum_shell::reader_loading_fixture::reader_update_restart::prepare)
+            .expect("restart must succeed after the asking window is closed");
+        assert!(
+            args.iter().any(|a| a == v2.as_os_str()),
+            "remaining window 2 must still be captured: {args:?}"
+        );
+        quit_cancelled();
+        cx.quit();
+        queue.restart();
+    }
+
+    #[gpui::test]
+    fn i4548_hung_restore_serves_link_in_time_and_late_restore_does_not_open_second_copy(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let vault = fixture.path().join("HungVault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        std::fs::write(vault.join("A.md"), "# A\n").unwrap();
+
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        let release_restore = cx.update(|cx| {
+            reader_startup_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_open_windows(state.clone(), cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            queue.clone().serve(cx, dispatch_request);
+            let release = UpdateRestart::hold_next_restore(cx);
+            UpdateRestart::without_note(vault.clone()).restore(state.clone(), cx);
+            release
+        });
+
+        // Forward a link for HungVault while restore is hung.
+        let mut req = bare_intent();
+        req.vault = Some(vault.clone());
+        req.note = Some("A.md".into());
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+
+        // Advance past the serve-hold timeout while restore is still hung.
+        for _ in 0..80 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            let opened = cx.update(|cx| {
+                let snaps = reader_startup_fixture::reader_snapshots(cx);
+                snaps.len() == 1 && snaps[0].vault_root == vault && snaps[0].current_rel == "A.md"
+            });
+            if opened {
+                break;
+            }
+        }
+        let snaps_before = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx));
+        assert_eq!(
+            snaps_before.len(),
+            1,
+            "link must be served after serve-hold timeout while restore is still hung"
+        );
+        assert_eq!(snaps_before[0].current_rel, "A.md");
+
+        // Now let the hung restore finish late: it must NOT open a second copy.
+        drop(release_restore);
+        drain_timers(cx, 60);
+        let snaps_after = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx));
+        cx.quit();
+        queue.restart();
+        assert_eq!(
+            snaps_after.len(),
+            1,
+            "late-ending restore must not open a second copy of the vault window"
+        );
+    }
+
+    /// Restores `saved` late, after the link `req` was served, and returns the
+    /// notes of the windows that are open then (#4548).
+    fn i4548_notes_after_late_restore(
+        cx: &mut gpui::TestAppContext,
+        saved: UpdateRestart,
+        req: LaunchIntent,
+    ) -> Vec<String> {
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path().join("state");
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        let release_restore = cx.update(|cx| {
+            reader_startup_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_open_windows(state.clone(), cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            queue.clone().serve(cx, dispatch_request);
+            let release = UpdateRestart::hold_next_restore(cx);
+            saved.restore(state.clone(), cx);
+            release
+        });
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+        drain_timers(cx, 80);
+        let before = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx).len());
+        assert_eq!(before, 1, "the link is served while restore still hangs");
+        drop(release_restore);
+        drain_timers(cx, 100);
+        let mut notes: Vec<_> = cx.update(|cx| {
+            let snaps = reader_startup_fixture::reader_snapshots(cx);
+            snaps.into_iter().map(|snap| snap.current_rel).collect()
+        });
+        notes.sort();
+        cx.quit();
+        queue.restart();
+        notes
+    }
+
+    #[gpui::test]
+    fn i4548_late_restore_keeps_every_other_saved_file(cx: &mut gpui::TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().canonicalize().unwrap();
+        for note in ["A.md", "B.md"] {
+            std::fs::write(folder.join(note), "# Note\n").unwrap();
+        }
+        // Two single files of one folder; the link opened the second.
+        let mut req = bare_intent();
+        req.vault = Some(folder.clone());
+        req.note = Some("B.md".into());
+        req.single_file = true;
+        let saved = UpdateRestart::quick(folder.clone(), "A.md")
+            .and(UpdateRestart::quick(folder.clone(), "B.md"));
+        assert_eq!(
+            i4548_notes_after_late_restore(cx, saved, req),
+            ["A.md", "B.md"],
+            "a link to one file must not drop the saved window of another"
+        );
+    }
+
+    #[gpui::test]
+    fn i4548_window_of_a_link_stands_for_its_own_file_only(cx: &mut gpui::TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().canonicalize().unwrap();
+        for note in ["A.md", "B.md", "C.md"] {
+            std::fs::write(folder.join(note), "# Note\n").unwrap();
+        }
+        let mut req = bare_intent();
+        req.vault = Some(folder.clone());
+        req.note = Some("C.md".into());
+        req.single_file = true;
+        let saved = UpdateRestart::quick(folder.clone(), "A.md")
+            .and(UpdateRestart::quick(folder.clone(), "B.md"));
+        assert_eq!(
+            i4548_notes_after_late_restore(cx, saved, req),
+            ["A.md", "B.md", "C.md"],
+            "a link to a third file replaces no saved window"
+        );
+    }
+
+    /// The link's window did not load its file or vault: the saved window stays saved.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn i4548_window_that_did_not_load_keeps_the_saved_file(cx: &mut gpui::TestAppContext) {
+        assert!(i4548_saved_entry_outlives_a_load_that_ends_early(cx, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i4548_window_that_did_not_load_keeps_the_saved_vault() {
+        // The load can be over before a step sees its window; not with every seed.
+        let cancelled = (1..=12)
+            .filter(|seed| {
+                let (_, mut cx) = seeded_cx(*seed);
+                i4548_saved_entry_outlives_a_load_that_ends_early(&mut cx, false)
+            })
+            .count();
+        assert!(cancelled > 0, "no load was cancelled");
+    }
+
+    #[cfg(unix)]
+    fn i4548_saved_entry_outlives_a_load_that_ends_early(
+        cx: &mut gpui::TestAppContext,
+        single_file: bool,
+    ) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().canonicalize().unwrap().join("state");
+        let folder = fixture.path().canonicalize().unwrap().join("SavedFolder");
+        std::fs::create_dir(&folder).unwrap();
+        let note = folder.join("B.md");
+        std::fs::write(&note, "# B\n").unwrap();
+        if single_file {
+            std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(std::fs::read(&note).is_err(), "control: not root");
+        }
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        let release = cx.update(|cx| {
+            // Opens the window before its first note is ready.
+            reader_open_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_open_windows(state.clone(), cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            queue.clone().serve(cx, dispatch_request);
+            let release = UpdateRestart::hold_next_restore(cx);
+            match single_file {
+                true => UpdateRestart::quick(folder.clone(), "B.md"),
+                false => UpdateRestart::without_note(folder.clone()),
+            }
+            .restore(state.clone(), cx);
+            release
+        });
+        // The limit is over, so the link is served at once.
+        drain_timers(cx, 60);
+        let mut req = bare_intent();
+        req.vault = Some(folder.clone());
+        req.note = single_file.then(|| "B.md".into());
+        req.single_file = single_file;
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+        if single_file {
+            drain_timers(cx, 80);
+        } else {
+            // Cancel the vault's load as soon as its window is there.
+            let mut idle = 0;
+            for _ in 0..20_000 {
+                if cx.update(|cx| !cx.windows().is_empty()) {
+                    break;
+                }
+                if !cx.executor().tick() {
+                    // The request comes from a thread of its own. Moving the
+                    // clock runs every ready task at once, the whole load too.
+                    std::thread::sleep(Duration::from_millis(2));
+                    idle += 1;
+                    if idle % 50 == 0 {
+                        cx.executor().advance_clock(Duration::from_millis(20));
+                    }
+                }
+            }
+            cx.update(|cx| reader_startup_fixture::cancel_loading(&folder, cx));
+            drain_timers(cx, 30);
+            let snaps = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx));
+            let phase = snaps.first().and_then(|snap| snap.load_phase.clone());
+            if phase.as_deref() != Some("Preparation cancelled") {
+                cx.quit();
+                queue.restart();
+                return false;
+            }
+        }
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1, "the link's window");
+        drop(release);
+        drain_timers(cx, 60);
+        let open = cx.update(|cx| cx.windows().len());
+        // Without its window only the saved entry can name the folder.
+        cx.update(|cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        drain_timers(cx, 10);
+        cx.update(reader_startup_fixture::record_open_windows);
+        drain_timers(cx, 30);
+        let saved = std::fs::read_to_string(state.join("open-windows.json")).unwrap_or_default();
+        cx.quit();
+        queue.restart();
+        assert_eq!(open, 1, "no second window of the same target");
+        assert!(saved.contains("SavedFolder"), "must stay saved: {saved}");
+        true
+    }
+
+    #[gpui::test]
+    fn i4548_late_restore_keeps_a_second_window_of_the_vault(cx: &mut gpui::TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let vault = fixture.path().canonicalize().unwrap();
+        std::fs::write(vault.join("A.md"), "# A\n").unwrap();
+        let mut req = bare_intent();
+        req.vault = Some(vault.clone());
+        req.note = Some("A.md".into());
+        let saved =
+            UpdateRestart::without_note(vault.clone()).and(UpdateRestart::without_note(vault));
+        assert_eq!(
+            i4548_notes_after_late_restore(cx, saved, req).len(),
+            2,
+            "the link stands for one of the two saved windows, not for both"
+        );
+    }
+
+    /// The link's window exists but shows nothing yet when the late restore goes on.
+    #[test]
+    fn i4548_late_restore_waits_for_a_file_window_that_still_loads() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for seed in 1..=5 {
+            quit_cancelled();
+            let (dispatcher, mut cx) = seeded_cx(seed);
+            let fixture = tempfile::tempdir().unwrap();
+            let folder = fixture.path().canonicalize().unwrap();
+            let state = folder.join("state");
+            std::fs::write(folder.join("B.md"), "# B\n").unwrap();
+            let Instance::Primary(lock, rx) =
+                connect_reserved(state.clone(), bare_intent(), None).unwrap()
+            else {
+                panic!("primary");
+            };
+            let queue = Queue::new(lock, rx);
+            let mut release = Some(cx.update(|cx| {
+                // Opens the window before its first note is ready.
+                reader_open_fixture::test_init(cx);
+                reader_startup_fixture::install_open(cx);
+                reader_startup_fixture::install_open_windows(state.clone(), cx);
+                reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                queue.clone().serve(cx, dispatch_request);
+                let release = UpdateRestart::hold_next_restore(cx);
+                UpdateRestart::quick(folder.clone(), "B.md").restore(state.clone(), cx);
+                release
+            }));
+            drain_timers(&mut cx, 60);
+            let mut req = bare_intent();
+            // By path: with a folder and a note the file is read before the window opens.
+            req.open_path = Some(folder.join("B.md"));
+            req.single_file = true;
+            assert!(matches!(
+                connect_reserved(state.clone(), req, None).unwrap(),
+                Instance::Forwarded
+            ));
+            let mut idle = 0;
+            for _ in 0..5000 {
+                let loading = cx.update(|cx| {
+                    cx.windows().len() == 1
+                        && reader_startup_fixture::reader_snapshots(cx).is_empty()
+                });
+                if loading {
+                    release.take();
+                    break;
+                }
+                if !dispatcher.tick(false) {
+                    // The request comes from a thread of its own. Moving the
+                    // clock runs every ready task at once, the whole load too.
+                    std::thread::sleep(Duration::from_millis(2));
+                    idle += 1;
+                    if idle % 50 == 0 {
+                        cx.executor().advance_clock(Duration::from_millis(20));
+                    }
+                }
+            }
+            assert!(
+                release.is_none(),
+                "seed {seed}: never saw the loading window"
+            );
+            drain_timers(&mut cx, 100);
+            let open = cx.update(|cx| cx.windows().len());
+            cx.quit();
+            queue.restart();
+            assert_eq!(open, 1, "seed {seed}: B.md must not open twice");
+        }
     }
 }

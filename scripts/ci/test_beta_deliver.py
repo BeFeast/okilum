@@ -1101,6 +1101,7 @@ class UnpackedHelpers(unittest.TestCase):
         from unittest import mock
 
         for point in (
+            'first_image_sync',
             'unpack',
             'seal',
             'rename',
@@ -1108,6 +1109,8 @@ class UnpackedHelpers(unittest.TestCase):
             'fsync_parent',
             'write_active',
             'post_select_sync',
+            'persistent_post_select_sync',
+            'persistent_post_select_with_stale_receipt',
         ):
             with self.subTest(point=point), tempfile.TemporaryDirectory() as scratch:
                 root = Path(scratch)
@@ -1121,7 +1124,8 @@ class UnpackedHelpers(unittest.TestCase):
                 prev_runtime.parent.mkdir(parents=True)
                 prev_runtime.write_bytes(b'#!/bin/sh\n')
                 prev_runtime.chmod(0o755)
-                D.write_private_atomic(share / '.unpacked-active', '8898\n')
+                stale_receipt = point == 'persistent_post_select_with_stale_receipt'
+                D.write_private_atomic(share / '.unpacked-active', '8899\n' if stale_receipt else '8898\n')
 
                 new_bytes = b'\x7fELF' + b'\x00' * 4 + b'AI\x02' + b'new-payload'
                 new_file = root / 'new.AppImage'
@@ -1156,6 +1160,16 @@ class UnpackedHelpers(unittest.TestCase):
                     if point == 'fsync_parent' and path == unpacked_dir and not failed_once['done']:
                         failed_once['done'] = True
                         raise OSError(errno.EIO, 'fsync parent failed')
+                    if path == share and (
+                        (point == 'first_image_sync' and (failed_once['done'] or image.read_bytes() == new_bytes))
+                        or (point.startswith('persistent_post_select') and (
+                            failed_once['done'] or (
+                                dest_tree.exists() and D.read_active_unpacked_build(image) == 8899
+                            )
+                        ))
+                    ):
+                        failed_once['done'] = True
+                        raise OSError(errno.EIO, 'image directory sync failed')
                     return real_fsync_dir(path)
 
                 def flaky_write_private(path, text):
@@ -1191,8 +1205,11 @@ class UnpackedHelpers(unittest.TestCase):
                     with self.assertRaises(D.Refused) as ctx:
                         D.apply(settings, release, (new_file, sig_file, prov_file))
                 self.assertIn('restored previous AppImage', str(ctx.exception))
+                if point == 'first_image_sync' or point.startswith('persistent_post_select'):
+                    self.assertIn('rollback errors:', str(ctx.exception))
+                    self.assertIn('install directory sync', str(ctx.exception))
                 self.assertEqual(image.read_bytes(), old_bytes)
-                self.assertEqual((share / '.unpacked-active').read_text(encoding='utf-8'), '8898\n')
+                self.assertEqual(D.read_active_unpacked_build(image), None if stale_receipt else 8898)
 
     def test_restore_without_previous_clears_active(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -1204,7 +1221,7 @@ class UnpackedHelpers(unittest.TestCase):
             D.atomic_write(image.parent / '.unpacked-active', '9000\n')
             stage = root / 'stage'
             stage.mkdir()
-            self.assertTrue(D.restore_previous_unpacked_active(image, stage))
+            D.restore_previous_unpacked_active(image, stage, 9000)
             self.assertFalse((image.parent / '.unpacked-active').exists())
 
 

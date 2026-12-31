@@ -1,8 +1,38 @@
 # Core GPUI Proposal: Wayland Input Frame Scheduling and `InputRateTracker` (#3564)
 
-Status: **Proposal only — not shipped.** Requires Oleg's approval per `AGENTS.md`
-before adding a checksum-pinned patch to `scripts/patches/gpui/` or
-`scripts/patches/gpui_platform_linux/`.
+Status: Owner approved the core change in step 1. The optional Wayland backend
+change and the key-up path remain outside this patch. Upstream submission needs
+separate approval.
+
+## Implementation
+
+[`0006-input-burst-presentation.diff`](../../scripts/patches/gpui/0006-input-burst-presentation.diff)
+skips input-only presents on Linux and FreeBSD, covering Wayland and X11.
+GPUI 0.3.0 exposes no per-display VRR capability here. A target check keeps
+the existing behavior on macOS (including ProMotion), Windows and every other
+target without extending the platform API. On Linux and FreeBSD the check
+also applies to VRR displays.
+
+On X11 an empty present can delay the next input frame as well as cost work.
+After `renderer.draw(scene)`, `X11Window::draw` updates `last_present_finished`.
+The [X11 input patch](../../scripts/patches/gpui_platform_linux/0003-x11-frame-after-input.diff)
+calls `refresh_after_input` after the event batch. Its `should_defer_input_frame`
+defers an early frame to the periodic timer when less than one refresh interval
+has elapsed since that present. This follows from the code. The latency
+measurements below cover Wayland only.
+
+The tracker still participates in pacing and inactive-window throttling.
+Callbacks run before the decision as before. Dirty and forced draws still
+present, as do pending scenes, animations and explicit presentation requests.
+The [manifest](../../scripts/gpui-0.3.0/manifest.json) pins both the diff and
+the resulting source tree.
+
+The GPUI test `input_burst_respects_platform_presentation_policy` records six
+inputs and checks that the tracker is active. The test window schedules a
+compositor callback on every present. After the dirty frame the callback must
+run, then the clean window must park on Linux and FreeBSD and keep presenting
+elsewhere. An explicit request must still present. Compare separate builds for
+latency. The target check has no runtime switch.
 
 ## Problem
 
@@ -93,10 +123,11 @@ Expected impact on `muninn` (60 Hz GNOME Wayland):
 
 - **Crate publisher:** Zed Industries ([`gpui 0.3.0`](https://crates.io/crates/gpui/0.3.0),
   [`gpui_platform_linux 0.3.0`](https://crates.io/crates/gpui_platform_linux/0.3.0)).
-- **Code owner:** [zed-industries/zed](https://github.com/zed-industries/zed) at
+- **Code owner:** [zed-industries/gpui](https://github.com/zed-industries/gpui) at
   `531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`
-  ([`crates/gpui/src/window.rs`](https://github.com/zed-industries/zed/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui/src/window.rs),
-  [`crates/gpui_platform_linux/src/linux/wayland/window.rs`](https://github.com/zed-industries/zed/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui_platform_linux/src/linux/wayland/window.rs)).
+  ([`crates/gpui/src/window.rs`](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui/src/window.rs),
+  [`crates/gpui_platform_linux/src/linux/wayland/window.rs`](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui_platform_linux/src/linux/wayland/window.rs)).
 - **Upstreamability:** High — empty 60 Hz presents on fixed-rate Wayland waste
   GPU/battery and add up to 16.67 ms input latency for every Wayland GPUI app.
-  Opening an upstream issue/PR requires Oleg's separate approval.
+  With separate approval, propose the core change and callback test there after
+  confirming the effect on hardware.

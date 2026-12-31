@@ -170,7 +170,7 @@ impl EditorReader {
             let view = cx.new(|cx| Reader::new(opts.into(), window, cx));
             if let Some((session, note)) = attach {
                 view.update(cx, |r, cx| {
-                    r.attach_session(session.0, note, false, window, cx)
+                    r.attach_session(session.0, (note, None), false, window, cx)
                 });
             }
             reader = Some(view.clone());

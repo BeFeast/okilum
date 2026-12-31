@@ -99,6 +99,13 @@ pub fn build_palette_children(
                     true,
                     command_trailing(&items[*ix].1),
                 ),
+                PaletteItem::CheckNote => render_command_row(
+                    section_row(*ix),
+                    Some("palette-check-note"),
+                    "Check note",
+                    false,
+                    None,
+                ),
                 PaletteItem::ShareNote => render_command_row(
                     section_row(*ix),
                     Some("palette-share-note"),
