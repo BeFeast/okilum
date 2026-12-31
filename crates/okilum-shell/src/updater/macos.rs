@@ -48,9 +48,8 @@ extern "C" fn report(kind: c_int, text: *const c_char) {
             .into_owned()
     };
     super::restart_feedback::report(kind, &text);
-    if matches!(kind, 2 | 7 | 16) && !unsafe { okilum_updater_terminating() } {
-        reader_instance::native_restart::cancel_sparkle();
-    }
+    let terminating = unsafe { okilum_updater_terminating() };
+    reader_instance::native_restart::sparkle_report(kind, terminating);
     if kind == 5 && !text.is_empty() {
         // The ready package's version keys the single update notice (#2679).
         *READY_PACKAGE.lock().unwrap() = Some(text.clone());
@@ -59,7 +58,7 @@ extern "C" fn report(kind: c_int, text: *const c_char) {
         0 => CheckStatus::UpToDate(std::time::SystemTime::now()),
         1 => CheckStatus::Available(text),
         2 => {
-            if !unsafe { okilum_updater_terminating() } {
+            if !terminating {
                 reader_instance::update_failed();
             }
             CheckStatus::Failed(text)

@@ -178,6 +178,7 @@ type Room = Arc<Mutex<Option<usize>>>;
 /// Holds the instance lock. A retry of a refused endpoint has ended before the
 /// lock is released, so it cannot overwrite a successor's.
 pub struct Ownership {
+    /// A saved native request will open a target without ordinary session startup.
     pub saved_target: bool,
     retry: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     /// `--index-dir` of this process.

@@ -141,6 +141,14 @@ pub fn sparkle(
     arm().inspect_err(|_| cancel_sparkle())
 }
 
+/// An empty retry notification (10) can precede successful termination.
+/// Only an error, cancellation or refused quit returns the batch to GPUI.
+pub fn sparkle_report(kind: i32, terminating: bool) {
+    if matches!(kind, 2 | 7 | 16) && !terminating {
+        cancel_sparkle();
+    }
+}
+
 pub fn cancel_sparkle() {
     if let Some((directory, handoff)) = SPARKLE.take() {
         clear(&directory);

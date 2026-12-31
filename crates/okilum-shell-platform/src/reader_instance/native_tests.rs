@@ -1,6 +1,7 @@
 //! The fake callbacks run on the same UI thread as the native installers.
 use super::native_restart::{sparkle, velopack};
 use super::*;
+use ::core::prelude::v1::test;
 
 fn refused(state: &Path) {
     let mut request = intent().request(state).unwrap();
@@ -122,7 +123,10 @@ fn native_sparkle_refused_after_arm(cx: &mut TestAppContext) {
     refused(state);
     cx.run_until_parked();
     assert!(owner.opened.borrow().is_empty());
-    native_restart::cancel_sparkle();
+    native_restart::sparkle_report(10, false);
+    native_restart::sparkle_report(2, true);
+    refused(state);
+    native_restart::sparkle_report(16, false);
     send_link(state, B);
     cx.run_until_parked();
     assert_eq!(
@@ -250,4 +254,82 @@ fn native_small_batch(cx: &mut TestAppContext) {
     });
     owner.queue.restart();
     assert!(native_restart::take(state).unwrap().is_empty());
+}
+
+#[gpui::test]
+fn native_empty_and_invalid(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child(
+        "reader_instance::update_restart_tests::native_tests::native_empty_and_invalid",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path();
+    let owner = start_owner(state, cx);
+    cx.update(|cx| {
+        // Empty queues need neither a writable directory nor an option.
+        sparkle(cx, &state.join("absent"), || Ok(())).unwrap();
+        native_restart::sparkle_report(7, false);
+        assert!(!closing_for_update());
+        let result = velopack(cx, state, vec![], |args| {
+            assert!(args.is_empty());
+            anyhow::bail!("refused")
+        });
+        assert!(result.is_err());
+        let mut invalid = intent();
+        invalid.note = Some(state.to_string_lossy().into_owned());
+        send_intent(state, invalid);
+        assert!(sparkle(cx, state, || panic!("cannot relaunch invalid input")).is_err());
+    });
+    cx.run_until_parked();
+    assert_eq!(owner.opened.borrow().len(), 1);
+}
+
+#[gpui::test]
+fn native_cancel_inside_callback(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child(
+        "reader_instance::update_restart_tests::native_tests::native_cancel_inside_callback",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path();
+    let owner = start_owner(state, cx);
+    cx.update(|cx| {
+        send_link(state, A);
+        sparkle(cx, state, || {
+            native_restart::sparkle_report(2, false);
+            Ok(())
+        })
+        .unwrap();
+    });
+    cx.run_until_parked();
+    assert_eq!(owner.opened.borrow().len(), 1);
+    assert!(native_restart::take(state).unwrap().is_empty());
+}
+
+#[test]
+fn native_restore_history_and_target() {
+    if !crate::full_disk::in_child(
+        "reader_instance::update_restart_tests::native_tests::native_restore_history_and_target",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path();
+    let file = state.join("update-restart-requests.json");
+    std::fs::write(&file, b"invalid").unwrap();
+    assert!(native_restart::take(state).is_err());
+    assert!(file.exists());
+    let saved =
+        serde_json::json!({"no_history": true, "requests": [intent().request(state).unwrap()]});
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let Instance::Primary(lock, rx) = connect_reserved(state.into(), intent(), None).unwrap()
+    else {
+        panic!("primary")
+    };
+    assert!(lock.saved_target);
+    assert!(okilum_shell_kit::reader_history::recording_disabled());
+    assert_eq!(rx.len(), 1);
+    assert!(!file.exists());
 }
