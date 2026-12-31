@@ -546,7 +546,10 @@ comrak::create_formatter!(MobileFormatter<Metadata>, {
     },
     NodeValue::HtmlBlock(ref block) => |context, node, entering| {
         if context.user.shared {
-            if entering && obsidian::marker_id(&block.literal).is_none() {
+            if entering
+                && obsidian::marker_id(&block.literal).is_none()
+                && !share::only_comments(&block.literal)
+            {
                 context.cr()?;
                 context.write_str("<p class=\"html-omitted\">HTML block not shown</p>\n")?;
             }

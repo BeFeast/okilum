@@ -58,6 +58,14 @@ fn address_scheme(address: &str) -> Option<String> {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
         && !(scheme.len() == 1 && tail.starts_with(['/', '\\'])))
     .then(|| scheme.to_ascii_lowercase())
+    // "ADR: storage" is a note's name.
+    .filter(|scheme| {
+        tail.starts_with("//")
+            || matches!(
+                scheme.as_str(),
+                "mailto" | "tel" | "sms" | "data" | "javascript" | "file" | "obsidian" | "okilum"
+            )
+    })
 }
 
 fn image_dimensions(label: &str) -> bool {
@@ -162,13 +170,18 @@ impl InlineMarkup {
 /// numeric namespace. Comrak appends used definitions in reference order and
 /// numbers them from one, including a distinct count for repeated references.
 pub(super) fn prepare_markup<'a>(root: &'a AstNode<'a>) -> InlineMarkup {
+    // A superseded definition stays where it was written, also in a quote or
+    // a list, and would keep the author's name as its id.
+    for node in root.descendants().collect::<Vec<_>>() {
+        let superseded = matches!(&node.data.borrow().value,
+            NodeValue::FootnoteDefinition(footnote) if footnote.total_references == 0);
+        if superseded {
+            node.detach();
+        }
+    }
     let mut definition_number = 0;
-    for definition in root.children().collect::<Vec<_>>() {
+    for definition in root.children() {
         if let NodeValue::FootnoteDefinition(footnote) = &mut definition.data.borrow_mut().value {
-            if footnote.total_references == 0 {
-                definition.detach();
-                continue;
-            }
             definition_number += 1;
             footnote.name = definition_number.to_string();
         }
@@ -211,7 +224,7 @@ pub(super) fn prepare_markup<'a>(root: &'a AstNode<'a>) -> InlineMarkup {
 
 impl InlineMarkup {
     fn separate_dropped_tags<'a>(&mut self, root: &'a AstNode<'a>) {
-        let mut trailing_alphanumeric = false;
+        let mut before = None;
         let mut dropped = None;
         for node in root.descendants().skip(1) {
             let data = node.data.borrow();
@@ -221,7 +234,7 @@ impl InlineMarkup {
                 NodeValue::Math(math) => &math.literal,
                 NodeValue::HtmlInline(tag) if is_bare_break(tag) => " ",
                 NodeValue::HtmlInline(_) if !self.bare_tags.contains(&key(node)) => {
-                    if trailing_alphanumeric && dropped.is_none() {
+                    if before.is_some_and(char::is_alphanumeric) && dropped.is_none() {
                         dropped = Some(key(node));
                     }
                     continue;
@@ -233,13 +246,57 @@ impl InlineMarkup {
                 continue;
             }
             if let Some(tag) = dropped.take() {
-                if text.starts_with(char::is_alphanumeric) {
+                if reads_as_one(before, text) {
                     self.separators.insert(tag);
                 }
             }
-            trailing_alphanumeric = text.ends_with(char::is_alphanumeric);
+            before = text.chars().next_back();
         }
     }
+}
+
+/// Whether `text` right after `before` would read as one word or number.
+fn reads_as_one(before: Option<char>, text: &str) -> bool {
+    let mut chars = text.chars();
+    let (Some(before), Some(first)) = (before, chars.next()) else {
+        return false;
+    };
+    let digit_next = chars.next().is_some_and(|ch| ch.is_ascii_digit());
+    first.is_alphanumeric()
+        || (before.is_ascii_digit()
+            && digit_next
+            && matches!(
+                first,
+                '+' | '-' | '\u{2212}' | '.' | ',' | '$' | '€' | '£' | '₪'
+            ))
+}
+
+/// Whether an HTML block holds nothing but comments.
+pub(super) fn only_comments(block: &str) -> bool {
+    let mut rest = block.trim();
+    while let Some(tail) = rest.strip_prefix("<!--") {
+        let Some((_, after)) = tail.split_once("-->") else {
+            return true;
+        };
+        rest = after.trim_start();
+    }
+    rest.is_empty()
+}
+
+/// The text of a heading for the browser's title, with a space for a break.
+fn title_text<'a>(heading: &'a AstNode<'a>) -> String {
+    let mut title = String::new();
+    for node in heading.descendants().skip(1) {
+        match &node.data.borrow().value {
+            NodeValue::Text(text) => title.push_str(text),
+            NodeValue::Code(code) => title.push_str(&code.literal),
+            NodeValue::Math(math) => title.push_str(&math.literal),
+            NodeValue::SoftBreak | NodeValue::LineBreak => title.push(' '),
+            NodeValue::HtmlInline(tag) if is_bare_break(tag) => title.push(' '),
+            _ => {}
+        }
+    }
+    title
 }
 
 fn is_bare_break(tag: &str) -> bool {
@@ -268,7 +325,7 @@ pub(super) fn start_document<'a>(
     let heading = root
         .children()
         .find(|node| matches!(&node.data.borrow().value, NodeValue::Heading(h) if h.level == 1))
-        .map(document_links::heading_text)
+        .map(title_text)
         .filter(|title| !title.trim().is_empty());
     let title = heading.as_deref().unwrap_or(fallback_title);
     out.push_str(concat!(
@@ -430,6 +487,34 @@ Safe <em onclick="alert(1)">text</em> and `a < b`.
             assert_eq!(html.matches(&format!(" id=\"{id}\"")).count(), 1, "{id}");
             assert!(html.contains(&format!(" href=\"#{id}\"")), "{id}");
         }
+    }
+
+    #[test]
+    fn a_superseded_footnote_in_a_quote_or_list_takes_no_jump() {
+        for note in [
+            "> Study.[^1]\n>\n> [^1]: 10 mg\n\nMy dose.[^1]\n\n[^1]: 20 mg\n",
+            "- Study.[^1]\n\n  [^1]: 10 mg\n\nMy dose.[^1]\n\n[^1]: 20 mg\n",
+        ] {
+            let html = render_shared_note(note, "Note", MARKDOWN_URL).unwrap();
+            assert_eq!(html.matches(" id=\"fn-1\"").count(), 1, "{html}");
+            assert_eq!(html.matches("class=\"footnotes\"").count(), 1, "{html}");
+            assert!(html.contains("20 mg") && !html.contains("10 mg"), "{html}");
+        }
+    }
+
+    #[test]
+    fn values_names_and_comments_are_not_misread() {
+        let page = |note: &str| render_shared_note(note, "Note", MARKDOWN_URL).unwrap();
+        assert!(page("10<sup class=\"x\">-3</sup> mg\n").contains("10 -3"));
+        assert!(page("5<BR>+3\n").contains("5 +3"));
+        assert!(page("In 2026<span>.</span>\n").contains("2026."));
+        let named = page("See [[ADR: storage]].\n");
+        assert!(named.contains("ADR: storage") && !named.contains("App link"));
+        assert!(page("[[obsidian://open?vault=Work]]\n").contains("App link"));
+        let comment = page("Before\n\n<!-- private remark -->\n\nAfter\n");
+        assert!(!comment.contains("private remark") && !comment.contains("not shown"));
+        assert!(page("<div>Do not use</div>\n").contains("HTML block not shown"));
+        assert!(page("# Budget 10<br>20\n").contains("<title>Budget 10 20</title>"));
     }
 
     #[test]

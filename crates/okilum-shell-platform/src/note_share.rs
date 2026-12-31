@@ -196,7 +196,8 @@ fn publish_page(
     let status = response.status();
     if !status.is_success() {
         return Err(match status.as_u16() {
-            408 | 504 => Unconfirmed,
+            // A gateway can give up after the server accepted the page.
+            408 | 502 | 504 | 520..=524 => Unconfirmed,
             400..=599 => NotPublished,
             _ => Unconfirmed,
         });
