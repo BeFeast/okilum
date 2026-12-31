@@ -50,38 +50,16 @@ impl Drop for InFlight {
     }
 }
 
-/// How long update-restart window restoration may hold back incoming links (#4548).
-pub const SERVE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long an update restart that restores its windows may hold back links (#4548).
+const SERVE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Delays opening queued requests until dropped or [`SERVE_HOLD_TIMEOUT`] elapses
-/// (e.g. while an update restart restores its previous windows, #4363, #4548).
-pub struct ServeHold {
-    _release: Option<async_channel::Sender<()>>,
-    timed_out: std::sync::Arc<AtomicBool>,
-    waited: Cell<std::time::Duration>,
-}
+/// Delays opening queued requests until dropped, at most [`SERVE_HOLD_TIMEOUT`]
+/// (e.g. while an update restart restores its previous windows, #4363).
+pub struct ServeHold(Option<async_channel::Sender<()>>);
 
-impl ServeHold {
-    /// Whether the serve gate expired before this restore finished (#4548).
-    pub fn timed_out(&self) -> bool {
-        self.timed_out.load(Ordering::Acquire)
-    }
-
-    /// After the gate expired, wait until the links served meanwhile have their
-    /// windows, so that this restore sees them. A link that hangs too is not waited
-    /// for longer than [`SERVE_HOLD_TIMEOUT`] in all.
-    pub async fn links_settled(&self, cx: &mut gpui::AsyncApp) {
-        let step = std::time::Duration::from_millis(100);
-        let opening = |cx: &mut App| {
-            (cx.try_global::<Serving>()).is_some_and(|s| !s.0.in_flight.borrow().is_empty())
-        };
-        while self.timed_out()
-            && self.waited.get() < SERVE_HOLD_TIMEOUT
-            && cx.update(|cx| opening(cx))
-        {
-            cx.background_executor().timer(step).await;
-            self.waited.set(self.waited.get() + step);
-        }
+impl Drop for ServeHold {
+    fn drop(&mut self) {
+        self.0.take();
     }
 }
 
@@ -217,24 +195,14 @@ pub fn pending_window_target(
     None
 }
 
-/// Hold dispatching queued requests until the returned guard is dropped or
-/// [`SERVE_HOLD_TIMEOUT`] elapses (#4548).
+/// Hold dispatching queued requests until the returned guard is dropped.
 pub fn hold_serve(cx: &mut App) -> ServeHold {
-    let timed_out = std::sync::Arc::new(AtomicBool::new(false));
     let Some(serving) = cx.try_global::<Serving>() else {
-        return ServeHold {
-            _release: None,
-            timed_out,
-            waited: Cell::default(),
-        };
+        return ServeHold(None);
     };
     let (tx, rx) = async_channel::bounded(1);
-    *serving.0.serve_gate.borrow_mut() = Some((rx, SERVE_HOLD_TIMEOUT, timed_out.clone()));
-    ServeHold {
-        _release: Some(tx),
-        timed_out,
-        waited: Cell::default(),
-    }
+    *serving.0.serve_gate.borrow_mut() = Some(rx);
+    ServeHold(Some(tx))
 }
 
 /// The owner's lock and the requests it has not opened yet.
@@ -247,14 +215,7 @@ pub struct Queue {
     in_flight: Rc<RefCell<Vec<InFlightEntry>>>,
     next_flight_id: Cell<u64>,
     /// Optional gate holding `serve` while update-restart windows are restored.
-    #[allow(clippy::type_complexity)]
-    serve_gate: RefCell<
-        Option<(
-            async_channel::Receiver<()>,
-            std::time::Duration,
-            std::sync::Arc<AtomicBool>,
-        )>,
-    >,
+    serve_gate: RefCell<Option<async_channel::Receiver<()>>>,
     /// The updater can still cancel a quit that the user asked for (macOS).
     cancellable: bool,
     /// Starts Okilum again with these arguments.
@@ -470,14 +431,9 @@ impl Queue {
         .detach();
         cx.spawn(async move |cx| loop {
             let gate = self.serve_gate.borrow().clone();
-            if let Some((gate, limit, timed_out)) = gate {
-                let timer = cx.background_executor().timer(limit);
-                if matches!(
-                    futures::future::select(std::pin::pin!(gate.recv()), timer).await,
-                    futures::future::Either::Right(_)
-                ) {
-                    timed_out.store(true, Ordering::Release);
-                }
+            if let Some(gate) = gate {
+                let limit = cx.background_executor().timer(SERVE_HOLD_TIMEOUT);
+                futures::future::select(std::pin::pin!(gate.recv()), limit).await;
                 self.serve_gate.borrow_mut().take();
             }
             let Ok(request) = self.requests.recv().await else {

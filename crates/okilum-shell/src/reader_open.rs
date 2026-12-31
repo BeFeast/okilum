@@ -1658,6 +1658,9 @@ pub(crate) fn open_reader_window(
         if let Some(saved) = opts.saved.clone() {
             super::reader_open_windows::stands_for(window.window_handle(), saved, cx);
         }
+        if flight.is_some() {
+            crate::reader_update_restart::link_opened(window.window_handle(), &opts, cx);
+        }
         let reader = cx.new(|cx| super::Reader::new(opts, window, cx));
         if full_vault {
             if let Some(root) = root_path {

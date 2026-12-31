@@ -3225,6 +3225,29 @@ mod update_restart_round2 {
     }
 
     #[gpui::test]
+    fn i4548_window_of_a_link_stands_for_its_own_file_only(cx: &mut gpui::TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().canonicalize().unwrap();
+        for note in ["A.md", "B.md", "C.md"] {
+            std::fs::write(folder.join(note), "# Note\n").unwrap();
+        }
+        let mut req = bare_intent();
+        req.vault = Some(folder.clone());
+        req.note = Some("C.md".into());
+        req.single_file = true;
+        let saved = UpdateRestart::quick(folder.clone(), "A.md")
+            .and(UpdateRestart::quick(folder.clone(), "B.md"));
+        assert_eq!(
+            i4548_notes_after_late_restore(cx, saved, req),
+            ["A.md", "B.md", "C.md"],
+            "a link to a third file replaces no saved window"
+        );
+    }
+
+    #[gpui::test]
     fn i4548_late_restore_keeps_a_second_window_of_the_vault(cx: &mut gpui::TestAppContext) {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         quit_cancelled();

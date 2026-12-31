@@ -93,14 +93,30 @@ pub(crate) fn prepare(cx: &mut App) -> anyhow::Result<Vec<OsString>> {
     Ok(args)
 }
 
-/// More windows show or load this target than the `seen` saved ones handled so far, so
-/// a link opened one of them (#4548). A vault window is the same target whatever note it
-/// shows; single files of one folder are different targets.
-fn already_opened_by_link(target: &Recorded, seen: usize, cx: &App) -> bool {
-    let open = capture(cx).into_iter().map(|w| same_target(&w.recorded()));
-    open.filter(|open| open == target).count() > seen
+/// The windows that links opened while a restore runs, each with what it was opened
+/// for. One of them stands for one saved window of the same target (#4548).
+struct LinkOpened(Vec<(gpui::AnyWindowHandle, Recorded)>);
+impl gpui::Global for LinkOpened {}
+
+/// A link opens `window`; it may still load.
+pub(crate) fn link_opened(window: gpui::AnyWindowHandle, opts: &Opts, cx: &mut App) {
+    if let Some(root) = opts.vault.clone().filter(|_| cx.has_global::<LinkOpened>()) {
+        let target = same_target(&((root, opts.note.clone()), opts.single_file));
+        cx.global_mut::<LinkOpened>().0.push((window, target));
+    }
 }
 
+fn take_link_opened(target: &Recorded, cx: &mut App) -> bool {
+    let open = cx.windows();
+    let links = &mut cx.global_mut::<LinkOpened>().0;
+    let found = links
+        .iter()
+        .position(|(w, t)| t == target && open.contains(w));
+    found.map(|index| links.remove(index)).is_some()
+}
+
+/// A vault window is the same target whatever note it shows; single files of one
+/// folder are different targets.
 fn same_target(window: &Recorded) -> Recorded {
     let ((root, note), single_file) = as_saved(window);
     ((root, note.filter(|_| single_file)), single_file)
@@ -119,10 +135,10 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     list::restarting(windows.clone(), cx);
     let attempt = okilum_shell_platform::first_window::attempt();
     let hold = crate::reader_instance::hold_serve(cx);
+    cx.set_global(LinkOpened(Vec::new()));
     cx.spawn(async move |cx| {
-        let _attempt = attempt;
+        let (_attempt, _hold) = (attempt, hold);
         let mut opened = false;
-        let mut handled = std::collections::HashMap::<Recorded, usize>::new();
         let state = base.session_directory.clone();
         let documents = cx.background_executor().spawn(async move {
             let state = state.or_else(|| crate::reader_history::state_directory().ok());
@@ -141,12 +157,8 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
             let saved = as_saved(&window);
             let target = same_target(&window);
             let ((root, note), single_file) = window;
-            hold.links_settled(cx).await;
-            let count = handled.entry(target.clone()).or_default();
-            let seen = *count;
-            *count += 1;
             if !single_file {
-                if hold.timed_out() && cx.update(|cx| already_opened_by_link(&target, seen, cx)) {
+                if cx.update(|cx| take_link_opened(&target, cx)) {
                     cx.update(|cx| list::replace(&saved, None, cx));
                     opened = true;
                     continue;
@@ -168,10 +180,7 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
             let resolving = cx.update(|cx| reader_open::resolve(quick.clone(), cx));
             match resolving.await {
                 Ok(opts) => {
-                    // A folder that hangs does so while it is resolved.
-                    hold.links_settled(cx).await;
-                    if hold.timed_out() && cx.update(|cx| already_opened_by_link(&target, seen, cx))
-                    {
+                    if cx.update(|cx| take_link_opened(&target, cx)) {
                         cx.update(|cx| list::replace(&saved, None, cx));
                         opened = true;
                         continue;
@@ -192,6 +201,7 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
                 }
             }
         }
+        cx.update(|cx| cx.remove_global::<LinkOpened>());
         // If every saved vault disappeared, use the normal start screen /
         // missing-folder notice instead of leaving an invisible application.
         let unopened = cx.update(|cx| {
