@@ -1,0 +1,419 @@
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index d00c3020d..0a5e8127e 100644
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -1,5 +1,5 @@
+ use std::{
+-    collections::{BTreeMap, HashMap},
++    collections::{BTreeMap, BTreeSet, HashMap},
+     ops::Range,
+     sync::Arc,
+ };
+@@ -61,6 +61,10 @@ fn chunked_to_mdast(
+         chunks.push((start, lines, &source[start..end]));
+         lines += line_endings(&source[start..end]);
+     }
++    let Some(prefix) = reference_prefix(&chunks, options)? else {
++        return markdown::to_mdast(source, options);
++    };
++    let prefix = &prefix;
+     let threads = std::thread::available_parallelism()
+         .map_or(1, |n| n.get())
+         .clamp(1, 4)
+@@ -82,7 +86,7 @@ fn chunked_to_mdast(
+         group
+             .iter()
+             .map(|&(start, lines, chunk)| {
+-                let mut node = markdown::to_mdast(chunk, &options)?;
++                let mut node = parse_with_references(chunk, &options, prefix, start == 0)?;
+                 // Every chunk starts a line: only lines and offsets move.
+                 shift_positions(&mut node, &Point::new(lines + 1, 1, start));
+                 Ok(node)
+@@ -128,6 +132,139 @@ fn chunked_to_mdast(
+     }))
+ }
+ 
++#[derive(Default)]
++struct ReferencePrefix {
++    text: String,
++    lines: usize,
++    blocks: usize,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
++enum ReferenceKind {
++    Link,
++    Footnote,
++}
++
++fn collect_reference_ids(node: &Node, ids: &mut BTreeSet<(ReferenceKind, String)>) {
++    match node {
++        Node::Definition(definition) => {
++            ids.insert((ReferenceKind::Link, definition.identifier.clone()));
++        }
++        Node::FootnoteDefinition(definition) => {
++            ids.insert((ReferenceKind::Footnote, definition.identifier.clone()));
++        }
++        _ => {}
++    }
++    if let Some(children) = node.children() {
++        for child in children {
++            collect_reference_ids(child, ids);
++        }
++    }
++}
++
++/// Collect real definitions using the block parser, including nested ones.
++/// Resolving a reference only needs the identifier and its kind. The
++/// authored definitions, with their destinations and contents, remain in the
++/// final tree in source order, so duplicate definitions work as before.
++fn reference_prefix(
++    chunks: &[(usize, usize, &str)],
++    options: &ParseOptions,
++) -> Result<Option<ReferencePrefix>, markdown::message::Message> {
++    use std::fmt::Write as _;
++
++    let mut ids = BTreeSet::new();
++    for &(_, _, chunk) in chunks {
++        if chunk.contains("]:") {
++            collect_reference_ids(&markdown::to_mdast(chunk, options)?, &mut ids);
++        }
++    }
++    if ids.is_empty() {
++        return Ok(Some(ReferencePrefix::default()));
++    }
++    if chunks[0].2.starts_with('\u{feff}') {
++        // A prefix would move the initial BOM away from the start of the document.
++        return Ok(None);
++    }
++
++    let separator = "---\n\n";
++    let mut text = String::new();
++    for (kind, id) in &ids {
++        match kind {
++            ReferenceKind::Link => writeln!(text, "[{id}]: <>\n").unwrap(),
++            ReferenceKind::Footnote => writeln!(text, "[^{id}]: stub\n").unwrap(),
++        }
++        // Leave room for the separator while bounding the copied prefix.
++        if text.len() + separator.len() > PARSE_CHUNK_BYTES / 2 {
++            return Ok(None);
++        }
++    }
++
++    // End any trailing footnote before the chunk. Blank lines alone let a
++    // leading indented code block continue the synthetic footnote.
++    text.push_str(separator);
++
++    // An identifier is normalized Markdown syntax. If it cannot be written
++    // as one synthetic definition, retain the single-parse path.
++    let parsed = markdown::to_mdast(&text, options)?;
++    let mut actual = BTreeSet::new();
++    collect_reference_ids(&parsed, &mut actual);
++    let blocks = ids.len() + 1;
++    if actual != ids
++        || !parsed.children().is_some_and(|children| {
++            children.len() == blocks && matches!(children.last(), Some(Node::ThematicBreak(_)))
++        })
++    {
++        return Ok(None);
++    }
++    Ok(Some(ReferencePrefix {
++        lines: line_endings(&text),
++        text,
++        blocks,
++    }))
++}
++
++fn parse_with_references(
++    chunk: &str,
++    options: &ParseOptions,
++    prefix: &ReferencePrefix,
++    first: bool,
++) -> Result<Node, markdown::message::Message> {
++    if prefix.text.is_empty() || !chunk.contains('[') {
++        return markdown::to_mdast(chunk, options);
++    }
++
++    let mut input = String::with_capacity(prefix.text.len() + chunk.len());
++    input.push_str(&prefix.text);
++    input.push_str(chunk);
++    let Node::Root(mut root) = markdown::to_mdast(&input, options)? else {
++        unreachable!("to_mdast returns a root");
++    };
++    root.children.drain(..prefix.blocks);
++    if let Some(position) = &mut root.position {
++        // The parser may start the root before its first child. Preserve the
++        // original start in the first chunk, which supplies the joined root.
++        position.start = if first {
++            markdown::to_mdast(chunk, options)?
++                .position()
++                .expect("markdown-rs roots have positions")
++                .start
++                .clone()
++        } else {
++            Point::new(1, 1, 0)
++        };
++        position.end.offset -= prefix.text.len();
++        position.end.line -= prefix.lines;
++    }
++    for child in &mut root.children {
++        rebase_positions(
++            child,
++            &Point::new(prefix.lines + 1, 1, prefix.text.len()),
++            &Point::new(1, 1, 0),
++        );
++    }
++    Ok(Node::Root(root))
++}
++
+ /// Line endings as markdown-rs counts them: `\n`, `\r\n` and a lone `\r`.
+ fn line_endings(text: &str) -> usize {
+     let bytes = text.as_bytes();
+@@ -141,18 +278,17 @@ fn line_endings(text: &str) -> usize {
+ /// Byte offsets where a long document can be parsed independently; the first
+ /// is always 0. Fewer than two offsets means "parse it whole".
+ ///
+-/// A cut is made only before an ATX heading that starts in column 0 after a
+-/// blank line. In CommonMark/GFM such a line ends every open container (a
++/// A cut is made only before a top-level block that starts in column 0 after
++/// a blank line. In CommonMark/GFM such a line ends every open container (a
+ /// list item needs indentation, a block quote needs `>`, and laziness only
+ /// continues a paragraph, which the blank line has closed) and every leaf
+ /// except a fenced code block, a math block (`$$`) or an HTML block of kinds
+ /// 1-5. Code and math fences are tracked exactly from the start of the
+ /// document; this is only sound when every fence-like line is itself in
+ /// column 0 (a fence inside a list item or block quote could otherwise hide a
+-/// top-level fence), so any other fence-like line disables chunking. HTML
+-/// blocks that can span blank lines, document-wide definitions (link
+-/// references and footnotes, `]:`) and MDX or front matter also disable it,
+-/// so they keep the single-parse result.
++/// top-level fence), so any other fence-like line disables chunking. Closed
++/// HTML comments are kept inside one chunk. Other HTML blocks that can span
++/// blank lines, MDX and front matter still require a single parse.
+ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
+     let mut starts = vec![0];
+     if source.len() < 2 * PARSE_CHUNK_BYTES {
+@@ -169,11 +305,11 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
+     {
+         return starts;
+     }
+-    if source.contains("]:") || source.contains("<!") || source.contains("<?") {
+-        return starts;
+-    }
+     if source.match_indices('<').any(|(at, _)| {
+         let tail = &source.as_bytes()[at..];
++        if tail.starts_with(b"<?") || (tail.starts_with(b"<!") && !tail.starts_with(b"<!--")) {
++            return true;
++        }
+         ["<script", "<pre", "<style", "<textarea"].iter().any(|tag| {
+             tail.get(..tag.len())
+                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag.as_bytes()))
+@@ -185,6 +321,7 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
+     let math = constructs.math_flow;
+     let mut fence: Option<(u8, usize)> = None;
+     let mut in_html_block = false;
++    let mut comment_open = false;
+     let mut previous_blank = true;
+     let mut line_start = 0;
+     let bytes = source.as_bytes();
+@@ -195,6 +332,12 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
+         }
+         let line = &source[line_start..line_end];
+         let blank = line.bytes().all(|b| b == b' ' || b == b'\t');
++        // Include delimiter lines and treat any possible opener as HTML.
++        // An inline or literal opener can suppress a safe cut, but cannot
++        // expose a cut inside a comment that the block parser recognizes.
++        let opener = line.rsplit_once("<!--").map(|(_, tail)| tail);
++        let in_comment = comment_open || opener.is_some();
++        comment_open = in_comment && !opener.unwrap_or(line).contains("-->");
+         if blank {
+             in_html_block = false;
+         } else if fence.is_none() && !in_html_block && starts_html_block(line) {
+@@ -204,7 +347,7 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
+         let marker = fence_marker(line, math);
+         let container_fence =
+             marker.is_none() && fence_marker(strip_container_prefix(line), math).is_some();
+-        if container_fence || (in_html_block && marker.is_some()) {
++        if container_fence || ((in_html_block || in_comment) && marker.is_some()) {
+             // A fence that is indented, inside a container, or inside an HTML
+             // block (where it belongs to the HTML block, not a code/math fence).
+             return vec![0];
+@@ -232,6 +375,8 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
+         if fence.is_none()
+             && marker.is_none()
+             && previous_blank
++            && !in_comment
++            && !line.starts_with('\u{feff}')
+             && can_cut
+             && source.len() - line_start >= PARSE_CHUNK_BYTES / 2
+         {
+@@ -247,7 +392,7 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
+             line_start += 1;
+         }
+     }
+-    starts
++    if comment_open { vec![0] } else { starts }
+ }
+ 
+ /// A fence starting in column 0: three or more backticks or tildes, or, with
+@@ -770,19 +915,23 @@ fn may_hold_inline_markup(literal: &str) -> bool {
+ }
+ 
+ fn shift_positions(node: &mut Node, origin: &Point) {
++    rebase_positions(node, &Point::new(1, 1, 0), origin);
++}
++
++fn rebase_positions(node: &mut Node, from: &Point, to: &Point) {
+     if let Some(position) = node.position_mut() {
+         for point in [&mut position.start, &mut position.end] {
+-            let first_line = point.line == 1;
+-            point.offset += origin.offset;
+-            point.line += origin.line - 1;
++            let first_line = point.line == from.line;
++            point.offset = point.offset - from.offset + to.offset;
++            point.line = point.line - from.line + to.line;
+             if first_line {
+-                point.column += origin.column - 1;
++                point.column = point.column - from.column + to.column;
+             }
+         }
+     }
+     if let Some(children) = node.children_mut() {
+         for child in children {
+-            shift_positions(child, origin);
++            rebase_positions(child, from, to);
+         }
+     }
+ }
+@@ -3377,6 +3526,120 @@ mod tests {
+         ]
+     }
+ 
++    #[test]
++    fn chunked_parse_preserves_references_and_comments() {
++        let prose = "A paragraph with *emphasis* and [an undefined reference].\n\n".repeat(650);
++        let cases = [
++            (
++                "[ref], [explicit][REF], [ref][], ![image][ref] and [missing].\n\n",
++                "[REF]:\n  <https://example.com/a>\n  \"a title\"\n\n",
++                "[ref]: https://example.com/duplicate\n\n[ref] again.\n\n",
++            ),
++            (
++                "[^inside], [^nested], [^undefined] and [^outside].\n\n",
++                "> [^inside]: A [link][ref] and [^outside].\n>\n> [^nested]: Quote note.\n\n",
++                "[^outside]: First paragraph.\n\n    Second paragraph with [^inside].\n\n[ref]: /path\n",
++            ),
++            (
++                "See [café], [with space], [br\\]acket] and [entity&amp;].\n\n",
++                "> [CAFÉ]: /cafe\n> [with\n>   space]: /space\n> [br\\]acket]: /bracket\n\n",
++                "[entity&amp;]: /entity\n\n",
++            ),
++            (
++                "[fake] and [real] before definitions.\n\n",
++                "<!--\n\n# Hidden heading\n\n[fake]: /hidden\n\n<!-- nested opener\n\n--> trailing\n\n",
++                "[real]: /real\n\n",
++            ),
++        ];
++        for options in chunk_options() {
++            for eol in ["\n", "\r\n", "\r"] {
++                for (head, middle, end) in cases {
++                    let text = format!("{head}{prose}{middle}{prose}{end}").replace('\n', eol);
++                    assert!(chunk_starts(&text, &options).len() >= 3, "{head:?} {eol:?}");
++                    assert!(
++                        chunked_to_mdast(&text, &options).unwrap()
++                            == markdown::to_mdast(&text, &options).unwrap(),
++                        "tree differs for {head:?} {eol:?}"
++                    );
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn chunked_parse_preserves_leading_indented_code_before_footnotes() {
++        let prose = "Paragraph containing a footnote reference[^note].\n\n".repeat(1500);
++        for options in chunk_options() {
++            for eol in ["\n", "\r\n", "\r"] {
++                for leading in ["", "\n\n"] {
++                    for indent in ["    ", "\t"] {
++                        let text = format!(
++                            "{leading}{indent}data[0]\n\n{prose}[^note]: A footnote.\n"
++                        )
++                        .replace('\n', eol);
++                        assert!(chunk_starts(&text, &options).len() >= 3);
++                        let single = markdown::to_mdast(&text, &options).unwrap();
++                        assert!(matches!(single.children().unwrap().first(), Some(Node::Code(_))));
++                        assert!(
++                            chunked_to_mdast(&text, &options).unwrap() == single,
++                            "tree differs for {leading:?} {indent:?} {eol:?}"
++                        );
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn chunked_parse_keeps_a_multiline_comment_together() {
++        let prose = "A paragraph with enough text to reach a chunk boundary.\n\n".repeat(700);
++        let opener = "<!--\n\n";
++        let text = format!("{prose}{opener}# Hidden\n\n{prose}-->\n\n{prose}");
++        let comment = prose.len()..2 * prose.len() + opener.len() + "# Hidden\n\n-->".len();
++        for options in chunk_options() {
++            let starts = chunk_starts(&text, &options);
++            assert!(starts.len() >= 3);
++            assert!(starts.iter().all(|start| !comment.contains(start)));
++            assert!(chunked_to_mdast(&text, &options).unwrap() == markdown::to_mdast(&text, &options).unwrap());
++        }
++    }
++
++    #[test]
++    #[ignore = "release-mode timing probe"]
++    fn chunked_parse_twenty_thousand_paragraphs() {
++        use std::{hint::black_box, time::Instant};
++
++        let options = ParseOptions::gfm();
++        for (name, paragraph, extra) in [
++            ("plain", "Regular paragraph with *emphasis*.\n\n", ""),
++            ("link reference", "Regular paragraph with [ref].\n\n", "[ref]: https://example.com\n"),
++            ("footnote", "Regular paragraph with [^ref].\n\n", "[^ref]: A footnote.\n"),
++            ("HTML comment", "Regular paragraph with *emphasis*.\n\n", "<!-- A comment\n\ncontinues here. -->\n"),
++        ] {
++            let half = paragraph.repeat(10_000);
++            let text = format!("{half}{extra}\n{half}");
++            let mut whole = Vec::new();
++            let mut chunked = Vec::new();
++            for _ in 0..5 {
++                let start = Instant::now();
++                let expected = black_box(markdown::to_mdast(&text, &options).unwrap());
++                whole.push(start.elapsed());
++                let start = Instant::now();
++                let actual = black_box(chunked_to_mdast(&text, &options).unwrap());
++                chunked.push(start.elapsed());
++                assert!(actual == expected, "tree differs for {name}");
++            }
++            whole.sort_unstable();
++            chunked.sort_unstable();
++            eprintln!(
++                "{name}: {} chunks, single {:.1} ms, Reader {:.1} ms (median of 5)",
++                chunk_starts(&text, &options).len(),
++                whole[2].as_secs_f64() * 1_000.0,
++                chunked[2].as_secs_f64() * 1_000.0,
++            );
++        }
++    }
++
+     #[test]
+     fn chunked_parse_splits_long_headingless_paragraphs_and_matches_single_parse() {
+         for options in chunk_options() {
+@@ -3705,9 +3968,7 @@ mod tests {
+         for options in chunk_options() {
+             let text = long_document("\n");
+             for extra in [
+-                "[ref]: https://example.com\n",
+-                "[^1]: footnote\n",
+-                "<!--\n\n# hidden\n\n-->\n",
++                "<!--\n\n# hidden without a close\n",
+                 "<pre>\n\n# raw\n</pre>\n",
+                 "- list\n\n  ```\n\n# fenced?\n",
+                 "> ```\n",
