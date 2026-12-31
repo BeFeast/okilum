@@ -76,7 +76,7 @@ pub(crate) fn fallback_links(
     )
 }
 
-fn fallback_after_strict(
+pub(crate) fn fallback_after_strict(
     source: &str,
     strict: &[ParsedLink],
     mut resolve_target: impl FnMut(&str) -> ResolvedLink,

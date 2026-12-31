@@ -90,6 +90,7 @@ mod reader_feedback;
 mod reader_file_copy;
 mod reader_files;
 mod reader_find_field;
+mod reader_note_check;
 use okilum_shell_text::reader_fonts;
 mod reader_har;
 #[cfg(target_os = "linux")]
