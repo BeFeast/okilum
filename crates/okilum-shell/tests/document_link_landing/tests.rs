@@ -4328,8 +4328,22 @@ fn inactive_pane_keeps_loading_indicator_and_lands_when_reactivated(cx: &mut gpu
     });
     visual.executor().advance_clock(Duration::from_millis(300));
     visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
 
-    // Return to pane A while still preparing: loading line must be visible.
+    // Even while pane B is active, the inactive pane A must show the loading
+    // line beside it rather than a blank white page.
+    let loading_while_inactive = visual.debug_bounds("reader-note-loading");
+    let pane_b_bounds = reader.read_with(visual, |v| v.document_bounds());
+    assert!(
+        loading_while_inactive.is_some(),
+        "inactive waiting pane A must show the loading indicator while pane B is active"
+    );
+    assert!(
+        !pane_b_bounds.contains(&loading_while_inactive.unwrap().center()),
+        "loading indicator must be drawn in pane A, not in active pane B"
+    );
+
+    // Return to pane A while still preparing: loading line must remain visible.
     reader.update(visual, |v| v.focus_other_pane());
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));

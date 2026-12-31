@@ -274,7 +274,7 @@ release_cache_stats
 # #1583: Settings progress/ready/restart controls and the shared update state machine.
 run_tests okilum-shell --lib updater::status::
 run_tests okilum-shell --lib updater::policy::
-run_tests okilum-shell --lib updater::scheduler::
+run_tests okilum-shell-platform --lib update_scheduler::
 run_tests okilum-shell --lib updater::tests::window_activation_reaches_the_shared_scheduler_without_polling --exact
 run_tests okilum-shell --lib updater::progress_ui_tests::
 run_tests okilum-shell --lib updater::restart_feedback::tests::

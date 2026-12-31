@@ -602,6 +602,7 @@ impl Reader {
         self.clear_landing_notice();
         self.pane.query_navigation.forget_stand_in();
         self.pane.navigation.pending_landing = None;
+        self.pane.landing_poll_task = None;
         self.pane.navigation.landing_generation =
             self.pane.navigation.landing_generation.wrapping_add(1);
     }
@@ -652,14 +653,14 @@ impl Reader {
     }
 
     fn spawn_landing_poll(
-        &self,
+        &mut self,
         landing: u64,
         ticket: reader_pane::Ticket,
         content: gpui::EntityId,
         position: reader_ui_state::Position,
         cx: &mut Context<Self>,
     ) {
-        cx.spawn(async move |entity, cx| loop {
+        self.pane.landing_poll_task = Some(cx.spawn(async move |entity, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
@@ -671,8 +672,7 @@ impl Reader {
             if done {
                 break;
             }
-        })
-        .detach();
+        }));
     }
 
     /// True while the current `TextViewState` is still parsing in the background.

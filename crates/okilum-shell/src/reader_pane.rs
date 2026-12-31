@@ -59,6 +59,7 @@ pub(super) struct Surface {
     /// so opening another note starts a fresh timer and small notes never flash.
     pub loading_indicator_for: Option<EntityId>,
     pub _loading_indicator_task: Option<Task<()>>,
+    pub landing_poll_task: Option<Task<()>>,
     pub navigation: reader_navigation::State,
 
     // Which note this surface shows and its source.
@@ -186,6 +187,7 @@ impl Surface {
             document_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             loading_indicator_for: None,
             _loading_indicator_task: None,
+            landing_poll_task: None,
             navigation: Default::default(),
             current_rel: String::new(),
             current_title: String::new(),
@@ -852,10 +854,18 @@ impl Reader {
                 .max_w(px(reader_ui_state::note_column_width(cx)))
                 .children(self.render_properties_strip(other, cx))
                 .child(
-                    self.note_view(other, window, cx)
-                        .selectable(false)
+                    v_flex()
+                        .relative()
                         .flex_1()
-                        .min_h_0(),
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            self.note_view(other, window, cx)
+                                .selectable(false)
+                                .flex_1()
+                                .min_h_0(),
+                        )
+                        .children(self.render_note_loading(other, window, cx)),
                 )
                 .into_any_element(),
         };

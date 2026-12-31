@@ -504,6 +504,7 @@ impl Reader {
     }
 
     pub(super) fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.pane.document_bounds.set(Bounds::default());
         self.pane.typed_navigation.active.set(false);
         self.pane.query_navigation.begin_frame();
         if let Some(preview) = self.render_tree_quick_look() {
@@ -606,6 +607,23 @@ impl Reader {
                         }),
                 )
             })
+        })
+    }
+
+    pub(super) fn render_note_loading(
+        &self,
+        surface: &reader_pane::Surface,
+        window: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        (surface.loading_indicator_for == Some(surface.content.entity_id())
+            && surface.content_is_preparing(cx))
+        .then(|| {
+            okilum_shell_text::reader_loading_ui::note_loading_indicator(
+                note_gutter(window),
+                px(READER_SIDE_PADDING),
+                cx,
+            )
         })
     }
 
@@ -719,20 +737,7 @@ impl Reader {
                                     .flex_1()
                                     .min_h_0(),
                             )
-                            .when(
-                                self.pane.loading_indicator_for
-                                    == Some(self.pane.content.entity_id())
-                                    && self.content_is_preparing(cx),
-                                |view| {
-                                    view.child(
-                                        okilum_shell_text::reader_loading_ui::note_loading_indicator(
-                                            note_gutter(window),
-                                            px(READER_SIDE_PADDING),
-                                            cx,
-                                        ),
-                                    )
-                                },
-                            )
+                            .children(self.render_note_loading(&self.pane, window, cx))
                     }),
             )
             .into_any_element()
