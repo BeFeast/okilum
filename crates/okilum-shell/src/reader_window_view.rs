@@ -614,10 +614,20 @@ impl Reader {
     #[inline(never)]
     fn render_note_column(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity().downgrade();
+        let document_bounds = self.pane.document_bounds.clone();
         let column_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
         let measured_column = column_bounds.clone();
         h_flex()
             .id("reader-scroll-surface")
+            .relative()
+            .child(
+                canvas(
+                    move |bounds, _, _| document_bounds.set(bounds),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                 // The TextView handles events in its own column. Only forward
                 // the surrounding document margins, never double-scroll text.
@@ -714,27 +724,12 @@ impl Reader {
                                     == Some(self.pane.content.entity_id())
                                     && self.content_is_preparing(cx),
                                 |view| {
-                                    let muted = cx.theme().muted_foreground;
                                     view.child(
-                                        h_flex()
-                                            .id("reader-note-loading")
-                                            .debug_selector(|| "reader-note-loading".into())
-                                            .absolute()
-                                            .top_0()
-                                            .left_0()
-                                            .items_center()
-                                            .gap_2()
-                                            .pl(note_gutter(window))
-                                            .pr(px(READER_SIDE_PADDING))
-                                            .pt(px(44.))
-                                            .text_sm()
-                                            .text_color(muted)
-                                            .child(
-                                                gpui_component::spinner::Spinner::new()
-                                                    .xsmall()
-                                                    .color(muted),
-                                            )
-                                            .child("Loading note…"),
+                                        okilum_shell_text::reader_loading_ui::note_loading_indicator(
+                                            note_gutter(window),
+                                            px(READER_SIDE_PADDING),
+                                            cx,
+                                        ),
                                     )
                                 },
                             )

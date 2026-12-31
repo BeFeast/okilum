@@ -104,6 +104,7 @@ pub mod reader_trash_messages;
 pub mod reader_welcome;
 pub mod running_clock;
 pub mod shortcut_toast;
+pub mod update_scheduler;
 // #4009: a launch whose first window fails ends with a native message.
 pub mod first_window;
 // #4232: the window for a start that is refused, and the unsaved-state notice.

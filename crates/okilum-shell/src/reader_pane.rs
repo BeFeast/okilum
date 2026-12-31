@@ -50,6 +50,10 @@ pub(super) struct Surface {
     // landing.
     pub content: Entity<TextViewState>,
     pub _content_sub: Subscription,
+    /// Window bounds of this pane's `reader-scroll-surface`, recorded during
+    /// prepaint so wheel events over the other split pane never cancel this
+    /// pane's pending landing (#4582).
+    pub document_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// Content entity whose parse has lasted long enough to show the
     /// "Loading note…" indicator (#4582). Bound to the `TextViewState` entity
     /// so opening another note starts a fresh timer and small notes never flash.
@@ -179,6 +183,7 @@ impl Surface {
             id: PaneId::next(),
             content,
             _content_sub: content_sub,
+            document_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             loading_indicator_for: None,
             _loading_indicator_task: None,
             navigation: Default::default(),
@@ -248,6 +253,15 @@ impl Surface {
     /// The place being read, on the topic page if the note is shown as one.
     pub(super) fn place(&self, cx: &App) -> reader_ui_state::Position {
         self.query_navigation.place(&self.content, cx)
+    }
+
+    /// True while this surface's `TextViewState` is still parsing in the background.
+    pub(super) fn content_is_preparing(&self, cx: &App) -> bool {
+        #[cfg(any(test, feature = "reader-test-support"))]
+        if self.force_pending_for_test {
+            return true;
+        }
+        self.content.read(cx).preparation_status().is_none()
     }
 
     pub(super) fn id(&self) -> PaneId {
@@ -741,6 +755,11 @@ impl Reader {
             self.show_window_title(Some(self.pane.current_title.clone()), window, cx);
         }
         self.resume_active_pane(window, cx);
+        if !self.content_is_preparing(cx) {
+            self.pane.loading_indicator_for = None;
+            self.pane._loading_indicator_task = None;
+        }
+        self.resume_pending_landing(cx);
         if self.document_ready() && self.pane.file_preview.is_none() {
             self.remember_recent_document(cx);
         }

@@ -614,33 +614,6 @@ impl Reader {
         self.land_position(position.into(), false, cx);
     }
 
-    /// Jump to `target` inside the already-prepared note on screen without
-    /// re-reading or re-parsing it (#4582). Records the previous place in
-    /// history so Back returns to where the link was clicked.
-    pub(super) fn jump_to_same_note_heading(&mut self, target: &str, cx: &mut Context<Self>) {
-        let ix = match okilum_core::document_links::heading(&self.pane.note_source, target) {
-            Ok(h) => h.block,
-            Err(reason) => {
-                self.link_notice = Some(reason.into());
-                cx.notify();
-                return;
-            }
-        };
-        let place = self.retained_document_position(cx);
-        if let Some(position) = self
-            .pane
-            .navigation
-            .history_positions
-            .get_mut(self.pane.navigation.history_ix)
-        {
-            *position = place;
-        }
-        let rel = self.pane.current_rel.clone();
-        self.pane.navigation.push_history(rel);
-        self.jump_to_block(ix, cx);
-        cx.notify();
-    }
-
     /// Scroll to top-level block `ix` as a click on an «On this page» row
     /// does: when the shown document is already prepared, the list moves now,
     /// so the frame drawn for the click already shows the heading on top.
@@ -675,6 +648,17 @@ impl Reader {
         if now && self.try_land(landing, ticket, content, position, cx) {
             return;
         }
+        self.spawn_landing_poll(landing, ticket, content, position, cx);
+    }
+
+    fn spawn_landing_poll(
+        &self,
+        landing: u64,
+        ticket: reader_pane::Ticket,
+        content: gpui::EntityId,
+        position: reader_ui_state::Position,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |entity, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
@@ -693,19 +677,17 @@ impl Reader {
 
     /// True while the current `TextViewState` is still parsing in the background.
     pub(super) fn content_is_preparing(&self, cx: &App) -> bool {
-        #[cfg(any(test, feature = "reader-test-support"))]
-        if self.pane.force_pending_for_test {
-            return true;
-        }
-        self.pane.content.read(cx).preparation_status().is_none()
+        self.pane.content_is_preparing(cx)
     }
 
     /// Wait ~250 ms before showing "Loading note…" for the current `content`
     /// entity so quick notes never flash a spinner (#4582). Replacing `content`
-    /// drops the previous timer and starts a fresh one.
+    /// drops the previous timer and starts a fresh one. Bound to `pane` so
+    /// switching away and back still shows the indicator while it prepares.
     pub(super) fn arm_loading_indicator(&mut self, cx: &mut Context<Self>) {
         self.pane.loading_indicator_for = None;
         self.pane._loading_indicator_task = None;
+        let pane = self.pane.id();
         let content = self.pane.content.entity_id();
         if !self.content_is_preparing(cx) {
             return;
@@ -715,13 +697,30 @@ impl Reader {
                 .timer(std::time::Duration::from_millis(250))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.pane.content.entity_id() == content && this.content_is_preparing(cx) {
-                    this.pane.loading_indicator_for = Some(content);
-                    cx.notify();
+                if let Some(surface) = this.surface_mut(pane) {
+                    if surface.content.entity_id() == content && surface.content_is_preparing(cx) {
+                        surface.loading_indicator_for = Some(content);
+                        cx.notify();
+                    }
                 }
             });
         });
         self.pane._loading_indicator_task = Some(task);
+    }
+
+    /// Resume a pending landing when this pane becomes active again: land now
+    /// if the parse finished while inactive, or restart the 50 ms retry loop
+    /// that exited while another pane was active (#4582).
+    pub(super) fn resume_pending_landing(&mut self, cx: &mut Context<Self>) {
+        let Some(position) = self.pane.navigation.pending_landing else {
+            return;
+        };
+        let landing = self.pane.navigation.landing_generation;
+        let ticket = self.pane.navigation_ticket();
+        let content = self.pane.content.entity_id();
+        if !self.try_land(landing, ticket, content, position, cx) {
+            self.spawn_landing_poll(landing, ticket, content, position, cx);
+        }
     }
 
     /// Try to apply the current pending landing immediately, e.g. as soon as

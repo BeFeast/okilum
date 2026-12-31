@@ -4153,3 +4153,213 @@ fn leftover_trackpad_scroll_does_not_cancel_pending_landing(cx: &mut gpui::TestA
         );
     });
 }
+
+#[gpui::test]
+fn wheel_over_other_split_pane_or_panel_backdrop_keeps_pending_landing(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    let mut long = String::from("# Pane A\n\n");
+    for i in 0..220 {
+        long.push_str(&format!("Paragraph {i}: filler line for split test.\n\n"));
+    }
+    long.push_str("## Split Target\n\nAfter split target.\n\n");
+    for i in 0..30 {
+        long.push_str(&format!("Tail paragraph {i}.\n\n"));
+    }
+    std::fs::write(root.join("a.md"), &long).unwrap();
+    std::fs::write(root.join("b.md"), "# Pane B\n\nOther pane note.\n").unwrap();
+
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("a.md".into()),
+            index_dir: Some(dir.path().join("index")),
+            session_directory: Some(dir.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    let target_block = reader.read_with(visual, |v| {
+        v.outline()
+            .iter()
+            .find(|h| h.text == "Split Target")
+            .map(|h| h.target.block)
+            .expect("Split Target in outline")
+    });
+
+    // Open pane B beside pane A, then focus pane A again.
+    reader.update(visual, |v| v.open_beside("b.md", None));
+    visual.run_until_parked();
+    reader.update(visual, |v| v.focus_other_pane());
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+
+    let document = visual.debug_bounds("reader-document").unwrap();
+    let pane_a = reader.read_with(visual, |v| v.document_bounds());
+    assert!(
+        pane_a.size.width > px(100.) && pane_a.size.width < document.size.width - px(100.),
+        "two split panes must be laid out: pane_a={pane_a:?}, document={document:?}"
+    );
+    // Point inside the other split pane (right half, outside pane A).
+    let other_pane_point = point(document.right() - px(40.), pane_a.center().y);
+    assert!(!pane_a.contains(&other_pane_point));
+
+    reader.update(visual, |v| {
+        v.hold_content_pending();
+        v.scroll_to_block(target_block);
+    });
+    visual.simulate_event(ScrollEvent {
+        position: other_pane_point,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+        touch_phase: TouchPhase::Started,
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    assert!(
+        reader.read_with(visual, |v| v.has_pending_landing()),
+        "wheel over the other split pane must not cancel pane A's pending landing"
+    );
+
+    // At compact width, opening the Notes overlay draws reader-panel-backdrop
+    // over the document; a wheel over that backdrop must not cancel landing.
+    visual.simulate_resize(size(px(900.), px(860.)));
+    reader.update(visual, |v| {
+        v.panels_mut().open(reader_layout::Panel::Notes);
+        v.notify();
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let backdrop = visual.debug_bounds("reader-panel-backdrop").unwrap();
+    let pane_a_compact = reader.read_with(visual, |v| v.document_bounds());
+    let backdrop_point = point(pane_a_compact.center().x, pane_a_compact.center().y);
+    assert!(backdrop.contains(&backdrop_point));
+
+    visual.simulate_event(ScrollEvent {
+        position: backdrop_point,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+        touch_phase: TouchPhase::Started,
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    assert!(
+        reader.read_with(visual, |v| v.has_pending_landing()),
+        "wheel over the panel backdrop must not cancel the pending landing"
+    );
+
+    // Closing the overlay and finishing preparation lands on Split Target.
+    reader.update(visual, |v| {
+        *v.panels_mut() = Default::default();
+        v.finish_held_content();
+    });
+    visual.executor().advance_clock(Duration::from_millis(200));
+    visual.run_until_parked();
+    reader.read_with(visual, |v| {
+        assert_eq!(
+            v.list_state().logical_scroll_top().item_ix,
+            target_block,
+            "pane A must still land on Split Target"
+        );
+    });
+}
+
+#[gpui::test]
+fn inactive_pane_keeps_loading_indicator_and_lands_when_reactivated(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    let mut long = String::from("# Pane A\n\n");
+    for i in 0..220 {
+        long.push_str(&format!(
+            "Paragraph {i}: filler line for inactive pane.\n\n"
+        ));
+    }
+    long.push_str("## Inactive Target\n\nAfter target.\n\n");
+    for i in 0..30 {
+        long.push_str(&format!("Tail paragraph {i}.\n\n"));
+    }
+    std::fs::write(root.join("a.md"), &long).unwrap();
+    std::fs::write(root.join("b.md"), "# Pane B\n\nOther pane note.\n").unwrap();
+
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("a.md".into()),
+            index_dir: Some(dir.path().join("index")),
+            session_directory: Some(dir.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    let target_block = reader.read_with(visual, |v| {
+        v.outline()
+            .iter()
+            .find(|h| h.text == "Inactive Target")
+            .map(|h| h.target.block)
+            .expect("Inactive Target in outline")
+    });
+
+    reader.update(visual, |v| v.open_beside("b.md", None));
+    visual.run_until_parked();
+    reader.update(visual, |v| v.focus_other_pane());
+    visual.run_until_parked();
+
+    // Start waiting in pane A, then switch to pane B before the 250 ms timer fires.
+    reader.update(visual, |v| {
+        v.hold_content_pending();
+        v.scroll_to_block(target_block);
+        v.focus_other_pane();
+    });
+    visual.executor().advance_clock(Duration::from_millis(300));
+    visual.run_until_parked();
+
+    // Return to pane A while still preparing: loading line must be visible.
+    reader.update(visual, |v| v.focus_other_pane());
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("reader-note-loading").is_some(),
+        "returning to a still-waiting pane must show the loading indicator"
+    );
+
+    // Switch back to pane B, finish pane A's parse while inactive, and let the
+    // 50 ms retry loop exit while B is active.
+    reader.update(visual, |v| {
+        v.focus_other_pane();
+        v.finish_inactive_held_content();
+    });
+    visual.executor().advance_clock(Duration::from_millis(200));
+    visual.run_until_parked();
+
+    // Returning to pane A must clear the loading line and land on the heading.
+    reader.update(visual, |v| v.focus_other_pane());
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("reader-note-loading").is_none(),
+        "loading indicator must clear once the reactivated pane is ready"
+    );
+    reader.read_with(visual, |v| {
+        assert_eq!(
+            v.list_state().logical_scroll_top().item_ix,
+            target_block,
+            "reactivated pane must land on its pending heading"
+        );
+    });
+}

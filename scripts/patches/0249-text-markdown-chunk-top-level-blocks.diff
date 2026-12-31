@@ -2,7 +2,36 @@ diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/form
 index c9fabd99..f8aa1b34 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -216,10 +216,13 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
+@@ -184,6 +184,7 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
+ 
+     let math = constructs.math_flow;
+     let mut fence: Option<(u8, usize)> = None;
++    let mut in_html_block = false;
+     let mut previous_blank = true;
+     let mut line_start = 0;
+     let bytes = source.as_bytes();
+@@ -194,10 +195,18 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
+         }
+         let line = &source[line_start..line_end];
+         let blank = line.bytes().all(|b| b == b' ' || b == b'\t');
++        if blank {
++            in_html_block = false;
++        } else if fence.is_none() && !in_html_block && starts_html_block(line) {
++            in_html_block = true;
++        }
+ 
+         let marker = fence_marker(line, math);
+-        if marker.is_none() && fence_marker(strip_container_prefix(line), math).is_some() {
+-            // A fence that is indented or inside a container.
++        let container_fence =
++            marker.is_none() && fence_marker(strip_container_prefix(line), math).is_some();
++        if container_fence || (in_html_block && marker.is_some()) {
++            // A fence that is indented, inside a container, or inside an HTML
++            // block (where it belongs to the HTML block, not a code/math fence).
+             return vec![0];
+         }
+         match (fence, marker) {
+@@ -216,10 +225,13 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
              _ => {}
          }
  
@@ -18,10 +47,18 @@ index c9fabd99..f8aa1b34 100644
              && source.len() - line_start >= PARSE_CHUNK_BYTES / 2
          {
              starts.push(line_start);
-@@ -280,6 +283,24 @@ fn is_atx_heading(line: &str) -> bool {
+@@ -280,6 +292,32 @@ fn is_atx_heading(line: &str) -> bool {
          && matches!(line.as_bytes().get(hashes), None | Some(b' ') | Some(b'\t'))
  }
  
++/// A line starting with `<` after at most three spaces, which may open a
++/// CommonMark HTML block (types 6-7 end at the next blank line; types 1-5 are
++/// already rejected document-wide).
++fn starts_html_block(line: &str) -> bool {
++    let spaces = line.bytes().take_while(|&b| b == b' ').count();
++    spaces <= 3 && line.as_bytes().get(spaces) == Some(&b'<')
++}
++
 +/// A column-0 line after a blank line that cannot continue any open container
 +/// or leaf block (indented code, loose list, blockquote, HTML block, or fence).
 +fn is_plain_top_level_block(line: &str) -> bool {
@@ -43,7 +80,7 @@ index c9fabd99..f8aa1b34 100644
  /// A tree that shows `source` as plain text, one paragraph keeping its line
  /// breaks, for a source the parser can't handle.
  fn plain_text_root(source: &str) -> Node {
-@@ -3334,6 +3355,54 @@ mod tests {
+@@ -3334,6 +3371,179 @@ mod tests {
          ]
      }
  
@@ -93,6 +130,131 @@ index c9fabd99..f8aa1b34 100644
 +                );
 +            }
 +        }
++    }
++
++    #[test]
++    fn chunked_parse_declines_fence_like_line_inside_html_block() {
++        let body_a = "a\n".repeat(16384);
++        let body_b = "b\n".repeat(4500);
++        for options in chunk_options() {
++            for tag in ["<div>", "<details>"] {
++                for fence in ["```", "~~~", "$$"] {
++                    for middle in ["After.", "## After"] {
++                        let text = format!(
++                            "{tag}\n{fence}\n\n{fence}\n\n{body_a}\n{middle}\n\n{body_b}{fence}\n\n## Real heading\n"
++                        );
++                        if fence != "$$" || options.constructs.math_flow {
++                            assert_eq!(
++                                chunk_starts(&text, &options),
++                                vec![0],
++                                "must not cut when {fence} appears inside {tag} ({middle})"
++                            );
++                        }
++                        assert_eq!(
++                            chunked_to_mdast(&text, &options).unwrap(),
++                            markdown::to_mdast(&text, &options).unwrap(),
++                            "tag={tag} fence={fence} middle={middle}"
++                        );
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn chunked_parse_matches_single_parse_on_generated_documents() {
++        const LINES: &[&str] = &[
++            "<div>",
++            "</div>",
++            "```",
++            "~~~",
++            "$$",
++            "- a",
++            "  b",
++            "> q",
++            "1. x",
++            "| a | b |",
++            "|---|---|",
++            "Title",
++            "===",
++            "---",
++            "    code",
++            "# H",
++            "Plain line.",
++            "",
++            "<b>x</b> y",
++        ];
++        const DOC_COUNT: usize = 1000;
++        const TARGET_BYTES: usize = 44 * 1024;
++        const NON_FENCE: &[usize] = &[0, 1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
++        const NON_HTML: &[usize] = &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
++
++        let threads = std::thread::available_parallelism()
++            .map_or(1, |n| n.get())
++            .clamp(1, 8);
++        let per_thread = DOC_COUNT.div_ceil(threads);
++        let chunked_count: usize = std::thread::scope(|scope| {
++            let handles: Vec<_> = (0..threads)
++                .map(|worker| {
++                    scope.spawn(move || {
++                        let start = worker * per_thread;
++                        let end = (start + per_thread).min(DOC_COUNT);
++                        let options_list = chunk_options();
++                        let mut local_chunked = 0usize;
++                        for doc_ix in start..end {
++                            let mut state = 0x4582_CAFE_BABE_1234u64
++                                ^ ((doc_ix as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
++                            let mut next = || {
++                                state ^= state << 13;
++                                state ^= state >> 7;
++                                state ^= state << 17;
++                                state
++                            };
++                            let mode = doc_ix % 3;
++                            let mut text = String::with_capacity(TARGET_BYTES + 256);
++                            while text.len() < TARGET_BYTES {
++                                let idx = match mode {
++                                    // All 19 lines: dense HTML + fence interactions.
++                                    0 => (next() as usize) % LINES.len(),
++                                    // All non-fence lines: chunks across HTML, lists, quotes, tables, setext.
++                                    1 => NON_FENCE[(next() as usize) % NON_FENCE.len()],
++                                    // All non-HTML lines: chunks across fences, math, lists, quotes, tables, setext.
++                                    _ => NON_HTML[(next() as usize) % NON_HTML.len()],
++                                };
++                                text.push_str(LINES[idx]);
++                                text.push('\n');
++                            }
++                            let options = &options_list[doc_ix % options_list.len()];
++                            let starts = chunk_starts(&text, options);
++                            let chunked = to_mdast(&text, options);
++                            let single = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
++                                || markdown::to_mdast(&text, options),
++                            ))
++                            .ok()
++                            .map(|result| result.map_err(|e| SharedString::from(e.to_string())));
++                            assert_eq!(
++                                chunked,
++                                single,
++                                "generated doc {doc_ix} (mode {mode}, chunks {}) differed",
++                                starts.len()
++                            );
++                            if starts.len() >= 2 && matches!(chunked, Some(Ok(_))) {
++                                local_chunked += 1;
++                            }
++                        }
++                        local_chunked
++                    })
++                })
++                .collect();
++            handles
++                .into_iter()
++                .map(|h| h.join().expect("generator worker panicked"))
++                .sum()
++        });
++        assert!(
++            chunked_count >= 200,
++            "positive control: expected many generated documents to be chunked, got {chunked_count}"
++        );
 +    }
 +
      #[test]
