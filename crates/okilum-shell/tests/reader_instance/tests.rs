@@ -3325,9 +3325,16 @@ mod update_restart_round2 {
         assert_eq!(cx.update(|cx| cx.windows().len()), 1, "the link's window");
         drop(release);
         drain_timers(cx, 60);
+        let open = cx.update(|cx| cx.windows().len());
+        // Without its window only the saved entry can name the folder.
+        cx.update(|cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        drain_timers(cx, 10);
         cx.update(reader_startup_fixture::record_open_windows);
         drain_timers(cx, 30);
-        let open = cx.update(|cx| cx.windows().len());
         let saved = std::fs::read_to_string(state.join("open-windows.json")).unwrap_or_default();
         cx.quit();
         queue.restart();
