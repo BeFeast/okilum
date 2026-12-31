@@ -647,6 +647,16 @@ def run_visual_check(
                 )
                 return 0, base_result
 
+            # A build that ended behind its window is not a failure of the tools.
+            if process.poll() is not None:
+                return _finish_build_failure(
+                    base_result,
+                    f"build {build} exited {process.returncode} after its window appeared",
+                    evidence_dir=evidence_dir,
+                    status_file=status_file,
+                    screenshot=shot_path if captured_any else None,
+                )
+
             # If the screen locked while capturing or reading OCR, do not block install.
             if is_screen_locked(helper):
                 return _finish_skipped(

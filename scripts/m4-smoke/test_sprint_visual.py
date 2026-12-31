@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import signal
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -279,6 +280,33 @@ class SprintVisualToolVsBuildFailureTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertEqual(payload["status"], "FAILED")
             self.assertIn("had no visible window", payload["reason"])
+            self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "FAILED")
+
+    def test_build_that_ends_after_its_window_blocks_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root)
+            app = _make_fake_app(root, write_trace=True)
+            status_file = root / "status"
+            pids = []
+
+            def window(_helper, pid):
+                pids.append(pid)
+                return {"found": True, "window_id": 7, "w": 900, "h": 700}
+
+            def capture(_wid, _png):
+                os.kill(pids[-1], signal.SIGKILL)
+                os.waitid(os.P_PID, pids[-1], os.WEXITED | os.WNOWAIT)
+                return False, "could not create image from window"
+
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch.object(sprint_visual, "find_window_by_pid", side_effect=window), \
+                    patch.object(sprint_visual, "capture_window_screenshot", side_effect=capture):
+                code, payload = sprint_visual.run_visual_check(
+                    app, "915", explicit_helper=helper, status_file=status_file, timeout_s=5.0, settle_timeout_s=0.1
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("after its window appeared", payload["reason"])
             self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "FAILED")
 
     def test_screen_locked_mid_check_during_ocr_skips_instead_of_failing(self):
