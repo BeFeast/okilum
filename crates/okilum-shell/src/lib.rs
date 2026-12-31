@@ -333,6 +333,21 @@ fn sync_appearance(window: &mut Window, cx: &mut App) {
     }
     brand::apply_theme(cx);
 }
+fn observe_appearance(window: &mut Window, cx: &mut App) {
+    sync_appearance(window, cx);
+    window
+        .observe_window_appearance(|window, cx| {
+            let desired = cx
+                .try_global::<AppearancePreference>()
+                .and_then(|p| p.0)
+                .unwrap_or_else(|| window.appearance().into());
+            if cx.theme().mode != desired {
+                sync_appearance(window, cx);
+                window.refresh();
+            }
+        })
+        .detach();
+}
 #[cfg(all(unix, feature = "brain"))]
 fn cycle_appearance(window: &mut Window, cx: &mut App) {
     let next = match cx.try_global::<AppearancePreference>().and_then(|p| p.0) {
@@ -1794,21 +1809,9 @@ pub fn run() {
             let open_task = cx.open_window(options, move |window, cx| {
                 window.set_window_title("Okilum");
                 // Follow the desktop's light/dark preference; `init` forces Light.
-                sync_appearance(window, cx);
-                // ...and keep following it while the app runs (#37). On Linux
-                // gpui sources this from the xdg-desktop-portal setting
-                // `org.freedesktop.appearance color-scheme` and re-fires the
-                // window callback on every change. `Theme::change` already
-                // pushes the Base theme and the TextView defaults; `sync_base`
-                // stays as a belt-and-braces call in case a vendor rebase moves
-                // that out of `change`. The font overrides set above survive
-                // the flip because the stock theme configs carry no font fields.
-                window
-                    .observe_window_appearance(|window, cx| {
-                        sync_appearance(window, cx);
-                        window.refresh();
-                    })
-                    .detach();
+                // Skip redundant Theme::change + window.refresh() when the
+                // effective mode is unchanged on Wayland startup (#37, #3564).
+                observe_appearance(window, cx);
                 let root = if let Some(endpoint) = opts.brain_endpoint {
                     window.set_window_title("Okilum — AI Brain");
                     let view = cx.new(|cx| brain::BrainView::new(endpoint, window, cx));

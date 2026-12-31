@@ -869,3 +869,87 @@ fn issue4359_unchanged_reread_in_a_typing_pause_does_not_notify_reader(cx: &mut 
     }
     assert!(notifies.get() > 0, "Reader notifications are observed");
 }
+
+#[gpui::test]
+fn unrelated_reader_notify_does_not_bypass_open_drafts_typing_throttle(cx: &mut TestAppContext) {
+    struct RestorePanelCache;
+    impl Drop for RestorePanelCache {
+        fn drop(&mut self) {
+            harness::set_panel_cache(false);
+        }
+    }
+    harness::set_panel_cache(true);
+    let _restore_cache = RestorePanelCache;
+    cx.update(|cx| {
+        harness::test_init(cx);
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().to_path_buf();
+    let vault = directory.join("vault");
+    let state = directory.join("state");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(vault.join("tiny.md"), "Title\n\nBody paragraph.\n").unwrap();
+
+    let (reader, visual) = EditorReader::open(
+        Opts {
+            vault: Some(vault.clone()),
+            open_path: Some(vault.join("tiny.md")),
+            index_dir: Some(directory.join("index")),
+            session_directory: Some(state),
+            ..Default::default()
+        },
+        cx,
+    );
+    let reader_id = reader.entity_id();
+    visual.run_until_parked();
+    reader.update_in(visual, |reader, window| {
+        reader.set_notes_panel(true);
+        reader.toggle_source(window);
+    });
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(600));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        rendered_open_drafts(reader_id).is_empty(),
+        "clean note has no Open drafts row before typing"
+    );
+
+    let input = reader.read_with(visual, |reader| reader.input());
+    let drafts_notifies = Rc::new(std::cell::Cell::new(0usize));
+    let drafts_counter = drafts_notifies.clone();
+    let _watch_drafts = reader.observe_open_drafts(visual, move || {
+        drafts_counter.set(drafts_counter.get() + 1);
+    });
+
+    // First keystroke arms the 100 ms OpenDraftsView throttle.
+    input.update_in(visual, |input, window, cx| {
+        input.replace_text_in_range(Some(0..0), "a", window, cx);
+    });
+    // An unrelated Reader notify before the throttle expires must not flush
+    // OpenDraftsView onto the hot first-key frame (#3564).
+    reader.update_in(visual, |reader, _| reader.notify());
+    visual.run_until_parked();
+    assert_eq!(
+        drafts_notifies.get(),
+        0,
+        "unrelated Reader notify must not bypass the armed OpenDraftsView throttle"
+    );
+
+    // Positive control: once the 100 ms throttle expires, OpenDraftsView flushes.
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        drafts_notifies.get() >= 1,
+        "OpenDraftsView must notify when the 100 ms throttle expires"
+    );
+    assert_eq!(
+        rendered_open_drafts(reader_id),
+        vec![RenderedOpenDraftRow {
+            label: "aTitle".into(),
+            dirty: true,
+        }]
+    );
+}

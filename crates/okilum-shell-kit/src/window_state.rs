@@ -228,9 +228,43 @@ pub fn prepare_slot(
 /// the full display, so a 1500-px window on a 1280-px screen started at -110.
 pub fn default_bounds(preferred: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
     match cx.primary_display() {
-        Some(display) => centered_in(display.visible_bounds(), preferred),
-        None => Bounds::centered(None, preferred, cx),
+        Some(display) => {
+            #[cfg(target_os = "linux")]
+            let preferred =
+                linux_fit_in_work_area(preferred, display.bounds(), display.visible_bounds());
+            centered_in(display.visible_bounds(), preferred)
+        }
+        None => {
+            #[cfg(target_os = "linux")]
+            let preferred = size(
+                preferred.width.min(px(1200.)),
+                preferred.height.min(px(680.)),
+            );
+            Bounds::centered(None, preferred, cx)
+        }
     }
+}
+
+/// Wayland outputs report full monitor geometry without panel/dock insets, so a
+/// window sized to full monitor bounds triggers an immediate post-open
+/// `xdg_toplevel::configure` clamp/resize that collides with the first keystroke
+/// (#3564). Reserve conservative desktop-chrome margins when `visible_bounds`
+/// matches full `bounds` on Linux.
+#[cfg(target_os = "linux")]
+fn linux_fit_in_work_area(
+    preferred: Size<Pixels>,
+    full: Bounds<Pixels>,
+    visible: Bounds<Pixels>,
+) -> Size<Pixels> {
+    if visible != full {
+        return preferred;
+    }
+    let max_width = (visible.size.width - px(120.)).max(px(600.));
+    let max_height = (visible.size.height - px(96.)).max(px(400.));
+    size(
+        preferred.width.min(max_width),
+        preferred.height.min(max_height),
+    )
 }
 
 fn centered_in(visible: Bounds<Pixels>, preferred: Size<Pixels>) -> Bounds<Pixels> {
@@ -540,6 +574,27 @@ mod tests {
         let bounds = centered_in(wide, preferred);
         assert_eq!(bounds.size, preferred);
         assert_eq!(bounds.origin, point(px(-2030.), px(207.5)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_default_bounds_leaves_wayland_work_area_margin() {
+        let preferred = size(px(1500.), px(1000.));
+        // Wayland 1366x768 laptop output (visible == full): reserves dock/panel margin.
+        let laptop = Bounds::new(point(px(0.), px(0.)), size(px(1366.), px(768.)));
+        assert_eq!(
+            linux_fit_in_work_area(preferred, laptop, laptop),
+            size(px(1246.), px(672.))
+        );
+        // Wide 2560x1440 monitor keeps full preferred size.
+        let wide = Bounds::new(point(px(0.), px(0.)), size(px(2560.), px(1440.)));
+        assert_eq!(linux_fit_in_work_area(preferred, wide, wide), preferred);
+        // X11 display where visible_bounds already excludes panels is left untouched.
+        let work_area = Bounds::new(point(px(67.), px(32.)), size(px(1299.), px(736.)));
+        assert_eq!(
+            linux_fit_in_work_area(preferred, laptop, work_area),
+            preferred
+        );
     }
 
     #[test]

@@ -1421,7 +1421,7 @@ impl Reader {
                 if dirty != was_dirty && this.has_open_vault_notes() {
                     this.schedule_open_drafts_notify(cx);
                 }
-                this.refresh_draft_outline(cx);
+                this.refresh_draft_outline(true, cx);
             }
             this.schedule_autosave(input_id, epoch, cx);
             this.schedule_live_preview(cx);
@@ -1769,7 +1769,7 @@ impl Reader {
                 );
                 self.record_open_draft_edit(&source, true, cx);
             }
-            self.refresh_draft_outline(cx);
+            self.refresh_draft_outline(false, cx);
         }
         self.set_live_preview(self.ui_state.live_preview, window, cx);
         self.ui_state.source_mode = true;

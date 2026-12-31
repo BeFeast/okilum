@@ -95,8 +95,10 @@ impl Reader {
                     && this.agents_offer.generation == generation
                 {
                     this.agents_offer.checking = false;
-                    this.agents_offer.relevant = relevant;
-                    cx.notify();
+                    if this.agents_offer.relevant != relevant {
+                        this.agents_offer.relevant = relevant;
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -143,7 +145,10 @@ impl Reader {
             _check: Some(cx.spawn(async move |this, cx| {
                 let relevant = check.await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.vault_root == root && this.logs_offer.root.as_ref() == Some(&root) {
+                    if this.vault_root == root
+                        && this.logs_offer.root.as_ref() == Some(&root)
+                        && this.logs_offer.relevant != relevant
+                    {
                         this.logs_offer.relevant = relevant;
                         cx.notify();
                     }
