@@ -41,6 +41,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from lib import parse_diagnostic_tail
 
+# Reserved by okilum-sprint.sh so a missing status file cannot hide a bad build.
+SPRINT_BUILD_FAILED = 65
 SPRINT_DEFERRED = 75
 TIMEOUT_S = 20.0
 SETTLE_TIMEOUT_S = 4.0
@@ -142,14 +144,14 @@ def ensure_helper(
             timeout=90,
         )
         if result.returncode != 0 or not tmp_path.is_file():
-            tmp_path.unlink(missing_ok=True)
             return None
         tmp_path.chmod(0o755)
         os.replace(tmp_path, cached)
         return cached
     except (OSError, subprocess.SubprocessError):
-        tmp_path.unlink(missing_ok=True)
         return None
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def query_screen_lock(helper: Path) -> Optional[Dict[str, bool]]:
@@ -457,7 +459,7 @@ def _finish_build_failure(
     _write_evidence(evidence_dir, payload, screenshot)
     _write_status(status_file, "FAILED", reason)
     print(f"Sprint visual check: FAILED ({reason})", file=sys.stderr)
-    return 1, payload
+    return SPRINT_BUILD_FAILED, payload
 
 
 def run_visual_check(
@@ -476,7 +478,7 @@ def run_visual_check(
     Returns `(exit_code, result_dict)`:
     - `0`: PASS, SKIPPED (screen locked), or TOOL_ERROR (check could not run; install proceeds)
     - `75`: DEFERRED (another Okilum process is running; refuses to steal focus)
-    - `1`: FAILED (build failure: app crash, missing window/first frame, or missing landmarks)
+    - `65`: FAILED (build failure: app crash, missing window/first frame, or missing landmarks)
     """
     started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     base_result: Dict[str, Any] = {
@@ -624,45 +626,47 @@ def run_visual_check(
             window_id = int(window_info["window_id"])
 
             settle_deadline = time.monotonic() + settle_timeout_s
-            last_verdict: Dict[str, Any] = {
-                "ok": False,
-                "reason": "no screenshot captured",
-                "missing": ["screenshot"],
-                "line_count": 0,
-            }
-            last_failure_kind = "tool"
-            captured_any = False
+            last_verdict: Dict[str, Any]
+            verdict_shot: Optional[Path] = None
+            retry_path = root / "retry.png"
             while True:
                 ok_cap, cap_err = capture_window_screenshot(window_id, shot_path)
-                if not ok_cap:
-                    last_failure_kind = "tool"
-                    last_verdict = {"ok": False, "reason": cap_err, "missing": ["screenshot"], "line_count": 0}
-                else:
-                    captured_any = True
-                    ocr_lines = run_vision_ocr(helper, shot_path)
-                    if ocr_lines is None:
-                        last_failure_kind = "tool"
-                        last_verdict = {
-                            "ok": False,
-                            "reason": "Vision OCR failed on pre-swap screenshot",
-                            "missing": ["ocr"],
-                            "line_count": 0,
-                        }
-                    else:
-                        last_failure_kind = "build"
-                        last_verdict = validate_visual_ocr(ocr_lines)
-                        if last_verdict["ok"]:
-                            break
+                ocr_lines = run_vision_ocr(helper, shot_path) if ok_cap else None
+                if ocr_lines is not None:
+                    last_verdict = validate_visual_ocr(ocr_lines)
+                    verdict_shot = shot_path
+                    if last_verdict["ok"]:
+                        break
+                    # Retry into the other file. Only a readable frame can
+                    # replace this verdict and its matching screenshot.
+                    shot_path, retry_path = retry_path, shot_path
+                elif verdict_shot is None:
+                    last_verdict = {
+                        "ok": False,
+                        "reason": "Vision OCR failed on pre-swap screenshot" if ok_cap else cap_err,
+                        "missing": ["ocr" if ok_cap else "screenshot"],
+                        "line_count": 0,
+                    }
                 if time.monotonic() >= settle_deadline or process.poll() is not None:
                     break
                 time.sleep(0.35)
 
             base_result["ocr"] = last_verdict
             base_result["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+            screenshot = verdict_shot or (shot_path if ok_cap else None)
+            if process.poll() is not None:
+                return _finish_build_failure(
+                    base_result,
+                    f"build {build} exited {process.returncode} after its window appeared",
+                    evidence_dir=evidence_dir,
+                    status_file=status_file,
+                    screenshot=screenshot,
+                )
+
             if last_verdict["ok"]:
                 base_result["status"] = "OK"
                 base_result["reason"] = last_verdict["reason"]
-                _write_evidence(evidence_dir, base_result, shot_path if captured_any else None)
+                _write_evidence(evidence_dir, base_result, screenshot)
                 _write_status(status_file, "OK", last_verdict["reason"])
                 print(
                     f"Sprint visual check: OK (build {build}, {base_result['elapsed_ms']:.0f} ms, "
@@ -670,16 +674,6 @@ def run_visual_check(
                     flush=True,
                 )
                 return 0, base_result
-
-            # A build that ended behind its window is not a failure of the tools.
-            if process.poll() is not None:
-                return _finish_build_failure(
-                    base_result,
-                    f"build {build} exited {process.returncode} after its window appeared",
-                    evidence_dir=evidence_dir,
-                    status_file=status_file,
-                    screenshot=shot_path if captured_any else None,
-                )
 
             # If the screen locked while capturing or reading OCR, do not block install.
             if is_screen_locked(helper):
@@ -690,13 +684,13 @@ def run_visual_check(
                     status_file=status_file,
                 )
 
-            if last_failure_kind == "tool":
+            if verdict_shot is None:
                 return _finish_tool_error(
                     base_result,
                     last_verdict["reason"],
                     evidence_dir=evidence_dir,
                     status_file=status_file,
-                    screenshot=shot_path if captured_any else None,
+                    screenshot=screenshot,
                 )
 
             return _finish_build_failure(
@@ -704,7 +698,7 @@ def run_visual_check(
                 last_verdict["reason"],
                 evidence_dir=evidence_dir,
                 status_file=status_file,
-                screenshot=shot_path if captured_any else None,
+                screenshot=screenshot,
             )
 
 

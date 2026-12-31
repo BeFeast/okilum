@@ -315,6 +315,7 @@ impl Reader {
                 }
             });
         }
+        self.arm_loading_indicator(cx);
         self.trace_note_body(source.len(), window, cx);
         if self.pane.use_html {
             self.pane.outline = Vec::new();
@@ -601,6 +602,7 @@ impl Reader {
         self.clear_landing_notice();
         self.pane.query_navigation.forget_stand_in();
         self.pane.navigation.pending_landing = None;
+        self.pane.landing_poll_task = None;
         self.pane.navigation.landing_generation =
             self.pane.navigation.landing_generation.wrapping_add(1);
     }
@@ -647,7 +649,18 @@ impl Reader {
         if now && self.try_land(landing, ticket, content, position, cx) {
             return;
         }
-        cx.spawn(async move |entity, cx| loop {
+        self.spawn_landing_poll(landing, ticket, content, position, cx);
+    }
+
+    fn spawn_landing_poll(
+        &mut self,
+        landing: u64,
+        ticket: reader_pane::Ticket,
+        content: gpui::EntityId,
+        position: reader_ui_state::Position,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane.landing_poll_task = Some(cx.spawn(async move |entity, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
@@ -659,8 +672,68 @@ impl Reader {
             if done {
                 break;
             }
-        })
-        .detach();
+        }));
+    }
+
+    /// True while the current `TextViewState` is still parsing in the background.
+    pub(super) fn content_is_preparing(&self, cx: &App) -> bool {
+        self.pane.content_is_preparing(cx)
+    }
+
+    /// Wait ~250 ms before showing "Loading note…" for the current `content`
+    /// entity so quick notes never flash a spinner (#4582). Replacing `content`
+    /// drops the previous timer and starts a fresh one. Bound to `pane` so
+    /// switching away and back still shows the indicator while it prepares.
+    pub(super) fn arm_loading_indicator(&mut self, cx: &mut Context<Self>) {
+        self.pane.loading_indicator_for = None;
+        self.pane._loading_indicator_task = None;
+        let pane = self.pane.id();
+        let content = self.pane.content.entity_id();
+        if !self.content_is_preparing(cx) {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(surface) = this.surface_mut(pane) {
+                    if surface.content.entity_id() == content && surface.content_is_preparing(cx) {
+                        surface.loading_indicator_for = Some(content);
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.pane._loading_indicator_task = Some(task);
+    }
+
+    /// Resume a pending landing when this pane becomes active again: land now
+    /// if the parse finished while inactive, or restart the 50 ms retry loop
+    /// that exited while another pane was active (#4582).
+    pub(super) fn resume_pending_landing(&mut self, cx: &mut Context<Self>) {
+        let Some(position) = self.pane.navigation.pending_landing else {
+            return;
+        };
+        let landing = self.pane.navigation.landing_generation;
+        let ticket = self.pane.navigation_ticket();
+        let content = self.pane.content.entity_id();
+        if !self.try_land(landing, ticket, content, position, cx) {
+            self.spawn_landing_poll(landing, ticket, content, position, cx);
+        }
+    }
+
+    /// Try to apply the current pending landing immediately, e.g. as soon as
+    /// `TextViewState` finishes background parsing, without waiting for the
+    /// 50 ms fallback timer.
+    pub(super) fn try_land_pending(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(place) = self.pane.navigation.pending_landing else {
+            return true;
+        };
+        let landing = self.pane.navigation.landing_generation;
+        let ticket = self.pane.navigation_ticket();
+        let content = self.pane.content.entity_id();
+        self.try_land(landing, ticket, content, place, cx)
     }
 
     /// One attempt at a pending landing; `true` once it has landed or was
@@ -719,10 +792,15 @@ impl Reader {
         // session restoration) never renders its list, so waiting
         // for item_count to grow can never finish. Publish the
         // prepared list's position before its first layout instead.
+        if self.content_is_preparing(cx) {
+            return false;
+        }
         match visible.read(cx).preparation_status() {
             None => false,
             Some(Err(reason)) => {
                 self.pane.navigation.pending_landing = None;
+                self.pane.navigation.landing_generation =
+                    self.pane.navigation.landing_generation.wrapping_add(1);
                 if self.pane.editing.is_none() {
                     self.link_notice =
                         Some(format!("Could not render the requested position: {reason}").into());
@@ -738,6 +816,8 @@ impl Reader {
                     self.pane.query_navigation.landed(place, &visible, cx);
                 }
                 self.pane.navigation.pending_landing = None;
+                self.pane.navigation.landing_generation =
+                    self.pane.navigation.landing_generation.wrapping_add(1);
                 let flash = self.pane.navigation.flash_pending.take();
                 if query.is_some() {
                     cx.notify();
@@ -765,6 +845,9 @@ impl Reader {
             return;
         }
         let visible = self.visible_markdown();
+        if self.pane.navigation.pending_landing.is_some() {
+            self.cancel_pending_landing();
+        }
         let content = visible.read(cx);
         let distance = if page {
             (f32::from(content.list_state().viewport_bounds().size.height) * 0.9).max(40.)

@@ -285,6 +285,12 @@ macro_rules! read_accessors {
             pub fn link_notice(&self) -> Option<&str> {
                 self.reader.link_notice.as_deref()
             }
+            pub fn document_bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+                self.reader.pane.document_bounds.get()
+            }
+            pub fn has_pending_landing(&self) -> bool {
+                self.reader.pane.navigation.pending_landing.is_some()
+            }
             pub fn live_preview_accepted(&self) -> bool {
                 self.reader
                     .pane
@@ -526,6 +532,39 @@ impl ReaderMut<'_, '_> {
     }
     pub fn scroll_to_block(&mut self, block: usize) {
         self.reader.scroll_to_block(block, self.cx);
+    }
+    /// Hold the current `TextViewState` as still preparing and arm the 250 ms
+    /// loading indicator timer, as a slow note parse does (#4582).
+    pub fn hold_content_pending(&mut self) {
+        self.reader.pane.force_pending_for_test = true;
+        self.reader.arm_loading_indicator(self.cx);
+        self.cx.notify();
+    }
+    /// Release the simulated pending parse created by [`hold_content_pending`].
+    pub fn finish_held_content(&mut self) {
+        self.reader.pane.force_pending_for_test = false;
+        self.reader.content_changed(self.cx);
+        self.cx.notify();
+    }
+    /// Release the simulated pending parse on the inactive split pane without
+    /// activating it (#4582).
+    pub fn finish_inactive_held_content(&mut self) {
+        if let Some(split) = &mut self.reader.split {
+            split.other.force_pending_for_test = false;
+        }
+        self.cx.notify();
+    }
+    pub fn open_beside(&mut self, rel: &str, heading: Option<&str>) {
+        self.reader.open_beside(rel, heading, self.window, self.cx);
+    }
+    pub fn focus_other_pane(&mut self) {
+        self.reader.focus_other_pane(self.window, self.cx);
+    }
+    /// Mark that the current document just arrived while a scroll gesture was
+    /// in flight, so immediate momentum events are classified as `left_over`.
+    pub fn mark_note_arrived_while_scrolling(&mut self) {
+        let now = self.cx.background_executor().now();
+        self.reader.pane.navigation.scrolling.arrive(now);
     }
     pub fn open_table_overlay(&mut self, markdown: &str) {
         self.reader

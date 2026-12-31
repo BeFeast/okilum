@@ -504,6 +504,7 @@ impl Reader {
     }
 
     pub(super) fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.pane.document_bounds.set(Bounds::default());
         self.pane.typed_navigation.active.set(false);
         self.pane.query_navigation.begin_frame();
         if let Some(preview) = self.render_tree_quick_look() {
@@ -609,15 +610,42 @@ impl Reader {
         })
     }
 
+    pub(super) fn render_note_loading(
+        &self,
+        surface: &reader_pane::Surface,
+        window: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        (surface.loading_indicator_for == Some(surface.content.entity_id())
+            && surface.content_is_preparing(cx))
+        .then(|| {
+            okilum_shell_text::reader_loading_ui::note_loading_indicator(
+                note_gutter(window),
+                px(READER_SIDE_PADDING),
+                cx,
+            )
+        })
+    }
+
     /// The rendered note's builder temporaries stay out of the dispatch frame
     /// that every nested file/source draw passes through (#2825).
     #[inline(never)]
     fn render_note_column(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity().downgrade();
+        let document_bounds = self.pane.document_bounds.clone();
         let column_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
         let measured_column = column_bounds.clone();
         h_flex()
             .id("reader-scroll-surface")
+            .relative()
+            .child(
+                canvas(
+                    move |bounds, _, _| document_bounds.set(bounds),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                 // The TextView handles events in its own column. Only forward
                 // the surrounding document margins, never double-scroll text.
@@ -668,6 +696,7 @@ impl Reader {
                         // this container offers context actions for the selected text.
                         v_flex()
                             .id("reader-text")
+                            .relative()
                             .flex_1()
                             .min_h_0()
                             .w_full()
@@ -708,6 +737,7 @@ impl Reader {
                                     .flex_1()
                                     .min_h_0(),
                             )
+                            .children(self.render_note_loading(&self.pane, window, cx))
                     }),
             )
             .into_any_element()
@@ -1712,17 +1742,19 @@ impl Reader {
             .on_action(cx.listener(|this, _: &ListNext, window, cx| this.list_move(1, window, cx)))
             .on_action(cx.listener(|this, _: &ListPrev, window, cx| this.list_move(-1, window, cx)))
             .on_action(cx.listener(|this, _: &ScrollTop, _, cx| {
-                this.visible_markdown()
-                    .read(cx)
-                    .list_state()
-                    .scroll_to_reveal_item(0);
+                let visible = this.visible_markdown();
+                if this.pane.navigation.pending_landing.is_some() {
+                    this.cancel_pending_landing();
+                }
+                visible.read(cx).list_state().scroll_to_reveal_item(0);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ScrollBottom, _, cx| {
-                this.visible_markdown()
-                    .read(cx)
-                    .list_state()
-                    .scroll_to_end();
+                let visible = this.visible_markdown();
+                if this.pane.navigation.pending_landing.is_some() {
+                    this.cancel_pending_landing();
+                }
+                visible.read(cx).list_state().scroll_to_end();
                 cx.notify();
             }))
             .bg(cx.theme().background)

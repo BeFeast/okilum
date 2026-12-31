@@ -89,6 +89,33 @@ pub struct CloudDownloadProps {
     pub on_download: Click,
 }
 
+/// Delayed indicator shown over the document column while a slow note parse
+/// is still running (#4582).
+pub fn note_loading_indicator(gutter: Pixels, side_padding: Pixels, cx: &App) -> AnyElement {
+    use gpui_component::h_flex;
+    let muted = cx.theme().muted_foreground;
+    h_flex()
+        .id("reader-note-loading")
+        .debug_selector(|| "reader-note-loading".into())
+        .absolute()
+        .top_0()
+        .left_0()
+        .items_center()
+        .gap_2()
+        .pl(gutter)
+        .pr(side_padding)
+        .pt(px(44.))
+        .text_sm()
+        .text_color(muted)
+        .child(
+            gpui_component::spinner::Spinner::new()
+                .xsmall()
+                .color(muted),
+        )
+        .child("Loading note…")
+        .into_any_element()
+}
+
 pub fn cloud_pending_row(
     status: impl Into<SharedString>,
     cx: &App,

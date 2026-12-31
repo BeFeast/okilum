@@ -5,7 +5,7 @@ use crate::{
         prepared::{LinkState, LinkStatus},
         ResolvedLink,
     },
-    properties, render,
+    obsidian, properties, render,
 };
 use comrak::{nodes::NodeValue, options::BrokenLinkReference, parse_document, Arena};
 use std::{borrow::Cow, collections::HashSet, ops::Range};
@@ -24,14 +24,17 @@ pub fn check(
     mut resolve: impl FnMut(&str, bool) -> (ResolvedLink, LinkState),
 ) -> Vec<Finding> {
     let mut report = Report {
+        source,
         lines: render::markdown_line_offsets(source),
+        offsets: Vec::new(),
+        titles: Vec::new(),
         findings: Vec::new(),
     };
     let without_bom = source.strip_prefix('\u{feff}').unwrap_or(source);
     let body = if let Some((yaml, body)) = render::split_frontmatter(source) {
         if let Err(reason) = properties::parse(yaml) {
             let start = source.len() - without_bom.len();
-            report.push(
+            report.record(
                 start..start + 3,
                 format!("Cannot read frontmatter: {reason}"),
             );
@@ -41,7 +44,11 @@ pub fn check(
         without_bom
     };
     let base = source.len() - body.len();
-    let body = &*mask_comments(body);
+    report.offsets.push((0, base));
+    let body = &*obsidian::strip_comments_tracked(body, |visible, authored| {
+        report.offsets.push((visible, base + authored - visible));
+    });
+    let body = &*obsidian::mask_math(body);
     let lines = render::markdown_line_offsets(body);
     let parsed = document_links::wiki_parse_source_cow(body);
     let mut options = render::comrak_options();
@@ -51,26 +58,33 @@ pub fn check(
     let mut footnotes = HashSet::new();
     let mut literal = Vec::new();
     let has_embeds = body.contains("![[");
-    let links = document_links::links_from_ast(root, body, &parsed, &lines);
+    let mut inline_lines = Cow::Borrowed(lines.as_slice());
+    let mut table_ended = false;
     for node in root.descendants() {
         let data = node.data.borrow();
         let pos = data.sourcepos;
+        if matches!(data.value, NodeValue::Table(_)) {
+            table_ended = false;
+        }
         if has_embeds
             && matches!(
                 data.value,
                 NodeValue::Code(_)
                     | NodeValue::CodeBlock(_)
+                    | NodeValue::Image(_)
                     | NodeValue::HtmlInline(_)
                     | NodeValue::HtmlBlock(_)
             )
         {
-            if let Some(range) = render::html_source_range(&lines, pos) {
+            if let Some(range) = render::html_source_range(&inline_lines, pos) {
                 literal.push(range);
             }
         }
         if !matches!(
             data.value,
             NodeValue::CodeBlock(_)
+                | NodeValue::BlockQuote
+                | NodeValue::Alert(_)
                 | NodeValue::TableRow(false)
                 | NodeValue::FootnoteReference(_)
                 | NodeValue::Image(_)
@@ -82,11 +96,23 @@ pub fn check(
         };
         let line = body[start..].split(['\r', '\n']).next().unwrap_or_default();
         let line_range = start..start + line.len();
-        let range = render::html_source_range(&lines, pos)
+        let range = render::html_source_range(&inline_lines, pos)
             .filter(|range| body.get(range.clone()).is_some())
             .unwrap_or_else(|| line_range.clone());
 
         match &data.value {
+            // Reader renders the title as plain text and parses the body
+            // separately. Only the opening line of a quote can be its title.
+            NodeValue::BlockQuote | NodeValue::Alert(_) => {
+                let marker = pos.start.column.saturating_sub(1);
+                if line
+                    .get(marker..)
+                    .and_then(crate::callout::parse_header)
+                    .is_some()
+                {
+                    report.titles.push(start + marker..line_range.end);
+                }
+            }
             NodeValue::CodeBlock(block) if block.fenced && !block.closed => {
                 let marker = pos.start.column.saturating_sub(1);
                 let fence = start + marker..start + marker + block.fence_length;
@@ -98,9 +124,9 @@ pub fn check(
                 } else {
                     line_range
                 };
-                report.push(shift(range, base), "Unclosed code fence".into());
+                report.push(range, "Unclosed code fence".into());
             }
-            NodeValue::TableRow(false) => {
+            NodeValue::TableRow(false) if !table_ended => {
                 let Some(parent) = node.parent() else {
                     continue;
                 };
@@ -108,12 +134,23 @@ pub fn check(
                 let NodeValue::Table(table) = &table.value else {
                     continue;
                 };
-                let line = &parsed[line_range.clone()];
-                let columns = table_cells(line);
+                let raw = &parsed[line_range];
+                let row = raw.trim_start_matches([' ', '\t', '>']);
+                // Comrak 0.47 anchors every cell at the header's column,
+                // even when the row has a different quote/indent prefix.
+                let origin = (start + raw.len() - row.len())
+                    .saturating_sub(pos.start.column.saturating_sub(1));
+                if origin != start {
+                    inline_lines.to_mut()[pos.start.line - 1] = origin;
+                }
+                let Some(columns) = table_cells(row) else {
+                    table_ended = true;
+                    continue;
+                };
                 if columns != table.num_columns {
                     let unit = if columns == 1 { "cell" } else { "cells" };
-                    report.push(
-                        shift(line_range, base),
+                    report.table_row(
+                        start,
                         format!(
                             "Table row has {columns} {unit}; expected {}",
                             table.num_columns
@@ -125,7 +162,7 @@ pub fn check(
                 footnotes.insert(range);
             }
             NodeValue::Image(image) if !in_image_label(node) => {
-                report.link(shift(range, base), &image.url, false, true, &mut resolve);
+                report.link(range, &image.url, false, true, &mut resolve);
             }
             _ => {}
         }
@@ -155,7 +192,7 @@ pub fn check(
                 if escapes.is_multiple_of(2) {
                     let target = document_links::wiki_parts(&captures[1]).0;
                     report.link(
-                        start + base..span.start + found.end() + base,
+                        start..span.start + found.end(),
                         target,
                         true,
                         false,
@@ -165,6 +202,7 @@ pub fn check(
             }
         }
     }
+    let links = document_links::links_from_ast(root, body, &parsed, &inline_lines);
     let fallback = document_links::fallback_after_strict(
         body,
         &links,
@@ -186,51 +224,63 @@ pub fn check(
         .into_iter()
         .chain(fallback.into_iter().map(|(link, _)| link))
     {
-        report.link(
-            shift(link.range, base),
-            &link.target,
-            link.wiki,
-            false,
-            &mut resolve,
-        );
+        report.link(link.range, &link.target, link.wiki, false, &mut resolve);
     }
     if body.contains("][") || body.contains("[^") {
-        check_references(&parsed, &lines, base, options, &footnotes, &mut report);
+        check_references(&parsed, &inline_lines, options, &footnotes, &mut report);
     }
     report.findings.sort_by_key(|finding| finding.range.start);
     report.findings.dedup();
     report.findings
 }
 
-/// The Reader hides `%%…%%`, so nothing in it is reported. The text keeps its
-/// length and lines. A comment that ends its line becomes blank, so it is no
-/// cell after a table row; before other text spaces could make an indented code
-/// block, so letters stand there.
-fn mask_comments(body: &str) -> Cow<'_, str> {
-    let spans = crate::obsidian::comment_spans(body);
-    if spans.is_empty() {
-        return Cow::Borrowed(body);
-    }
-    let mut bytes = body.as_bytes().to_vec();
-    for span in spans {
-        let after = body[span.end..].split('\n').next().unwrap_or_default();
-        let blank = after.trim().is_empty();
-        for byte in &mut bytes[span] {
-            if !matches!(byte, b'\r' | b'\n') {
-                *byte = if blank { b' ' } else { b'x' };
-            }
-        }
-    }
-    Cow::Owned(String::from_utf8(bytes).expect("whole characters are replaced"))
-}
-
-struct Report {
+struct Report<'a> {
+    source: &'a str,
     lines: Vec<usize>,
+    // (first visible byte after a deletion, cumulative bytes skipped).
+    offsets: Vec<(usize, usize)>,
+    titles: Vec<Range<usize>>,
     findings: Vec<Finding>,
 }
 
-impl Report {
+impl Report<'_> {
+    fn authored(&self, byte: usize) -> usize {
+        let i = self.offsets.partition_point(|&(at, _)| at <= byte);
+        byte + self.offsets[i - 1].1
+    }
+
     fn push(&mut self, range: Range<usize>, message: String) {
+        let i = self
+            .titles
+            .partition_point(|title| title.start <= range.start);
+        if self.titles[..i]
+            .last()
+            .is_some_and(|title| title.contains(&range.start))
+        {
+            return;
+        }
+        // Map the last included byte, so a comment immediately following
+        // a finding does not become part of its selection.
+        let start = self.authored(range.start);
+        let end = if range.is_empty() {
+            start
+        } else {
+            self.authored(range.end - 1) + 1
+        };
+        self.record(start..end, message);
+    }
+
+    fn table_row(&mut self, start: usize, message: String) {
+        // A row finding selects the whole authored line, including comments.
+        let at = self.authored(start);
+        let start = self.lines[self.lines.partition_point(|&line| line <= at) - 1];
+        let len = self.source[start..]
+            .find(['\r', '\n'])
+            .unwrap_or(self.source.len() - start);
+        self.record(start..start + len, message);
+    }
+
+    fn record(&mut self, range: Range<usize>, message: String) {
         let line = self.lines.partition_point(|start| *start <= range.start);
         self.findings.push(Finding {
             range,
@@ -268,20 +318,35 @@ fn is_external(target: &str) -> bool {
     document_links::is_external_url(target) || target.starts_with("//")
 }
 
-fn shift(range: Range<usize>, base: usize) -> Range<usize> {
-    range.start + base..range.end + base
-}
-
 fn in_image_label<'a>(node: &'a comrak::nodes::AstNode<'a>) -> bool {
     node.ancestors()
         .skip(1)
         .any(|parent| matches!(parent.data.borrow().value, NodeValue::Image(_)))
 }
 
-fn table_cells(line: &str) -> usize {
+fn table_cells(line: &str) -> Option<usize> {
     // Count the original columns before the parser pads/truncates the row.
-    // Quotes can prefix a table row; the wiki alias mask has already been applied.
-    let line = line.trim_start_matches([' ', '\t', '>']).trim_end();
+    let line = line.trim_end();
+    // Reader turns a standalone or trailing block ID into an invisible
+    // HTML marker. An ID alone ends the table, even without a blank line.
+    if line.strip_prefix('^').is_some_and(obsidian::is_block_id) {
+        return None;
+    }
+    let mut line = match line.rsplit_once([' ', '\t']) {
+        Some((before, suffix)) if suffix.strip_prefix('^').is_some_and(obsidian::is_block_id) => {
+            before.trim_end()
+        }
+        _ => line,
+    };
+    // An otherwise empty suffix after the closing pipe can contain comments.
+    // Keep any visible text there, including escaped comment openers.
+    while let Some((before, comment)) = line.strip_suffix("-->").and_then(|s| s.rsplit_once("<!--"))
+    {
+        if comment.contains("-->") || before.ends_with('\\') {
+            break;
+        }
+        line = before.trim_end();
+    }
     let line = line.strip_prefix('|').unwrap_or(line);
     let mut escaped = false;
     let mut separators = 0;
@@ -291,16 +356,15 @@ fn table_cells(line: &str) -> usize {
         separators += usize::from(trailing);
         escaped = byte == b'\\' && !escaped;
     }
-    separators + usize::from(!trailing)
+    Some(separators + usize::from(!trailing))
 }
 
 fn check_references(
     source: &str,
     lines: &[usize],
-    base: usize,
     mut options: comrak::Options<'_>,
     footnotes: &HashSet<Range<usize>>,
-    report: &mut Report,
+    report: &mut Report<'_>,
 ) {
     // The ordinary parse turns undefined references into text. A second parse
     // exposes their parser-proven ranges, keeping code and escapes out.
@@ -328,24 +392,29 @@ fn check_references(
         let Some(authored) = source.get(range.clone()) else {
             continue;
         };
-        let message = if authored.strip_prefix("[^").is_some_and(|text| {
-            text.strip_suffix(']')
-                .is_some_and(|name| !name.contains(']'))
-        }) {
-            if footnotes.contains(&range) {
-                continue;
+        // The callback can combine [draft][^a] or [^a][^b] into a
+        // single reference link. Reader numbers each footnote separately.
+        if authored.ends_with(']')
+            && (authored.contains("][^")
+                || (authored.starts_with("[^") && !authored[..authored.len() - 1].contains(']')))
+        {
+            let mut start = range.start;
+            for part in authored.split_inclusive(']') {
+                let end = start + part.len();
+                if let Some(name) = part.strip_prefix("[^").and_then(|s| s.strip_suffix(']')) {
+                    if !footnotes.contains(&(start..end)) {
+                        report.push(start..end, format!("Footnote definition not found: {name}"));
+                    }
+                }
+                start = end;
             }
-            format!(
-                "Footnote definition not found: {}",
-                &authored[2..authored.len() - 1]
-            )
         } else if authored.contains("][") && authored.ends_with(']') {
-            format!("Reference definition not found: {}", link.title)
-        } else {
-            // A shortcut reference is indistinguishable from bracketed prose.
-            continue;
-        };
-        report.push(shift(range, base), message);
+            report.push(
+                range,
+                format!("Reference definition not found: {}", link.title),
+            );
+        }
+        // A shortcut reference is indistinguishable from bracketed prose.
     }
 }
 

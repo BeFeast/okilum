@@ -50,6 +50,16 @@ pub(super) struct Surface {
     // landing.
     pub content: Entity<TextViewState>,
     pub _content_sub: Subscription,
+    /// Window bounds of this pane's `reader-scroll-surface`, recorded during
+    /// prepaint so wheel events over the other split pane never cancel this
+    /// pane's pending landing (#4582).
+    pub document_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Content entity whose parse has lasted long enough to show the
+    /// "Loading note…" indicator (#4582). Bound to the `TextViewState` entity
+    /// so opening another note starts a fresh timer and small notes never flash.
+    pub loading_indicator_for: Option<EntityId>,
+    pub _loading_indicator_task: Option<Task<()>>,
+    pub landing_poll_task: Option<Task<()>>,
     pub navigation: reader_navigation::State,
 
     // Which note this surface shows and its source.
@@ -154,6 +164,9 @@ pub(super) struct Surface {
     /// Test-only: holds the next document preparation before it publishes.
     #[cfg(any(test, feature = "reader-test-support"))]
     pub preparation_hold: Option<async_channel::Receiver<()>>,
+    /// Test-only: treats the current `TextViewState` as still preparing (#4582).
+    #[cfg(any(test, feature = "reader-test-support"))]
+    pub force_pending_for_test: bool,
     /// Test-only: completions this surface observed and refused as stale.
     #[cfg(any(test, feature = "reader-test-support"))]
     pub refused: Vec<Ticket>,
@@ -171,6 +184,10 @@ impl Surface {
             id: PaneId::next(),
             content,
             _content_sub: content_sub,
+            document_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            loading_indicator_for: None,
+            _loading_indicator_task: None,
+            landing_poll_task: None,
             navigation: Default::default(),
             current_rel: String::new(),
             current_title: String::new(),
@@ -229,6 +246,8 @@ impl Surface {
             #[cfg(any(test, feature = "reader-test-support"))]
             preparation_hold: None,
             #[cfg(any(test, feature = "reader-test-support"))]
+            force_pending_for_test: false,
+            #[cfg(any(test, feature = "reader-test-support"))]
             refused: Vec::new(),
         }
     }
@@ -236,6 +255,15 @@ impl Surface {
     /// The place being read, on the topic page if the note is shown as one.
     pub(super) fn place(&self, cx: &App) -> reader_ui_state::Position {
         self.query_navigation.place(&self.content, cx)
+    }
+
+    /// True while this surface's `TextViewState` is still parsing in the background.
+    pub(super) fn content_is_preparing(&self, cx: &App) -> bool {
+        #[cfg(any(test, feature = "reader-test-support"))]
+        if self.force_pending_for_test {
+            return true;
+        }
+        self.content.read(cx).preparation_status().is_none()
     }
 
     pub(super) fn id(&self) -> PaneId {
@@ -729,6 +757,11 @@ impl Reader {
             self.show_window_title(Some(self.pane.current_title.clone()), window, cx);
         }
         self.resume_active_pane(window, cx);
+        if !self.content_is_preparing(cx) {
+            self.pane.loading_indicator_for = None;
+            self.pane._loading_indicator_task = None;
+        }
+        self.resume_pending_landing(cx);
         if self.document_ready() && self.pane.file_preview.is_none() {
             self.remember_recent_document(cx);
         }
@@ -821,10 +854,18 @@ impl Reader {
                 .max_w(px(reader_ui_state::note_column_width(cx)))
                 .children(self.render_properties_strip(other, cx))
                 .child(
-                    self.note_view(other, window, cx)
-                        .selectable(false)
+                    v_flex()
+                        .relative()
                         .flex_1()
-                        .min_h_0(),
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            self.note_view(other, window, cx)
+                                .selectable(false)
+                                .flex_1()
+                                .min_h_0(),
+                        )
+                        .children(self.render_note_loading(other, window, cx)),
                 )
                 .into_any_element(),
         };
