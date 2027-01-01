@@ -16,6 +16,7 @@ target_lock_owned=0
 heavy_build_active=0
 # Never inherited: a set value would silence the report and the rollback.
 build_queue_problem=0
+sprint_deferred_reason=
 waiting_for_close=0
 restore_on_failure=0
 swap_state=none
@@ -1866,13 +1867,17 @@ acquire_lock() {
         printf '%s %s\n' "$$" "$(process_start $$)" > "$lock/owner"
         return 0
     fi
+    if [[ ! -d $lock ]]; then
+        echo "Could not create lock directory $lock." >&2
+        return 1
+    fi
     owner=$(cat "$lock/owner" 2>/dev/null || true)
     pid=${owner%% *}
     since=${owner#* }
     if [[ -n $owner ]]; then
         if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && [[ $(process_start "$pid") == "$since" ]]; then
             echo "A build is already running (pid $pid, lock $lock)." >&2
-            return 1
+            return "$SPRINT_DEFERRED"
         fi
     else
         # No owner record: a lock from an older script version, or one created
@@ -1880,7 +1885,7 @@ acquire_lock() {
         age=$(($(date +%s) - $(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || date +%s)))
         if ((age < 7200)); then
             echo "A build may be running (lock $lock without an owner, ${age}s old). Remove it if none is." >&2
-            return 1
+            return "$SPRINT_DEFERRED"
         fi
     fi
     # Rename first: of two builds that both saw a stale lock, only one wins.
@@ -1890,13 +1895,20 @@ acquire_lock() {
     mkdir "$lock" 2>/dev/null || { echo "Another build took $lock." >&2; return 1; }
     printf '%s %s\n' "$$" "$(process_start $$)" > "$lock/owner"
 }
-# A Sprint that only waits for Okilum to close is no failure of this one.
+# Defer for a busy build.lock or a Sprint waiting for Okilum to close.
 acquire_sprint_lock() {
-    local waiting
-    if acquire_lock "$1"; then return 0; fi
-    waiting=$(cat "$1/waiting" 2>/dev/null) || return 1
-    printf 'Sprint deferred: %s waits for Okilum to close.\n' "$waiting" >&2
-    return "$SPRINT_DEFERRED"
+    local waiting status=0
+    acquire_lock "$1" || status=$?
+    if (( status == 0 )); then return 0; fi
+    if waiting=$(cat "$1/waiting" 2>/dev/null); then
+        printf 'Sprint deferred: %s waits for Okilum to close.\n' "$waiting" >&2
+        return "$SPRINT_DEFERRED"
+    fi
+    if [[ $1 == "$root/build.lock" ]] && (( status == SPRINT_DEFERRED )); then
+        sprint_deferred_reason='build.lock is busy'
+        return "$SPRINT_DEFERRED"
+    fi
+    return 1
 }
 # The script runs from origin/main against any branch (README): a branch from
 # before okilum-macos-bundle-tools (#2880) still has the old examples, which
@@ -2312,7 +2324,7 @@ sprint_exit() {
             "$result" "${build:-unknown}" >&2
     elif (( result == SPRINT_DEFERRED )); then
         # Not a failure: no report; the next delivery tick retries.
-        printf '\nSprint DEFERRED at stage %s (exit %s): app not ready for replacement\n' "$stage" "$result" >&2
+        printf '\nSprint DEFERRED at stage %s (exit %s): %s\n' "$stage" "$result" "${sprint_deferred_reason:-app not ready for replacement}" >&2
     elif (( result != 0 )); then
         # Visible even when the caller pipes into tee, which reports tee's status.
         printf '\nSprint FAILED at stage %s (exit %s)\n' "$stage" "$result" >&2
