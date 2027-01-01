@@ -370,3 +370,33 @@ systemctl --user daemon-reload; rm -rf ~/.cache/okilum-deliver ~/.local/state/ok
 Needs Python 3.9+, Linux 5.3+ for pidfd, gpgv and systemd-run. The prompt
 uses GTK4, PyGObject, Gtk4LayerShell 1.0 and a Wayland compositor that supports
 layer-shell (such as Hyprland).
+
+## Delivery lifecycle hooks
+
+Set a hook in the delivery process environment to receive two positional
+arguments in this order: the event name and the decimal build number. For
+example, a hook receives `ready 7760` as two arguments.
+
+```sh
+export OKILUM_DELIVER_EVENT_CMD='delivery-event --channel beta'
+export OKILUM_SPRINT_EVENT_CMD='delivery-event'
+```
+
+Linux splits `OKILUM_DELIVER_EVENT_CMD` into an executable and optional fixed
+arguments using shell-style quoting, without running a shell. Sprint treats
+`OKILUM_SPRINT_EVENT_CMD` as a single executable name or path, including any
+spaces. Use an executable wrapper to include fixed arguments on Sprint.
+An unset or empty variable disables the hook. Each invocation has a 10-second
+timeout. Execution errors, timeouts and nonzero exits produce a warning and
+delivery continues.
+
+- Linux emits `ready` for an actionable newer build from the signed feed,
+  `prompt` when the offer window maps, `deferred` when the user chooses Later
+  or closes a failed offer, `failed` for an unsuccessful delivery attempt,
+  and `installed` on successful installation. Retry uses the same prompt.
+  Feed errors before a build can be authenticated have no build event.
+- Sprint emits `ready` for a staged, signed bundle and `failed` if replacement
+  fails. A clean deferral can emit `ready` without a subsequent event. Sprint
+  emits `installed` after the installed binary passes `--build-info` and
+  the startup gate settles successfully. `OKILUM_SPRINT_NO_LAUNCH=1` skips
+  binary verification and therefore emits no `installed` event.

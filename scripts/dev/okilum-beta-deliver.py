@@ -37,6 +37,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import shutil
 import signal
 import stat as stat_module
@@ -96,6 +97,7 @@ class Settings:
         self.lock_wait = float(env.get('OKILUM_DELIVER_LOCK_SECONDS', '60'))
         self.max_failures = int(env.get('OKILUM_DELIVER_MAX_FAILURES', '2'))
         self.log_bytes = int(env.get('OKILUM_DELIVER_LOG_BYTES', str(1 << 20)))
+        self.event_cmd = env.get('OKILUM_DELIVER_EVENT_CMD', '').strip()
         self.gpgv = env.get('OKILUM_DELIVER_GPGV', 'gpgv')
 
 
@@ -126,6 +128,18 @@ def log_line(settings, text):
     with open(settings.log, 'a') as out:
         out.write(line + '\n')
     last.write_text(text)
+
+
+def emit_event(settings, event, build):
+    if not settings.event_cmd:
+        return
+    try:
+        subprocess.run(shlex.split(settings.event_cmd) + [event, str(build)],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=10, check=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        with contextlib.suppress(OSError):
+            log_line(settings, f'warning: delivery event hook failed for {event} (build {build})')
 
 
 # ------------------------------------------------------------ verification
@@ -540,6 +554,7 @@ def prompt_window():
         window.connect('close-request', close_requested)
         GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT,
                           GLib.IO_IN | GLib.IO_HUP, parent_message)
+        window.connect('map', lambda _window: print('shown', flush=True))
         window.present()
 
     app.connect('activate', activate)
@@ -571,7 +586,7 @@ def open_prompt(build, command=None):
         child.stdout.close()
 
 
-def wait_for_prompt(child, running, interval=0.5):
+def wait_for_prompt(child, running, interval=0.5, on_shown=None):
     """Watch for app exit even if the overlay never sends a response."""
     reply = b''
     while running():
@@ -581,9 +596,17 @@ def wait_for_prompt(child, running, interval=0.5):
         if not chunk:
             break
         reply += chunk
-        if b'\n' in reply or len(reply) >= 32:
-            if reply in (b'install\n', b'later\n', b'retry\n'):
-                return reply.strip().decode('ascii')
+        while b'\n' in reply:
+            message, reply = reply.split(b'\n', 1)
+            if message == b'shown':
+                if on_shown is not None:
+                    on_shown()
+                    on_shown = None
+            elif message in (b'install', b'later', b'retry'):
+                return message.decode('ascii')
+            else:
+                return 'unavailable' if running() else 'closed'
+        if len(reply) >= 32:
             break
     return 'unavailable' if running() else 'closed'
 
@@ -1185,26 +1208,31 @@ def deliver(settings, proc='/proc'):
         return any(w['appimage'] == str(settings.image) for w in gui_processes(proc, lock))
 
     def install_closed(quit_how):
-        payload = download_payload(settings, release)
-        return install(settings, release, payload, [], published, seen, quit_how, proc, lock)
-
-    if not windows:
-        return install_closed('not running')
+        try:
+            payload = download_payload(settings, release)
+            return install(settings, release, payload, [], published, seen, quit_how, proc, lock)
+        except (Refused, OSError, ValueError, subprocess.SubprocessError):
+            emit_event(settings, 'failed', build)
+            raise
 
     deferred = settings.own_state / f'deferred-{build}'
-    if deferred.exists():
+    if windows and deferred.exists():
         return 'deferred while Okilum is open'
+    emit_event(settings, 'ready', build)
+    if not windows:
+        return install_closed('not running')
 
     def defer():
         atomic_write(deferred, f'{build}\n')
         log_line(settings, f'deferred build {build} until Okilum closes')
+        emit_event(settings, 'deferred', build)
         return 'deferred by user'
 
     # Keep the same overlay open through busy, error and retry states.
     with contextlib.ExitStack() as stack:
         try:
             child = stack.enter_context(open_prompt(build))
-            choice = wait_for_prompt(child, running)
+            choice = wait_for_prompt(child, running, on_shown=lambda: emit_event(settings, 'prompt', build))
         except OSError as error:
             log_line(settings, f'build {build} waits: cannot show update prompt ({error})')
             choice = 'unavailable' if running() else 'closed'
@@ -1227,6 +1255,7 @@ def deliver(settings, proc='/proc'):
                 if outcome not in ('Okilum changed', 'Okilum did not quit', 'Okilum running',
                                    'rolled back', 'unconfirmed', 'gave up on this build'):
                     return outcome
+            emit_event(settings, 'failed', build)
             try:
                 choice = show_prompt_error(child)
             except OSError:
@@ -1311,6 +1340,7 @@ def install(settings, release, payload, windows, published, seen, quit_how, proc
                 prune_unpacked_builds(settings.image, stage)
                 log_line(settings, f'installed {summary} · installed {clock(installed)} · Okilum was not open, not started')
                 forget_older(settings, build)
+                emit_event(settings, 'installed', build)
                 return f'installed {build}'
             try:
                 unit = launch(settings.image, receipt=stage)
@@ -1323,6 +1353,7 @@ def install(settings, release, payload, windows, published, seen, quit_how, proc
                 log_line(settings, f'installed {summary} · installed {clock(installed)} · running {clock(now())}'
                          f' (start confirmed by the app, unit {unit})')
                 forget_older(settings, build)
+                emit_event(settings, 'installed', build)
                 return f'installed {build}'
             note_failure(settings, build)
             if outcome == 'timeout':

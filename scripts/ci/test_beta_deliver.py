@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -120,9 +121,11 @@ class PromptProtocol(unittest.TestCase):
         command = [sys.executable, '-c',
                    'import json, sys, time; spec = json.loads(sys.stdin.readline()); '
                    'assert spec["title"].endswith("7760") and "install" in spec["buttons"]; '
-                   'print("install", flush=True); time.sleep(30)']
+                   'print("shown\\ninstall", flush=True); time.sleep(30)']
         with D.open_prompt(7760, command) as child:
-            self.assertEqual(D.wait_for_prompt(child, lambda: True), 'install')
+            shown = []
+            self.assertEqual(D.wait_for_prompt(child, lambda: True, on_shown=lambda: shown.append(True)), 'install')
+            self.assertEqual(shown, [True])
             self.assertIsNone(child.poll())
         self.assertIsNotNone(child.poll())
 
@@ -398,7 +401,9 @@ class Delivery(unittest.TestCase):
         finally:
             self.prompt_open = False
 
-    def fake_response(self, child, running):
+    def fake_response(self, child, running, on_shown=None):
+        if on_shown:
+            on_shown()
         if self.on_wait:
             self.on_wait()
         return self.choice if running() else 'closed'
@@ -614,6 +619,31 @@ class Delivery(unittest.TestCase):
         self.assertEqual(D.read_active_unpacked_build(self.image), 7760)
         self.assertEqual(self.image.read_bytes(), type2(7760))
 
+    def record_events(self, exit_code=0):
+        path = Path(self.dir, 'delivery events')
+        hook = Path(self.dir, 'delivery hook')
+        hook.write_text('#!/bin/sh\nprintf "%s %s\\n" "$2" "$3" >> "$1"\n'
+                        f'exit {exit_code}\n')
+        hook.chmod(0o755)
+        self.settings.event_cmd = shlex.join([str(hook), str(path)])
+        return lambda: path.read_text().splitlines()
+
+    def test_closed_delivery_emits_events_even_when_the_hook_fails(self):
+        for code, build in ((0, 7760), (42, 7761)):
+            with self.subTest(code=code):
+                self.publish(build, self.payload + str(build).encode())
+                events = self.record_events(code)
+                self.assertEqual(self.deliver(), f'installed {build}')
+                self.assertEqual(events()[-2:], [f'ready {build}', f'installed {build}'])
+        self.assertIn('warning: delivery event hook failed', self.settings.log.read_text())
+
+    def test_closed_delivery_emits_failed_on_payload_verification_error(self):
+        events = self.record_events()
+        self.publish(7760, self.payload, provenance_sha='b' * 64)
+        with self.assertRaises(D.Refused):
+            self.deliver()
+        self.assertEqual(events(), ['ready 7760', 'failed 7760'])
+
     def test_closed_app_installs_without_prompt_or_reopen(self):
         self.assertEqual(self.deliver(), 'installed 7760')
         self.assertEqual((self.prompts, self.signals, self.launches), ([], [], []))
@@ -636,11 +666,13 @@ class Delivery(unittest.TestCase):
         self.assertEqual(len(self.launches), 1)
 
     def test_later_suppresses_same_build_until_app_closes(self):
+        events = self.record_events()
         self.open_window()
         self.choice = 'later'
         self.assertEqual(self.deliver(), 'deferred by user')
         self.assertEqual((self.settings.own_state / 'deferred-7760').read_text(), '7760\n')
         self.assertEqual(self.deliver(), 'deferred while Okilum is open')
+        self.assertEqual(events(), ['ready 7760', 'prompt 7760', 'deferred 7760'])
         self.assertEqual((self.prompts, self.signals, self.launches), ([7760], [], []))
         self.assertEqual(self.image.read_bytes(), self.old)
         self.proc.exit(51058)
@@ -745,6 +777,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [], []))
 
     def test_retry_rechecks_payload_and_installs_in_the_same_prompt(self):
+        events = self.record_events()
         self.open_window()
         self.error_choices = ['retry']
         download = D.download_payload
@@ -758,6 +791,7 @@ class Delivery(unittest.TestCase):
 
         self.patch('download_payload', fail_once)
         self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(events(), ['ready 7760', 'prompt 7760', 'failed 7760', 'installed 7760'])
         self.assertEqual(attempts, [True, True])
         self.assertEqual((self.prompts, self.errors_shown, self.signals), ([7760], 1, [[51058]]))
 
