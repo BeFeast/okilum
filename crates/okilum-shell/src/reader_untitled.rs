@@ -1,14 +1,18 @@
 //! Untitled new files kept as drafts (#1528), like Notepad++ and Zed.
 //!
-//! Pure draft storage, link-rewriting save, retype, archive, and discard live in
-//! `okilum_shell_platform::reader_untitled`. This module keeps the `Reader` UI
-//! glue, save prompts/toasts, and GPUI glue; its Reader tests run from `tests/reader.rs` (`reader_untitled`) (#4008).
+//! Draft naming, numbering and path selection live in `okilum_shell_kit`.
+//! Draft transactions live in `okilum_shell_platform::reader_untitled`.
+//! This module connects them to the Reader, including save prompts and toasts.
 use super::*;
+use okilum_shell_kit::{
+    draft_storage::{current_draft_folder, document_folder, save_directory},
+    draft_title::suggested_name,
+};
 pub(super) use okilum_shell_platform::reader_untitled::{
     attachments, authoritative_document_name, content, create, create_typed, default_label,
-    default_stem, document, document_extension, draft_folder, drafts_directory, home,
-    is_document_name, label, list, origin, retire, retired, save_closed_draft, save_draft,
-    suggested_name, sync_draft_file, typed_destination, Content, DraftFile, Listed, Refused,
+    default_stem, document, document_extension, draft_folder, drafts_directory, home, label, list,
+    origin, retire, retired, save_closed_draft, save_draft, sync_draft_file, typed_destination,
+    Content, DraftFile, Listed, Refused,
 };
 
 pub(super) mod archive;
@@ -28,12 +32,15 @@ impl Reader {
     /// A code or data draft shows as a file preview, so this reads the
     /// selected file, not only the note on screen (#3474).
     pub(super) fn current_draft(&self) -> Option<PathBuf> {
-        if !self.single_file || !is_document_name(self.selected_file()) {
+        if !self.single_file {
             return None;
         }
-        let folder = draft_folder(self.session_directory.as_deref()?, &self.vault_root)?;
-        (authoritative_document_name(&folder).as_deref() == Some(self.selected_file()))
-            .then_some(folder)
+        current_draft_folder(
+            self.session_directory.as_deref()?,
+            &self.vault_root,
+            self.selected_file(),
+            authoritative_document_name,
+        )
     }
 
     /// The folder a new draft remembers for Save: the open file's folder.
@@ -41,16 +48,7 @@ impl Reader {
         if let Some(folder) = self.current_draft() {
             return origin(&folder);
         }
-        if self.vault_root.as_os_str().is_empty() {
-            return None;
-        }
-        let document = self.vault_root.join(self.selected_file());
-        let folder = if self.selected_file().is_empty() {
-            self.vault_root.clone()
-        } else {
-            document.parent()?.to_path_buf()
-        };
-        folder.is_dir().then_some(folder)
+        document_folder(&self.vault_root, self.selected_file())
     }
 
     /// «New untitled file»: a draft with no name, opened for typing. In a
@@ -447,18 +445,7 @@ fn prompt_draft_destination(
     contents: &str,
     cx: &mut App,
 ) -> impl std::future::Future<Output = Option<PathBuf>> {
-    let directory = origin(folder)
-        .or_else(|| {
-            home().map(|home| {
-                let documents = home.join("Documents");
-                if documents.is_dir() {
-                    documents
-                } else {
-                    home
-                }
-            })
-        })
-        .unwrap_or_else(std::env::temp_dir);
+    let directory = save_directory(origin(folder), home);
     let name = suggested_name(contents, &default_stem(folder), &document_extension(folder));
     let picker = cx.prompt_for_new_path(&directory, Some(&name));
     async move { picker.await.ok()?.ok()? }

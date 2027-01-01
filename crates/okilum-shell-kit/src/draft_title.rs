@@ -5,6 +5,9 @@
 //! horizontal rules) never becomes a title; callers fall back to the next
 //! meaningful line or to the draft's file-name label (`Untitled`, etc.).
 
+use crate::draft_types::{by_extension, STEM};
+use std::path::Path;
+
 const MAX_LABEL_CHARS: usize = 60;
 const SCAN_LIMIT: usize = 256;
 
@@ -32,6 +35,52 @@ pub fn label_from_line(line: impl Iterator<Item = char>) -> Option<String> {
         out.push('…');
     }
     Some(out)
+}
+
+/// Whether `name` is a draft document's name: `Untitled.md` or
+/// `Untitled.<extension>` of a type a draft can have.
+pub fn is_document_name(name: &str) -> bool {
+    name.strip_prefix(STEM)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|extension| by_extension(extension).is_some())
+}
+
+/// Stable name for numbered drafts and legacy drafts identified by their folder.
+pub fn fallback_label(folder: &Path, number: Option<u64>) -> String {
+    match number {
+        Some(1) => "Untitled".into(),
+        Some(number) => format!("Untitled {number}"),
+        None => format!(
+            "Untitled ({})",
+            folder.file_name().unwrap_or_default().to_string_lossy()
+        ),
+    }
+}
+
+/// A file name for Save: the label without characters no system accepts,
+/// with the draft type's extension. Code and data drafts start with code, not
+/// a title, so they propose the draft's own name.
+pub fn suggested_name(text: &str, fallback: &str, extension: &str) -> String {
+    let titled = matches!(extension, "md" | "txt");
+    let stem: String = titled
+        .then(|| label(text))
+        .flatten()
+        .unwrap_or_default()
+        .trim_end_matches('…')
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = stem.trim().trim_matches('.').trim();
+    format!(
+        "{}.{extension}",
+        if stem.is_empty() { fallback } else { stem }
+    )
 }
 
 fn strip_markdown_syntax(mut s: &str) -> &str {

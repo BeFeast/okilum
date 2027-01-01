@@ -315,6 +315,7 @@ impl Reader {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+    use okilum_shell_kit::draft_title::is_document_name;
     use okilum_shell_platform::reader_untitled::FILE;
 
     #[test]
