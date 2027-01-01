@@ -118,13 +118,28 @@ class Signatures(unittest.TestCase):
 class PromptProtocol(unittest.TestCase):
     def test_install_response_keeps_child_alive_until_context_exits(self):
         command = [sys.executable, '-c',
-                   'import json, sys, time; spec = json.load(sys.stdin); '
+                   'import json, sys, time; spec = json.loads(sys.stdin.readline()); '
                    'assert spec["title"].endswith("7760") and "install" in spec["buttons"]; '
                    'print("install", flush=True); time.sleep(30)']
         with D.open_prompt(7760, command) as child:
             self.assertEqual(D.wait_for_prompt(child, lambda: True), 'install')
             self.assertIsNone(child.poll())
         self.assertIsNotNone(child.poll())
+
+    def test_error_signal_and_retry_on_the_same_pipe(self):
+        command = [sys.executable, '-c',
+                   'import sys; sys.stdin.buffer.readline(); '
+                   'print("install", flush=True); '
+                   'assert sys.stdin.buffer.read(1) == b"E"; print("retry", flush=True)']
+        with D.open_prompt(7760, command) as child:
+            self.assertEqual(D.wait_for_prompt(child, lambda: True), 'install')
+            self.assertEqual(D.show_prompt_error(child), 'retry')
+
+    def test_error_copy_contains_only_the_plain_russian_message(self):
+        spec = D.prompt_spec(7760)
+        self.assertEqual(spec['error'], 'Не удалось обновить Okilum. Можно попробовать ещё раз.')
+        self.assertEqual(spec['retry'], 'Повторить')
+        self.assertNotRegex(spec['error'].replace('Okilum', ''), r'[a-zA-Z0-9/#`$]')
 
     def test_child_dies_without_a_response(self):
         with D.open_prompt(7760, [sys.executable, '-c', 'raise SystemExit(1)']) as child:
@@ -333,9 +348,11 @@ class Delivery(unittest.TestCase):
         self.launches, self.signals = [], []
         self.patches = {}
         self.choice, self.on_wait = 'install', None
+        self.error_choices, self.errors_shown = [], 0
         self.prompts, self.prompt_open = [], False
         self.patch('open_prompt', self.fake_prompt)
         self.patch('wait_for_prompt', self.fake_response)
+        self.patch('show_prompt_error', self.fake_error_response)
         self.patch('quit_app', self.fake_quit)
         self.patch('launch', self.fake_launch)
         self.patch('unit_active', lambda unit: self.app_runs)
@@ -385,6 +402,11 @@ class Delivery(unittest.TestCase):
         if self.on_wait:
             self.on_wait()
         return self.choice if running() else 'closed'
+
+    def fake_error_response(self, child):
+        self.assertTrue(self.prompt_open)
+        self.errors_shown += 1
+        return self.error_choices.pop(0) if self.error_choices else 'unavailable'
 
     def fake_quit(self, proc, lock, image, term_wait):
         windows = D.gui_processes(proc, lock)
@@ -715,20 +737,41 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.image.read_bytes(), self.payload)
         self.assertIn('no start confirmation', self.log())
 
-    def test_bad_payload_refuses_before_quitting(self):
+    def test_bad_payload_offers_retry_before_quitting(self):
         self.open_window()
         self.publish(7760, self.payload, provenance_sha='b' * 64)
-        with self.assertRaises(D.Refused):
-            self.deliver()
+        self.assertEqual(self.deliver(), 'install failed')
+        self.assertEqual(self.errors_shown, 1)
         self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [], []))
 
-    def test_install_failure_after_quit_reopens_the_old_build(self):
+    def test_retry_rechecks_payload_and_installs_in_the_same_prompt(self):
         self.open_window()
+        self.error_choices = ['retry']
+        download = D.download_payload
+        attempts = []
+
+        def fail_once(settings, release):
+            attempts.append(self.prompt_open)
+            if len(attempts) == 1:
+                raise OSError('simulated network failure')
+            return download(settings, release)
+
+        self.patch('download_payload', fail_once)
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(attempts, [True, True])
+        self.assertEqual((self.prompts, self.errors_shown, self.signals), ([7760], 1, [[51058]]))
+
+    def test_later_after_install_failure_defers_and_reopens_the_old_build(self):
+        self.open_window()
+        self.error_choices = ['later']
         os.symlink('/nonexistent', self.image.parent / '.Okilum.AppImage.update-lock')
-        with self.assertRaises(D.Refused):
-            self.deliver()
+        self.assertEqual(self.deliver(), 'deferred by user')
         self.assertEqual(self.image.read_bytes(), self.old)
-        self.assertEqual([(c, r) for c, r in self.launches], [(self.old, None)])
+        self.assertEqual(self.launches, [(self.old, None)])
+        self.assertEqual((self.settings.own_state / 'deferred-7760').read_text(), '7760\n')
+        self.open_window()
+        self.assertEqual(self.deliver(), 'deferred while Okilum is open')
+        self.assertEqual((self.prompts, self.errors_shown), ([7760], 1))
 
     def real_quit(self, **kernel):
         D.quit_app = self.patches['quit_app']           # the real one; restore() keeps the original

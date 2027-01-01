@@ -10,10 +10,10 @@ few minutes inside the graphical session. One run:
    sha256, and the signed provenance identity;
 2. stops when the managed AppImage (~/.local/share/okilum/Okilum.AppImage)
    already holds that build or a newer one;
-3. downloads and verifies the payload in a private cache (no lock held);
-4. if Okilum is open, offers Install or Later without taking keyboard focus.
-   Only Install requests SIGTERM via pidfd, which Okilum handles like Quit.
+3. if Okilum is open, offers Install or Later without taking keyboard focus.
    If Okilum closes on its own, installs immediately and leaves it closed;
+4. downloads and verifies the payload in a private cache. Only Install
+   requests SIGTERM via pidfd, which Okilum handles like Quit;
 5. checks the installed build again under the locks (never a downgrade), installs with the updater's own transaction beside the AppImage (install and
    update locks, a `.okilum-update-*` stage with previous.AppImage and
    expected.json, the build record, an atomic rename);
@@ -440,18 +440,20 @@ def prompt_spec(build):
                 '«Отложить»: поставлю сам, когда Okilum будет закрыт.',
         'buttons': {'later': 'Отложить', 'install': 'Поставить'},
         'busy': 'Ставлю. Okilum сейчас закроется и откроется снова.',
+        'error': 'Не удалось обновить Okilum. Можно попробовать ещё раз.',
+        'retry': 'Повторить',
     }
 
 
 def prompt_window():
     import ctypes
 
-    spec = json.load(sys.stdin)
+    spec = json.loads(sys.stdin.buffer.readline())
     ctypes.CDLL('libgtk4-layer-shell.so.0', mode=ctypes.RTLD_GLOBAL)
     import gi
     gi.require_version('Gtk', '4.0')
     gi.require_version('Gtk4LayerShell', '1.0')
-    from gi.repository import Gdk, Gtk, Gtk4LayerShell as Layer
+    from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as Layer
 
     app = Gtk.Application()
 
@@ -495,9 +497,15 @@ def prompt_window():
         buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
         card.append(buttons)
 
+        primary = None
+        action = 'install'
+        failed = False
+
         def clicked(_button, choice):
+            nonlocal failed
+            failed = False
             buttons.set_visible(False)
-            if choice == 'install':
+            if choice != 'later':
                 hint.set_text(spec['busy'])
             print(choice, flush=True)
             if choice == 'later':
@@ -506,8 +514,32 @@ def prompt_window():
         for choice, caption in spec['buttons'].items():
             button = Gtk.Button(label=caption)
             button.add_css_class(choice)
-            button.connect('clicked', clicked, choice)
+            if choice == 'install':
+                primary = button
+                button.connect('clicked', lambda widget: clicked(widget, action))
+            else:
+                button.connect('clicked', clicked, choice)
             buttons.append(button)
+
+        def parent_message(fd, _condition):
+            nonlocal failed, action
+            if os.read(fd, 1) != b'E':
+                window.close()
+                return GLib.SOURCE_REMOVE
+            failed, action = True, 'retry'
+            hint.set_text(spec['error'])
+            primary.set_label(spec['retry'])
+            buttons.set_visible(True)
+            return GLib.SOURCE_CONTINUE
+
+        def close_requested(_window):
+            if failed:
+                print('later', flush=True)
+            return False
+
+        window.connect('close-request', close_requested)
+        GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IO_IN | GLib.IO_HUP, parent_message)
         window.present()
 
     app.connect('activate', activate)
@@ -521,8 +553,8 @@ def open_prompt(build, command=None):
     child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
         try:
-            child.stdin.write(json.dumps(prompt_spec(build)).encode('utf-8'))
-            child.stdin.close()
+            child.stdin.write((json.dumps(prompt_spec(build)) + '\n').encode('utf-8'))
+            child.stdin.flush()
         except BrokenPipeError:
             pass
         yield child
@@ -550,7 +582,7 @@ def wait_for_prompt(child, running, interval=0.5):
             break
         reply += chunk
         if b'\n' in reply or len(reply) >= 32:
-            if reply in (b'install\n', b'later\n'):
+            if reply in (b'install\n', b'later\n', b'retry\n'):
                 return reply.strip().decode('ascii')
             break
     return 'unavailable' if running() else 'closed'
@@ -1143,7 +1175,6 @@ def deliver(settings, proc='/proc'):
         note_once(settings, f'gave-up-{build}', f'skipped build {build}: {settings.max_failures} failed attempts')
         return 'gave up on this build'
     seen = now()
-    payload = download_payload(settings, release)
     lock = str(settings.app_state / INSTANCE_LOCK)
     windows = gui_processes(proc, lock)
     foreign = [w for w in windows if w['appimage'] != str(settings.image)]
@@ -1153,14 +1184,23 @@ def deliver(settings, proc='/proc'):
     def running():
         return any(w['appimage'] == str(settings.image) for w in gui_processes(proc, lock))
 
+    def install_closed(quit_how):
+        payload = download_payload(settings, release)
+        return install(settings, release, payload, [], published, seen, quit_how, proc, lock)
+
     if not windows:
-        return install(settings, release, payload, [], published, seen, 'not running', proc, lock)
+        return install_closed('not running')
 
     deferred = settings.own_state / f'deferred-{build}'
     if deferred.exists():
         return 'deferred while Okilum is open'
 
-    # Keep the overlay alive through installation so its busy text stays visible.
+    def defer():
+        atomic_write(deferred, f'{build}\n')
+        log_line(settings, f'deferred build {build} until Okilum closes')
+        return 'deferred by user'
+
+    # Keep the same overlay open through busy, error and retry states.
     with contextlib.ExitStack() as stack:
         try:
             child = stack.enter_context(open_prompt(build))
@@ -1168,33 +1208,67 @@ def deliver(settings, proc='/proc'):
         except OSError as error:
             log_line(settings, f'build {build} waits: cannot show update prompt ({error})')
             choice = 'unavailable' if running() else 'closed'
-        if choice != 'install':
+        if choice == 'closed':
             stack.close()
-            if choice == 'closed':
-                return install(settings, release, payload, [], published, seen, 'closed', proc, lock)
-            if choice == 'later':
-                atomic_write(deferred, f'{build}\n')
-                log_line(settings, f'deferred build {build} until Okilum closes')
-                return 'deferred by user'
+            return install_closed('closed')
+        if choice == 'later':
+            return defer()
+        if choice != 'install':
             note_once(settings, f'prompt-error-{build}', f'build {build} waits: update prompt unavailable')
             return 'prompt unavailable'
 
-        # An in-app update or a shared build can land while the prompt is open.
-        current = installed_build(settings.image, release)
-        if current is not None and current >= build:
-            return f'up to date ({current})'
-        if until := held(settings):
-            return wait_for_hold(settings, build, until)
-        quit_how = quit_app(proc, lock, settings.image, settings.term_wait)
-        if quit_how == 'changed':
-            note_once(settings, f'changed-{build}', f'build {build} waits: Okilum restarted while it was being quit; nothing sent')
-            return 'Okilum changed'
-        if quit_how == 'still running':
-            note_once(settings, f'noquit-{build}', f'build {build} waits: Okilum did not quit {settings.term_wait:.0f} s'
-                      ' after SIGTERM (a dialog?); left running, never killed')
-            return 'Okilum did not quit'
-        return install_after_quit(settings, release, payload, windows if quit_how == 'TERM' else [],
-                                  published, seen, quit_how, proc, lock)
+        while True:
+            try:
+                outcome = install_with_consent(settings, release, published, seen, proc, lock)
+            except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
+                log_line(settings, f'build {build} failed: {error}')
+                outcome = 'install failed'
+            else:
+                if outcome not in ('Okilum changed', 'Okilum did not quit', 'Okilum running',
+                                   'rolled back', 'unconfirmed', 'gave up on this build'):
+                    return outcome
+            try:
+                choice = show_prompt_error(child)
+            except OSError:
+                choice = 'unavailable'
+            if choice == 'later':
+                return defer()
+            if choice != 'retry':
+                return outcome
+
+
+def show_prompt_error(child):
+    """Send only a state transition. Diagnostic text stays in the log."""
+    child.stdin.write(b'E')
+    child.stdin.flush()
+    return wait_for_prompt(child, lambda: True)
+
+
+def install_with_consent(settings, release, published, seen, proc, lock):
+    build = release['build']
+    # An in-app update or a shared build can land while the prompt is open.
+    current = installed_build(settings.image, release)
+    if current is not None and current >= build:
+        return f'up to date ({current})'
+    if until := held(settings):
+        return wait_for_hold(settings, build, until)
+    if failures(settings, build) >= settings.max_failures:
+        return 'gave up on this build'
+
+    payload = download_payload(settings, release)
+    windows = [w for w in gui_processes(proc, lock) if w['appimage'] == str(settings.image)]
+    if not windows:
+        return install(settings, release, payload, [], published, seen, 'closed', proc, lock)
+    quit_how = quit_app(proc, lock, settings.image, settings.term_wait)
+    if quit_how == 'changed':
+        note_once(settings, f'changed-{build}', f'build {build} waits: Okilum restarted while it was being quit; nothing sent')
+        return 'Okilum changed'
+    if quit_how == 'still running':
+        note_once(settings, f'noquit-{build}', f'build {build} waits: Okilum did not quit {settings.term_wait:.0f} s'
+                  ' after SIGTERM (a dialog?); left running, never killed')
+        return 'Okilum did not quit'
+    return install_after_quit(settings, release, payload, windows if quit_how == 'TERM' else [],
+                              published, seen, quit_how, proc, lock)
 
 
 def install_after_quit(settings, release, payload, windows, published, seen, quit_how, proc, lock):

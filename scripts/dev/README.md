@@ -296,14 +296,15 @@ One run:
    the payload signature, size and sha256, and the signed provenance (source,
    build, version, sha256). Stops if the managed AppImage already holds that
    build or a newer one (the `.appimage-build` record, or the same bytes).
-2. **Download** into `~/.cache/okilum-deliver/<build>` before anything else, so
-   a bad or slow payload never closes Okilum.
-3. **Offer:** if the managed Okilum is open, show a top-right GTK4 layer-shell
+2. **Offer:** if the managed Okilum is open, show a top-right GTK4 layer-shell
    card with «Отложить» and «Поставить». The card leaves keyboard focus where it is.
    «Отложить» records the build number under `~/.local/state/okilum-deliver`
    and suppresses that offer while Okilum stays open. A newer build can be
    offered on the next check. If Okilum closes while the card is open, the
    card closes and installation starts. A failed prompt leaves Okilum running.
+3. **Download** and verify the payload in `~/.cache/okilum-deliver/<build>`
+   before quitting Okilum. After an accepted update fails, the same card
+   offers «Отложить» or «Повторить». Diagnostic details go to the delivery log.
 4. **Quit:** after «Поставить», display the installation status, resolve the
    managed windows again and pin their uid, executable and start time by
    pidfd. SIGTERM runs Okilum's normal Quit path, which saves editors and clears
