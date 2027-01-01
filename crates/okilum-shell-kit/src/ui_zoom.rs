@@ -57,9 +57,7 @@ fn modifier(m: Modifiers, mac: bool) -> bool {
         }
 }
 
-/// Bind UI zoom actions and install render-scale diagnostics for new windows.
-pub fn init(sink: ui_zoom_diagnostics::ScaleEvent, cx: &mut App) {
-    cx.set_global(ui_zoom_diagnostics::ScaleSink(sink));
+fn bind_keys(os: OperatingSystem, cx: &mut App) {
     cx.bind_keys([
         // Linux (xkb) reports Ctrl+Shift+= as `ctrl-+`: Shift is dropped for
         // symbol keys, so the shifted forms below never match there (#3229).
@@ -74,6 +72,16 @@ pub fn init(sink: ui_zoom_diagnostics::ScaleEvent, cx: &mut App) {
         gpui::key_binding("secondary-shift-)", Reset, None),
         gpui::key_binding("secondary-shift-0", Reset, None),
     ]);
+    if os == OperatingSystem::Windows {
+        // The Windows input-language hotkey can consume Ctrl+Shift+0 (#3942).
+        cx.bind_keys([gpui::key_binding("ctrl-shift-f9", Reset, None)]);
+    }
+}
+
+/// Bind UI zoom actions and install render-scale diagnostics for new windows.
+pub fn init(sink: ui_zoom_diagnostics::ScaleEvent, cx: &mut App) {
+    cx.set_global(ui_zoom_diagnostics::ScaleSink(sink));
+    bind_keys(okilum_shell_editor::editor_ext::host_os(), cx);
     cx.on_action(|_: &ZoomIn, cx| change(1., cx));
     cx.on_action(|_: &ZoomOut, cx| change(-1., cx));
     cx.on_action(|_: &Reset, cx| reader_ui_state::set_ui_zoom(1., cx));
@@ -274,7 +282,7 @@ mod tests {
                 assert_eq!(reader_ui_state::text_zoom(cx), 1.4, "{keys}");
             });
         }
-        // Menus show the shifted plus/minus/0 forms.
+        // Menus show the preferred binding for each action.
         visual.update(|_, cx| {
             let keymap = cx.key_bindings();
             let keymap = keymap.borrow();
@@ -293,7 +301,66 @@ mod tests {
             };
             assert_eq!(shown(&ZoomIn), Some(format!("{secondary}-shift-=")));
             assert_eq!(shown(&ZoomOut), Some(format!("{secondary}-shift--")));
-            assert_eq!(shown(&Reset), Some(format!("{secondary}-shift-0")));
+            let reset = if cfg!(windows) {
+                "ctrl-shift-f9".to_string()
+            } else {
+                format!("{secondary}-shift-0")
+            };
+            assert_eq!(shown(&Reset), Some(reset));
+        });
+    }
+
+    #[gpui::test]
+    fn windows_reset_alias_resolves_with_legacy_shortcuts(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            bind_keys(OperatingSystem::Windows, cx);
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let alias = gpui::key_binding("ctrl-shift-f9", Reset, None);
+            let (bindings, pending) = keymap.bindings_for_input(alias.keystrokes(), &[]);
+            assert!(!pending);
+            assert_eq!(bindings.len(), 1);
+            assert!(bindings[0].action().partial_eq(&Reset));
+            assert_eq!(
+                keymap
+                    .bindings_for_action(&Reset)
+                    .last()
+                    .unwrap()
+                    .keystrokes(),
+                alias.keystrokes(),
+                "Windows menus prefer the alias"
+            );
+            for key in ["secondary-)", "secondary-shift-)", "secondary-shift-0"] {
+                let old = gpui::key_binding(key, Reset, None);
+                let (bindings, _) = keymap.bindings_for_input(old.keystrokes(), &[]);
+                assert!(
+                    bindings
+                        .iter()
+                        .any(|binding| binding.action().partial_eq(&Reset)),
+                    "{key}"
+                );
+            }
+            let text_reset = gpui::key_binding("secondary-0", Reset, None);
+            assert!(keymap
+                .bindings_for_input(text_reset.keystrokes(), &[])
+                .0
+                .is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn non_windows_keymaps_omit_the_windows_reset_alias(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for os in [OperatingSystem::Linux, OperatingSystem::Mac] {
+                bind_keys(os, cx);
+            }
+            let alias = gpui::key_binding("ctrl-shift-f9", Reset, None);
+            let keymap = cx.key_bindings();
+            assert!(keymap
+                .borrow()
+                .bindings_for_input(alias.keystrokes(), &[])
+                .0
+                .is_empty());
         });
     }
 
