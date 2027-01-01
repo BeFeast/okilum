@@ -531,16 +531,9 @@ impl Reader {
                     self.pane.navigation.preparation_generation.wrapping_add(1);
                 self.pane.table_overlay = None;
                 if let Some(index) = self.pane.navigation.history_nav {
-                    self.pane.navigation.history_ix = index;
-                } else if self
-                    .pane
-                    .navigation
-                    .history
-                    .get(self.pane.navigation.history_ix)
-                    .map(String::as_str)
-                    != Some(rel)
-                {
-                    self.pane.navigation.push_history(rel.into());
+                    self.pane.navigation.history.select(index);
+                } else {
+                    self.pane.navigation.history.record_visit(rel, false);
                 }
                 let mut preview = preview;
                 if okilum_core::excalidraw::is_drawing(rel) {

@@ -513,7 +513,7 @@ impl CreateReader {
 
     pub fn navigation_history(&self, visual: &VisualTestContext) -> Vec<String> {
         self.entity
-            .read_with(visual, |r, _| r.pane.navigation.history.clone())
+            .read_with(visual, |r, _| r.pane.navigation.history.paths().to_vec())
     }
 
     pub fn sidebar_has_create(&self, visual: &VisualTestContext) -> bool {

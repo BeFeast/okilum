@@ -4,7 +4,7 @@
 //! then does the other note open beside it, so its own restore (editor,
 //! draft recovery, landing) never runs on the wrong surface.
 use super::*;
-use reader_ui_state::{Position, SplitLayout, Visit, SPLIT_LAYOUT_VERSION};
+use reader_ui_state::{SplitLayout, SPLIT_LAYOUT_VERSION};
 
 /// Where a split restore is. Each stage waits for the one before it to settle
 /// and gives up as soon as the window no longer looks the way it left it.
@@ -46,23 +46,6 @@ fn restorable(saved: &SplitLayout, root: &Path) -> bool {
         && root.join(&saved.note).is_file()
 }
 
-fn visits(navigation: &reader_navigation::State, position: Position) -> Vec<Visit> {
-    navigation
-        .history
-        .iter()
-        .enumerate()
-        .map(|(index, note)| Visit {
-            note: note.clone(),
-            position: if index == navigation.history_ix {
-                position
-            } else {
-                let saved = navigation.history_positions.get(index);
-                saved.copied().unwrap_or_default()
-            },
-        })
-        .collect()
-}
-
 impl Reader {
     /// Called from `restore_ui_state` for the active pane's saved note.
     pub(crate) fn queue_split_restore(&mut self, saved: Option<SplitLayout>) {
@@ -89,13 +72,14 @@ impl Reader {
         }
         let position = other
             .navigation
-            .pending_landing
+            .landing
+            .position()
             .unwrap_or_else(|| other.place(cx));
         Some(SplitLayout {
             version: SPLIT_LAYOUT_VERSION,
             note,
-            history: visits(&other.navigation, position),
-            history_index: other.navigation.history_ix,
+            history: other.navigation.history.visits(position),
+            history_index: other.navigation.history.index(),
             position,
             source: other.editing.is_some(),
             active_left: split.active_left,
@@ -117,7 +101,7 @@ impl Reader {
                     && !self.pane.current_rel.is_empty()
                     && !self.restoring_source()
                     && !self.restoring_reader()
-                    && self.pane.navigation.pending_landing.is_none()
+                    && self.pane.navigation.landing.position().is_none()
                     && self.pane.pending_open_document.is_none()
                     && self.ui_state.workspace.is_none()
                     && !self.ui_state.restoring_workspace;
@@ -165,7 +149,7 @@ impl Reader {
                 if !self.restoring_split_pane(pane, first) {
                     return;
                 }
-                if self.pane.navigation.pending_landing.is_some() {
+                if self.pane.navigation.landing.position().is_some() {
                     self.ui_state.split_restore =
                         Some(SplitRestore::Landing { saved, pane, first });
                     return;
@@ -198,22 +182,11 @@ impl Reader {
     /// The other pane's history and scroll, as `restore_ui_state` does for
     /// the active pane: history only when it still ends at this note.
     fn restore_split_navigation(&mut self, saved: &SplitLayout, cx: &mut Context<Self>) {
-        let visits: Vec<_> = saved
-            .history
-            .iter()
-            .filter(|visit| reader_ui_state::valid_note(&visit.note))
-            .cloned()
-            .collect();
-        if visits.len() == saved.history.len()
-            && visits
-                .get(saved.history_index)
-                .is_some_and(|visit| visit.note == self.pane.current_rel)
-        {
-            self.pane.navigation.history = visits.iter().map(|visit| visit.note.clone()).collect();
-            self.pane.navigation.history_positions =
-                visits.iter().map(|visit| visit.position).collect();
-            self.pane.navigation.history_ix = saved.history_index;
-        }
+        self.pane.navigation.history.restore_visits(
+            &saved.history,
+            saved.history_index,
+            &self.pane.current_rel,
+        );
         self.cancel_pending_landing();
         self.restore_place(saved.position, cx);
     }

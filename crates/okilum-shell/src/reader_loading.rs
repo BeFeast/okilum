@@ -2105,9 +2105,7 @@ impl Reader {
         self.watcher_generation = self.watcher_generation.wrapping_add(1);
         self.deferred_vault_changes = Default::default();
         if !preserve_document {
-            self.pane.navigation.history.clear();
-            self.pane.navigation.history_positions.clear();
-            self.pane.navigation.history_ix = 0;
+            self.pane.navigation.history.clear_visits();
         }
         self.loading.as_mut().unwrap().published = true;
         let plain_file = pending
@@ -2337,7 +2335,8 @@ impl Reader {
     pub(super) fn retained_document_position(&self, cx: &App) -> reader_ui_state::Position {
         self.pane
             .navigation
-            .pending_landing
+            .landing
+            .position()
             .filter(|_| {
                 let navigation = &self.pane.query_navigation;
                 !navigation.scrolled(&self.pane.content, cx)
@@ -2348,9 +2347,8 @@ impl Reader {
                     .then(|| {
                         self.pane
                             .navigation
-                            .places
-                            .get(&(self.vault_root.clone(), self.pane.current_rel.clone()))
-                            .copied()
+                            .history
+                            .place(&self.vault_root, &self.pane.current_rel)
                     })
                     .flatten()
             })
@@ -2574,7 +2572,7 @@ impl Reader {
                         rel,
                         jump: None,
                         heading: None,
-                        history_index: Some(this.pane.navigation.history_ix),
+                        history_index: Some(this.pane.navigation.history.index()),
                         restore_position: (!stays).then_some(position),
                     };
                     // A watcher refresh updates the retained document, not the
@@ -2597,8 +2595,9 @@ impl Reader {
                     if dashboard_visible {
                         // Its TextView is unmounted behind the dashboard. Keep the reading
                         // place for an explicit return without polling an invisible layout.
-                        this.pane.navigation.places.insert(
-                            (this.vault_root.clone(), this.pane.current_rel.clone()),
+                        this.pane.navigation.history.remember_place(
+                            &this.vault_root,
+                            &this.pane.current_rel,
                             position,
                         );
                         this.cancel_pending_landing();

@@ -36,7 +36,7 @@ impl EditorRef<'_> {
         self.reader.pdf_viewer()
     }
     pub fn history(&self) -> &[String] {
-        &self.reader.pane.navigation.history
+        self.reader.pane.navigation.history.paths()
     }
     pub fn file_menu_open(&self) -> bool {
         self.reader.file_menu.is_some()
@@ -51,7 +51,7 @@ impl EditorRef<'_> {
         self.reader.pane.find_open
     }
     pub fn landing_complete(&self) -> bool {
-        self.reader.pane.navigation.pending_landing.is_none()
+        self.reader.pane.navigation.landing.position().is_none()
     }
     pub fn quick_open(&self) -> bool {
         self.reader.quick_open.open

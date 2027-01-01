@@ -777,7 +777,7 @@ impl EditorRef<'_> {
     }
 
     pub fn navigation_history(&self) -> Vec<String> {
-        self.reader.pane.navigation.history.clone()
+        self.reader.pane.navigation.history.paths().to_vec()
     }
 
     pub fn notes_panel_visible(&self) -> bool {

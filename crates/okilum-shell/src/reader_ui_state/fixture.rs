@@ -22,7 +22,7 @@ impl ReaderView<'_> {
         self.reader.source_scroll_offset(self.cx)
     }
     pub fn pending_landing(&self) -> bool {
-        self.reader.pane.navigation.pending_landing.is_some()
+        self.reader.pane.navigation.landing.position().is_some()
     }
     pub fn panels(&self) -> &reader_layout::Panels {
         &self.reader.panels
@@ -73,7 +73,7 @@ impl ReaderView<'_> {
         self.reader.retained_document_position(self.cx)
     }
     pub fn history_index(&self) -> usize {
-        self.reader.pane.navigation.history_ix
+        self.reader.pane.navigation.history.index()
     }
     pub fn source_reader_position(&self) -> usize {
         self.reader.ui_state.source_reader_position.unwrap().item

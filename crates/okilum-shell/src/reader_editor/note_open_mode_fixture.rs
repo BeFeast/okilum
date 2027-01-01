@@ -237,7 +237,8 @@ impl NoteOpenModeReader {
         self.entity.read_with(visual, |r, cx| {
             r.pane
                 .navigation
-                .pending_landing
+                .landing
+                .position()
                 .unwrap_or_else(|| r.pane.place(cx))
                 .item
         })

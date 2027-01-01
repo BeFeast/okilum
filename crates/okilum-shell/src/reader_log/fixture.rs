@@ -278,7 +278,7 @@ impl<'a> ReaderRef<'a> {
         self.reader.searcher.is_some()
     }
     pub fn history(&self) -> &'a [String] {
-        &self.reader.pane.navigation.history
+        self.reader.pane.navigation.history.paths()
     }
     pub fn queued_open_note(&self) -> Option<&'a str> {
         self.reader.pane.queued_open_note.as_deref()

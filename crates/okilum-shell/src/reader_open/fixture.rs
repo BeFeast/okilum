@@ -641,7 +641,7 @@ impl<'a> ReaderView<'a> {
         self.reader.window_mode_label()
     }
     pub fn navigation_history(&self) -> Vec<String> {
-        self.reader.pane.navigation.history.clone()
+        self.reader.pane.navigation.history.paths().to_vec()
     }
     pub fn properties_open(&self) -> bool {
         self.reader.pane.properties_open

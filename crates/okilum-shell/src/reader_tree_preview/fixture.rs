@@ -92,7 +92,10 @@ impl QuickLookReader {
     /// The navigation history and its position.
     pub fn navigation(&self, cx: &App) -> (Vec<String>, usize) {
         let navigation = &self.entity.read(cx).pane.navigation;
-        (navigation.history.clone(), navigation.history_ix)
+        (
+            navigation.history.paths().to_vec(),
+            navigation.history.index(),
+        )
     }
 
     /// The Read document view's identity.
@@ -273,7 +276,13 @@ impl TreeKeyboardReader {
     }
 
     pub fn navigation_history_app(&self, cx: &App) -> Vec<String> {
-        self.entity.read(cx).pane.navigation.history.clone()
+        self.entity
+            .read(cx)
+            .pane
+            .navigation
+            .history
+            .paths()
+            .to_vec()
     }
 
     pub fn notifications_empty_app(&self, window: &mut Window, cx: &mut App) -> bool {
@@ -337,7 +346,7 @@ impl TreeKeyboardReader {
 
     pub fn navigation_history(&self, visual: &VisualTestContext) -> Vec<String> {
         self.entity
-            .read_with(visual, |r, _| r.pane.navigation.history.clone())
+            .read_with(visual, |r, _| r.pane.navigation.history.paths().to_vec())
     }
 
     pub fn tree_preview_open(&self, visual: &VisualTestContext) -> bool {

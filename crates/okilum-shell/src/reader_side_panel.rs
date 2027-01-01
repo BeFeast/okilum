@@ -228,7 +228,7 @@ impl Reader {
             self.pane.loading_indicator_for = None;
             self.pane._loading_indicator_task = None;
         }
-        if status == Some(true) && self.pane.navigation.pending_landing.is_some() {
+        if status == Some(true) && self.pane.navigation.landing.position().is_some() {
             self.try_land_pending(cx);
         }
         if status != self.content_status {

@@ -253,8 +253,8 @@ impl PreparedLinksReader {
     pub fn navigation_history(&self, visual: &VisualTestContext) -> (Vec<String>, usize) {
         self.entity.read_with(visual, |v, _| {
             (
-                v.pane.navigation.history.clone(),
-                v.pane.navigation.history_ix,
+                v.pane.navigation.history.paths().to_vec(),
+                v.pane.navigation.history.index(),
             )
         })
     }

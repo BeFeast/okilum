@@ -1,4 +1,5 @@
 use super::*;
+use okilum_shell_kit::reader_navigation::{adjacent_note, heading_block, opens_as_note};
 
 impl Reader {
     pub(super) fn open_note(
@@ -73,7 +74,7 @@ impl Reader {
             self.show_empty_vault(window, cx);
             return;
         }
-        if okilum_core::excalidraw::is_drawing(rel) || !rel.to_lowercase().ends_with(".md") {
+        if !opens_as_note(rel) {
             self.preview_file(rel, window, cx);
             return;
         }
@@ -198,12 +199,7 @@ impl Reader {
             .as_deref()
             .filter(|_| unavailable_reason.is_none());
         let heading_ix = if let Some(target) = heading {
-            let result = if self.pane.use_html {
-                Err("Heading navigation is unavailable in HTML mode.")
-            } else {
-                okilum_core::document_links::heading(&source, target).map(|h| h.block)
-            };
-            match result {
+            match heading_block(&source, target, self.pane.use_html) {
                 Ok(ix) => Some(ix),
                 Err(reason) => {
                     self.link_notice = Some(reason.into());
@@ -219,32 +215,14 @@ impl Reader {
             .map(Into::into);
         self.pane.link_choices.clear();
         let place = self.retained_document_position(cx);
-        // A root publication clears history before replacing its old document;
-        // do not attribute that old viewport to the newly published root.
-        if self
-            .pane
-            .navigation
-            .history
-            .get(self.pane.navigation.history_ix)
-            == Some(&self.pane.current_rel)
-        {
-            self.pane.navigation.places.insert(
-                (self.vault_root.clone(), self.pane.current_rel.clone()),
-                place,
-            );
-        }
+        self.pane.navigation.history.record_departure(
+            &self.vault_root,
+            &self.pane.current_rel,
+            place,
+            request.history_index,
+        );
         self.cancel_pending_landing();
         self.pane.navigation.generation = self.pane.navigation.generation.wrapping_add(1);
-        if request.history_index.is_none() {
-            if let Some(position) = self
-                .pane
-                .navigation
-                .history_positions
-                .get_mut(self.pane.navigation.history_ix)
-            {
-                *position = place;
-            }
-        }
         // Focus inside the table overlay returns to the document when a link
         // in the overlay navigates (#368).
         let content_had_focus = self
@@ -428,18 +406,11 @@ impl Reader {
         });
         self.set_backlinks(self.vault.backlinks(rel), true);
         self.show_window_title(Some(self.pane.current_title.clone()), window, cx);
-        if request.history_index.is_none()
-            && (heading.is_some()
-                || self
-                    .pane
-                    .navigation
-                    .history
-                    .get(self.pane.navigation.history_ix)
-                    .map(String::as_str)
-                    != Some(rel))
-        {
-            // A new branch: forward entries are dropped, like a browser.
-            self.pane.navigation.push_history(rel.to_owned());
+        if request.history_index.is_none() {
+            self.pane
+                .navigation
+                .history
+                .record_visit(rel, heading.is_some());
         }
         if self.pane.find_open {
             self.run_find(window, cx);
@@ -459,7 +430,7 @@ impl Reader {
             self.scroll_to_block(ix, cx);
         }
         if let Some(index) = request.history_index {
-            self.pane.navigation.history_ix = index;
+            self.pane.navigation.history.select(index);
         }
         if let Some(position) = request.restore_position {
             self.land_position(position, staged, cx);
@@ -583,7 +554,7 @@ impl Reader {
             return true;
         }
         self.land_position(place, home, cx);
-        self.pane.navigation.pending_landing.is_none()
+        self.pane.navigation.landing.position().is_none()
     }
 
     pub(super) fn clear_landing_notice(&mut self) -> bool {
@@ -601,10 +572,8 @@ impl Reader {
     pub(super) fn cancel_pending_landing(&mut self) {
         self.clear_landing_notice();
         self.pane.query_navigation.forget_stand_in();
-        self.pane.navigation.pending_landing = None;
         self.pane.landing_poll_task = None;
-        self.pane.navigation.landing_generation =
-            self.pane.navigation.landing_generation.wrapping_add(1);
+        self.pane.navigation.landing.cancel();
     }
 
     pub(super) fn scroll_to_position(
@@ -642,8 +611,8 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         self.cancel_pending_landing();
-        self.pane.navigation.pending_landing = Some(position);
-        let landing = self.pane.navigation.landing_generation;
+        self.pane.navigation.landing.set(position);
+        let landing = self.pane.navigation.landing.generation();
         let ticket = self.pane.navigation_ticket();
         let content = self.pane.content.entity_id();
         if now && self.try_land(landing, ticket, content, position, cx) {
@@ -712,10 +681,10 @@ impl Reader {
     /// if the parse finished while inactive, or restart the 50 ms retry loop
     /// that exited while another pane was active (#4582).
     pub(super) fn resume_pending_landing(&mut self, cx: &mut Context<Self>) {
-        let Some(position) = self.pane.navigation.pending_landing else {
+        let Some(position) = self.pane.navigation.landing.position() else {
             return;
         };
-        let landing = self.pane.navigation.landing_generation;
+        let landing = self.pane.navigation.landing.generation();
         let ticket = self.pane.navigation_ticket();
         let content = self.pane.content.entity_id();
         if !self.try_land(landing, ticket, content, position, cx) {
@@ -727,10 +696,10 @@ impl Reader {
     /// `TextViewState` finishes background parsing, without waiting for the
     /// 50 ms fallback timer.
     pub(super) fn try_land_pending(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(place) = self.pane.navigation.pending_landing else {
+        let Some(place) = self.pane.navigation.landing.position() else {
             return true;
         };
-        let landing = self.pane.navigation.landing_generation;
+        let landing = self.pane.navigation.landing.generation();
         let ticket = self.pane.navigation_ticket();
         let content = self.pane.content.entity_id();
         self.try_land(landing, ticket, content, place, cx)
@@ -750,17 +719,15 @@ impl Reader {
         if !self.pane.owns(ticket) {
             return true;
         }
-        if landing != self.pane.navigation.landing_generation
-            || self.pane.navigation.pending_landing.is_none()
-        {
+        if !self.pane.navigation.landing.matches(landing) {
             return true;
         }
         if !self.pane.holds_navigation(ticket) || content != self.pane.content.entity_id() {
-            self.pane.navigation.pending_landing = None;
+            self.pane.navigation.landing.finish();
             return true;
         }
         if self.pane.typed_navigation.active.get() {
-            self.pane.navigation.pending_landing = None;
+            self.pane.navigation.landing.finish();
             if let Err(reason) = reader_typed_view::land(self, place.item) {
                 self.link_notice = Some(reason.into());
             }
@@ -781,7 +748,7 @@ impl Reader {
             match query.landing(&self.pane.outline, place) {
                 Ok(position) => (query.text.clone(), position),
                 Err(reason) => {
-                    self.pane.navigation.pending_landing = None;
+                    self.pane.navigation.landing.finish();
                     self.link_notice = Some(reason.into());
                     cx.notify();
                     return true;
@@ -800,9 +767,7 @@ impl Reader {
         match visible.read(cx).preparation_status() {
             None => false,
             Some(Err(reason)) => {
-                self.pane.navigation.pending_landing = None;
-                self.pane.navigation.landing_generation =
-                    self.pane.navigation.landing_generation.wrapping_add(1);
+                self.pane.navigation.landing.cancel();
                 if self.pane.editing.is_none() {
                     self.link_notice =
                         Some(format!("Could not render the requested position: {reason}").into());
@@ -817,7 +782,7 @@ impl Reader {
                 if reader_typed_view::is_area_home(self) {
                     self.pane.query_navigation.landed(place, &visible, cx);
                 }
-                self.pane.navigation.pending_landing = None;
+                self.pane.navigation.landing.finish();
                 // Task text highlighting shares this request and runs after
                 // the position is applied. Keep its generation valid.
                 let flash = self.pane.navigation.flash_pending.take();
@@ -847,7 +812,7 @@ impl Reader {
             return;
         }
         let visible = self.visible_markdown();
-        if self.pane.navigation.pending_landing.is_some() {
+        if self.pane.navigation.landing.position().is_some() {
             self.cancel_pending_landing();
         }
         let content = visible.read(cx);
@@ -910,14 +875,13 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.pane.navigation.history_ix as isize + delta;
-        if target < 0 || target as usize >= self.pane.navigation.history.len() {
+        let Some((target, rel)) = self.pane.navigation.history.target(delta) else {
             return;
-        }
-        self.pane.navigation.history_positions[self.pane.navigation.history_ix] =
-            self.retained_document_position(cx);
-        let rel = self.pane.navigation.history[target as usize].clone();
-        self.pane.navigation.history_nav = Some(target as usize);
+        };
+        let rel = rel.to_owned();
+        let position = self.retained_document_position(cx);
+        self.pane.navigation.history.save_position(position);
+        self.pane.navigation.history_nav = Some(target);
         self.open_note(&rel, None, window, cx);
         self.pane.navigation.history_nav = None;
     }
@@ -925,32 +889,24 @@ impl Reader {
     /// Move through the visible folder tree and open the note under the cursor.
     pub(super) fn list_move(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_tree();
-        let tree = &self.tree;
-        let rels: Vec<String> = tree
+        let paths = self
+            .tree
             .rows
             .iter()
             .filter(|row| row.kind == okilum_core::vault::EntryKind::Markdown)
-            .map(|row| row.path.clone())
-            .collect();
-        if rels.is_empty() {
+            .map(|row| row.path.as_str());
+        let Some(rel) = adjacent_note(paths, &self.pane.current_rel, delta).map(str::to_owned)
+        else {
             return;
-        }
-        let cur = rels.iter().position(|r| *r == self.pane.current_rel);
-        let next = match cur {
-            Some(ix) => (ix as isize + delta).clamp(0, rels.len() as isize - 1) as usize,
-            None if delta < 0 => rels.len() - 1,
-            None => 0,
         };
-        if Some(next) != cur {
-            if self
-                .panels
-                .dismiss_target(f32::from(self.body_bounds.size.width))
-                == reader_layout::Panel::Closed
-            {
-                self.open_note(&rels[next], None, window, cx);
-            } else {
-                self.select_panel_note(reader_layout::Panel::Notes, &rels[next], None, window, cx);
-            }
+        if self
+            .panels
+            .dismiss_target(f32::from(self.body_bounds.size.width))
+            == reader_layout::Panel::Closed
+        {
+            self.open_note(&rel, None, window, cx);
+        } else {
+            self.select_panel_note(reader_layout::Panel::Notes, &rel, None, window, cx);
         }
     }
 

@@ -631,8 +631,9 @@ impl Reader {
             // landing must not keep polling its now-hidden TextView.
             if !self.pane.current_rel.is_empty() {
                 let position = self.retained_document_position(cx);
-                self.pane.navigation.places.insert(
-                    (self.vault_root.clone(), self.pane.current_rel.clone()),
+                self.pane.navigation.history.remember_place(
+                    &self.vault_root,
+                    &self.pane.current_rel,
                     position,
                 );
             }

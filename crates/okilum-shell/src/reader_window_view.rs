@@ -1743,7 +1743,7 @@ impl Reader {
             .on_action(cx.listener(|this, _: &ListPrev, window, cx| this.list_move(-1, window, cx)))
             .on_action(cx.listener(|this, _: &ScrollTop, _, cx| {
                 let visible = this.visible_markdown();
-                if this.pane.navigation.pending_landing.is_some() {
+                if this.pane.navigation.landing.position().is_some() {
                     this.cancel_pending_landing();
                 }
                 visible.read(cx).list_state().scroll_to_reveal_item(0);
@@ -1751,7 +1751,7 @@ impl Reader {
             }))
             .on_action(cx.listener(|this, _: &ScrollBottom, _, cx| {
                 let visible = this.visible_markdown();
-                if this.pane.navigation.pending_landing.is_some() {
+                if this.pane.navigation.landing.position().is_some() {
                     this.cancel_pending_landing();
                 }
                 visible.read(cx).list_state().scroll_to_end();
