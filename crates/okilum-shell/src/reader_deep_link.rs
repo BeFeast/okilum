@@ -2,10 +2,17 @@
 //! scrolls the Reader to its block or puts the editor's caret on it; a
 //! `#heading` or `#^block` uses the wikilink landing. A link never switches
 //! between Reader and editing.
+//!
+//! Pure routing, landing state and caret math live in
+//! `okilum_shell_kit::reader_deep_link` (#3241).
 
 use super::*;
 use gpui_component::input::{EditorState, RopeExt as _};
 use okilum_core::deep_link::Position;
+pub(crate) use okilum_shell_kit::reader_deep_link::EditLanding;
+use okilum_shell_kit::reader_deep_link::{
+    self as deep_link, EditorLandingAction, FirstLinkRoute, OpenLinkRoute, ReaderLanding,
+};
 
 /// The «Copy link to heading» menu item for `heading` in this Reader's note.
 pub(crate) fn heading_link_item(
@@ -24,23 +31,6 @@ pub(crate) fn heading_link_item(
     )
 }
 
-/// How long a landing highlight stays.
-const FLASH: std::time::Duration = std::time::Duration::from_millis(1200);
-
-/// The editor caret a link places once its note is open.
-pub(crate) struct EditLanding {
-    /// The note preparation it waits for; `None` waits for the window's
-    /// restored editor (a new window that was left editing).
-    generation: Option<u64>,
-    rel: String,
-    line: Option<u32>,
-    column: Option<u32>,
-    fragment: bool,
-}
-
-const FRAGMENT_IN_EDITOR: &str =
-    "Headings and blocks are found in the reading view. The note is open for editing.";
-
 impl Reader {
     /// Use the ordinary opener/save guard and its generation-bound editor handoff.
     pub(crate) fn open_created_note(
@@ -52,13 +42,10 @@ impl Reader {
         let before = self.pane.navigation.preparation_generation;
         self.open_note(rel, None, window, cx);
         if self.pane.navigation.preparation_generation != before {
-            self.pending_link_edit = Some(EditLanding {
-                generation: Some(self.pane.navigation.preparation_generation),
-                rel: rel.to_owned(),
-                line: None,
-                column: None,
-                fragment: false,
-            });
+            self.pending_link_edit = Some(EditLanding::for_created_note(
+                self.pane.navigation.preparation_generation,
+                rel,
+            ));
         }
     }
 
@@ -73,44 +60,35 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         self.cancel_workspace_restore();
-        let fragment = position
-            .heading
-            .clone()
-            .or_else(|| position.block.as_ref().map(|block| format!("^{block}")));
-        let line = position.line;
         let before = self.pane.navigation.preparation_generation;
-        if self.pane.editing.is_some() {
-            if self.selected_file() == rel {
-                match line {
-                    Some(line) => self.move_caret(line, position.column, window, cx),
-                    None if fragment.is_some() => {
-                        self.link_notice = Some(FRAGMENT_IN_EDITOR.into());
-                        cx.notify();
-                    }
-                    None => {}
-                }
+        match deep_link::route_open_link(
+            self.pane.editing.is_some(),
+            self.selected_file() == rel,
+            &position,
+        ) {
+            OpenLinkRoute::SameEditingNote(action) => {
+                self.apply_editor_landing_action(action, window, cx);
                 return;
             }
-            // Another note: save this one, open the link's note, then edit it.
-            self.open_note_landing(rel, None, None, None, window, cx);
-            // The save of this note may still run; the landing waits with it.
-            if self.pane.editing.as_ref().is_none_or(|e| e.leaving()) {
-                self.pending_link_edit = Some(EditLanding {
-                    generation: Some(self.pane.navigation.preparation_generation),
-                    rel: rel.to_owned(),
-                    line,
-                    column: position.column,
-                    fragment: fragment.is_some(),
-                });
+            OpenLinkRoute::SwitchEditingNote => {
+                // Another note: save this one, open the link's note, then edit it.
+                self.open_note_landing(rel, None, None, None, window, cx);
+                // The save of this note may still run; the landing waits with it.
+                if self.pane.editing.as_ref().is_none_or(|e| e.leaving()) {
+                    self.pending_link_edit = Some(EditLanding::for_link(
+                        Some(self.pane.navigation.preparation_generation),
+                        rel,
+                        &position,
+                    ));
+                }
             }
-        } else {
-            let fragment = fragment.filter(|_| line.is_none());
-            let landing = match line {
-                Some(line) => Some(prepared_links::Landing::Line(line)),
-                None if fragment.is_none() => Some(prepared_links::Landing::Top),
-                None => None,
-            };
-            self.open_note_landing(rel, None, fragment.as_deref(), landing, window, cx);
+            OpenLinkRoute::Reader { fragment, landing } => {
+                let landing = landing.map(|l| match l {
+                    ReaderLanding::Top => prepared_links::Landing::Top,
+                    ReaderLanding::Line(line) => prepared_links::Landing::Line(line),
+                });
+                self.open_note_landing(rel, None, fragment.as_deref(), landing, window, cx);
+            }
         }
         let nav = &mut self.pane.navigation;
         if cfg!(target_os = "linux") && nav.preparation_generation != before {
@@ -128,15 +106,14 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(landing) = self
-            .pending_link_edit
-            .take_if(|l| l.generation == Some(generation))
-        else {
+        let Some(landing) = deep_link::take_prepared_edit_landing(
+            &mut self.pending_link_edit,
+            generation,
+            self.pane.editing.is_some(),
+            &self.pane.current_rel,
+        ) else {
             return;
         };
-        if self.pane.editing.is_some() || self.pane.current_rel != landing.rel {
-            return;
-        }
         self.toggle_source(window, cx);
         self.land_in_editor(landing, window, cx);
     }
@@ -150,30 +127,25 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A bare note link is already where it should be.
         if position == Position::default() {
             return;
         }
         let rel = self.pane.current_rel.clone();
-        if !self.retarget_restored_editor() {
-            self.open_link(&rel, position, window, cx);
-            return;
+        let retarget = self.retarget_restored_editor();
+        match deep_link::route_first_link(&rel, &position, retarget) {
+            FirstLinkRoute::Noop => {}
+            FirstLinkRoute::OpenLink => self.open_link(&rel, position, window, cx),
+            FirstLinkRoute::DeferRestoredEditor(landing) => self.pending_link_edit = Some(landing),
         }
-        self.pending_link_edit = Some(EditLanding {
-            generation: None,
-            fragment: position.heading.is_some() || position.block.is_some(),
-            rel,
-            line: position.line,
-            column: position.column,
-        });
     }
 
     /// `restore_ui_source` brought the editor back.
     pub(crate) fn land_restored_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(landing) = self.pending_link_edit.take_if(|l| l.generation.is_none()) {
-            if landing.rel == self.pane.current_rel {
-                self.land_in_editor(landing, window, cx);
-            }
+        if let Some(landing) = deep_link::take_restored_edit_landing(
+            &mut self.pending_link_edit,
+            &self.pane.current_rel,
+        ) {
+            self.land_in_editor(landing, window, cx);
         }
     }
 
@@ -186,30 +158,37 @@ impl Reader {
         if self.pane.editing.is_none() {
             return;
         }
-        match landing.line {
-            Some(line) => self.move_caret(line, landing.column, window, cx),
-            None if landing.fragment => {
-                self.link_notice = Some(FRAGMENT_IN_EDITOR.into());
+        self.apply_editor_landing_action(landing.action(), window, cx);
+    }
+
+    fn apply_editor_landing_action(
+        &mut self,
+        action: EditorLandingAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            EditorLandingAction::MoveCaret { line, column } => {
+                self.move_caret(line, column, window, cx);
+            }
+            EditorLandingAction::Notice(notice) => {
+                self.link_notice = Some(notice.into());
                 cx.notify();
             }
-            None => {}
+            EditorLandingAction::None => {}
         }
     }
 
     /// Highlight a Reader block once, fading out (#1049: a link's line
     /// shows where it landed). Reduced motion keeps it still, then clears.
     pub(crate) fn flash_block(&mut self, block: usize, cx: &mut Context<Self>) {
-        let serial = self
-            .pane
-            .navigation
-            .flash
-            .map_or(0, |(_, s)| s.wrapping_add(1));
+        let serial = deep_link::next_flash_serial(self.pane.navigation.flash);
         self.pane.navigation.flash = Some((block, serial));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(FLASH).await;
+            cx.background_executor().timer(deep_link::FLASH_DURATION).await;
             let _ = this.update(cx, |this, cx| {
-                if this.pane.navigation.flash.is_some_and(|(_, s)| s == serial) {
+                if deep_link::flash_matches_serial(this.pane.navigation.flash, serial) {
                     this.pane.navigation.flash = None;
                     cx.notify();
                 }
@@ -239,7 +218,7 @@ impl Reader {
         } else {
             mark.with_animation(
                 ("reader-landing-flash", serial),
-                Animation::new(FLASH),
+                Animation::new(deep_link::FLASH_DURATION),
                 |mark, t| mark.opacity(1. - t),
             )
             .into_any_element()
@@ -278,10 +257,7 @@ impl Reader {
             &self.vault_root,
             &self.pane.current_rel,
             self.link_scope(),
-            &Position {
-                heading: Some(heading),
-                ..Default::default()
-            },
+            &deep_link::heading_position(heading),
             window,
             cx,
         );
@@ -297,11 +273,7 @@ impl Reader {
             &self.vault_root,
             self.selected_file(),
             self.link_scope(),
-            &Position {
-                line: Some(caret.line + 1),
-                column: Some(caret.character + 1),
-                ..Default::default()
-            },
+            &deep_link::caret_position(caret.line, caret.character),
             window,
             cx,
         );
@@ -319,16 +291,12 @@ impl Reader {
         let Some(input) = self.source_input() else {
             return;
         };
-        let line = line.saturating_sub(1);
-        let character = column.unwrap_or(1).saturating_sub(1);
         let place =
             move |input: &mut EditorState, window: &mut Window, cx: &mut Context<EditorState>| {
-                let last = input.text().lines_len().saturating_sub(1) as u32;
+                let (line, character) =
+                    deep_link::clamp_caret_position(line, column, input.text().lines_len());
                 input.set_cursor_position(
-                    gpui_component::input::Position {
-                        line: line.min(last),
-                        character,
-                    },
+                    gpui_component::input::Position { line, character },
                     window,
                     cx,
                 );
