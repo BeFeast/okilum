@@ -275,11 +275,12 @@ Needs Rust, git, curl, python3, gpg and gpgv, flock (util-linux), readelf
 (binutils) and the system libraries gpui builds against (Wayland, xkbcommon,
 fontconfig, freetype, xcb, Vulkan).
 
-## Linux beta delivery with consent to quit
+## Linux beta auto-install with a 15-second countdown
 
 The desktop installs a verified beta automatically when Okilum is closed.
-When Okilum is open, the desktop asks before closing it. The
-script installs the hosted Linux beta that CI publishes for every main push
+When Okilum is open and the screen is unlocked, the update normally shows a
+15-second countdown before closing Okilum and installing. Cancel defers the
+update for 1 hour. The script installs the hosted Linux beta that CI publishes for every main push
 (`https://updates.befeast.com/okilum/linux/beta/latest.json`). A systemd user
 timer runs it 2.5 min after the previous run ends, in the graphical session.
 

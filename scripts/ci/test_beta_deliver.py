@@ -129,6 +129,21 @@ class PromptProtocol(unittest.TestCase):
             self.assertIsNone(child.poll())
         self.assertIsNotNone(child.poll())
 
+    def test_large_stderr_does_not_block_prompt_and_temp_file_is_closed(self):
+        size = 2 * 1024 * 1024
+        command = [sys.executable, '-c',
+                   'import sys; sys.stdin.buffer.readline(); '
+                   f'sys.stderr.buffer.write(b"x" * {size}); sys.stderr.flush(); '
+                   'print("shown\\ninstall", flush=True)']
+        with D.open_prompt(7760, command) as child:
+            self.assertEqual(
+                D.wait_for_prompt(child, lambda: True, show_timeout=2, total_timeout=2),
+                'install',
+            )
+            stderr = child.prompt_stderr
+            self.assertEqual(os.fstat(stderr.fileno()).st_size, size)
+        self.assertTrue(stderr.closed)
+
     def test_error_signal_and_retry_on_the_same_pipe(self):
         command = [sys.executable, '-c',
                    'import sys; sys.stdin.buffer.readline(); '
@@ -870,12 +885,15 @@ class Delivery(unittest.TestCase):
         self.assertIn('prompt failed to start (prompt command); installing build 7760 immediately', self.log())
         self.assertEqual(events(), ['ready 7760', 'installed 7760'])
 
-    def test_crashed_prompt_logs_exit_code_and_stderr_and_auto_installs(self):
+    def test_crashed_prompt_logs_stderr_tail_and_auto_installs(self):
         events = self.record_events()
         self.open_window()
         real_open = self.patches['open_prompt']
         real_wait = self.patches['wait_for_prompt']
-        crash_cmd = [sys.executable, '-c', 'import sys; sys.stderr.write("cannot open wayland display\\n"); sys.exit(1)']
+        crash_cmd = [sys.executable, '-c',
+                     'import sys; sys.stdin.buffer.readline(); '
+                     'sys.stderr.write("Vulkan/MESA startup warning\\n" * 32); '
+                     'sys.stderr.write("cannot open wayland display\\n"); sys.exit(1)']
         self.patch('open_prompt', lambda build, countdown=15: real_open(build, command=crash_cmd, countdown=countdown))
         self.patch('wait_for_prompt', real_wait)
         self.assertEqual(self.deliver(), 'installed 7760')
