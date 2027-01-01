@@ -1,4 +1,5 @@
 use super::*;
+use okilum_shell_platform::vault_changes;
 
 impl Reader {
     /// Share the enclosing Workspace chrome without changing document state.
@@ -516,15 +517,7 @@ impl Reader {
                         }
                     }
                     if this.loading.as_ref().is_some_and(|load| load.active) {
-                        this.deferred_vault_changes
-                            .metadata
-                            .extend(changes.metadata);
-                        this.deferred_vault_changes.rescan |= changes.rescan;
-                        this.deferred_vault_changes
-                            .directories
-                            .extend(changes.directories);
-                        this.deferred_vault_changes.changed.extend(changes.changed);
-                        this.deferred_vault_changes.removed.extend(changes.removed);
+                        vault_changes::defer(&mut this.deferred_vault_changes, changes);
                     } else {
                         this.apply_vault_changes(changes, window, cx);
                     }
@@ -569,15 +562,7 @@ impl Reader {
             self.reconcile_document_source(None, window, cx);
         }
         if self.shared_session.is_some() {
-            self.deferred_vault_changes
-                .metadata
-                .extend(changes.metadata);
-            self.deferred_vault_changes.rescan |= changes.rescan;
-            self.deferred_vault_changes.changed.extend(changes.changed);
-            self.deferred_vault_changes.removed.extend(changes.removed);
-            self.deferred_vault_changes
-                .directories
-                .extend(changes.directories);
+            vault_changes::defer(&mut self.deferred_vault_changes, changes);
             self.poll_vault(window, cx);
             return;
         }
@@ -587,38 +572,15 @@ impl Reader {
             viewer.update(cx, |viewer, cx| viewer.check_revision(cx));
         }
         if self.incremental_active || self.incremental_initializing {
-            self.deferred_vault_changes
-                .metadata
-                .extend(changes.metadata);
-            self.deferred_vault_changes.rescan |= changes.rescan;
-            self.deferred_vault_changes
-                .directories
-                .extend(changes.directories);
-            self.deferred_vault_changes.changed.extend(changes.changed);
-            self.deferred_vault_changes.removed.extend(changes.removed);
+            vault_changes::defer(&mut self.deferred_vault_changes, changes);
             return;
         }
         if self.single_file {
             self.refresh_quick_folders(changes, window, cx);
             return;
         }
-        let nested_folders: Vec<_> = self
-            .tree
-            .nested_listing_folders()
-            .filter(|folder| {
-                changes.rescan
-                    || changes
-                        .directories
-                        .iter()
-                        .any(|hint| Path::new(folder).starts_with(hint))
-                    || changes
-                        .changed
-                        .iter()
-                        .chain(&changes.removed)
-                        .any(|path| Path::new(path).parent() == Some(Path::new(folder)))
-            })
-            .map(str::to_owned)
-            .collect();
+        let nested_folders =
+            vault_changes::touched_folders(self.tree.nested_listing_folders(), &changes);
         if !nested_folders.is_empty() {
             self.load_nested_tree_folders(nested_folders, None, cx);
         }
