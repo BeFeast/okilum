@@ -50,11 +50,14 @@ with tempfile.TemporaryDirectory(prefix="okilum-4282-") as temp:
     assert proposal["proposed_revision"] == expected
     stored = list((root / "state").rglob(proposal["proposal_id"] + ".json"))
     assert len(stored) == 1, stored
+    assert list(stored[0].parent.glob("*.json")) == stored
+    pending_bytes = stored[0].read_bytes()
     print("stored:", stored[0].relative_to(root), flush=True)
     stale = list(args)
     stale[6] = "sha256:" + "0" * 64
     stale[-1] = "stale-4282"
     assert run(*stale, code=12)["error"] == "conflict"
-    assert list((root / "state").rglob(proposal["proposal_id"] + ".json")) == stored
+    assert list(stored[0].parent.glob("*.json")) == stored
+    assert stored[0].read_bytes() == pending_bytes
     assert list(vault.iterdir()) == [note] and note.read_bytes() == original
     print("PASS: exact bytes, one local pending proposal, stale refusal, vault unchanged", flush=True)
