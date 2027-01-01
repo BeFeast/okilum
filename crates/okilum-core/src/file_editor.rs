@@ -58,6 +58,7 @@ impl std::fmt::Display for UnconfirmedSave {
     }
 }
 impl std::error::Error for UnconfirmedSave {}
+pub use okilum_safe_write::PublishedPermissionsUnconfirmed;
 
 #[cfg(unix)]
 fn missing(error: &anyhow::Error) -> bool {
@@ -268,6 +269,9 @@ struct SaveReceipt {
     digest: [u8; 32],
     base: Text,
     generation: u64,
+    /// The save reported an error after publishing, so the UI editor has not
+    /// adopted this base from its result (#4634).
+    permissions_unconfirmed: bool,
 }
 
 #[derive(Default)]
@@ -1220,6 +1224,12 @@ impl FileEditor {
     }
     /// Retain the native immutable Rope revision without copying/scanning text.
     pub fn queue_snapshot(&mut self, text: Text) -> DraftWrite {
+        let retired = self.adopt_published_base();
+        let mut write = self.queue_revision(text);
+        write.retired.extend(retired);
+        write
+    }
+    fn queue_revision(&mut self, text: Text) -> DraftWrite {
         self.sync_draft_link();
         // An editor without ownership has no edit of its own: capturing the
         // text it already holds stays clean instead of becoming an unowned
@@ -1244,11 +1254,13 @@ impl FileEditor {
     /// Establish exact equality here so a clean reload does not appear edited
     /// merely because the native buffer has a different revision identity.
     pub fn queue_reset_snapshot(&mut self, text: Text) -> DraftWrite {
+        let retired = self.adopt_published_base();
         let unchanged = !self.draft.pending_input && self.draft.text == text;
         if self.draft.base == text {
             self.draft.base = text.clone();
         }
-        let mut write = self.queue_snapshot(text);
+        let mut write = self.queue_revision(text);
+        write.retired.extend(retired);
         if unchanged {
             self.draft.pending_input = false;
             write.draft.pending_input = false;
@@ -1355,6 +1367,7 @@ impl FileEditor {
         let (current, stamp) = self.read_current()?;
         let current: Text = current.into();
         if self.dirty() || self.draft.pending_input {
+            drop(self.adopt_published_base());
             if current == self.draft.base {
                 self.on_disk = stamp;
             }
@@ -1403,6 +1416,40 @@ impl FileEditor {
         }
         self.on_disk = stamp;
         Ok(Save::Saved)
+    }
+
+    /// A worker's save can publish its text and still fail on the permissions,
+    /// so this editor never adopted it as its base (#4634). That publication
+    /// is the base whatever the disk holds now: an outside return to the older
+    /// text must conflict, not match a stale base. Returns the replaced base.
+    fn adopt_published_base(&mut self) -> Option<Text> {
+        let published = {
+            let receipt = self.writes.receipt.lock().ok()?;
+            let receipt = receipt.as_ref().filter(|receipt| {
+                receipt.permissions_unconfirmed
+                    && receipt.generation >= self.base_generation
+                    && receipt.generation <= self.generation
+                    && !self.draft.base.same(&receipt.base)
+            })?;
+            receipt.base.clone()
+        };
+        self.sync_draft_link();
+        self.on_disk = None;
+        self.base_generation = self.generation;
+        Some(std::mem::replace(&mut self.draft.base, published))
+    }
+    /// After a worker's save failed with [`PublishedPermissionsUnconfirmed`]:
+    /// take its text as the base and return the recovery write that records
+    /// it. Typing during that save left a journal with the older base, which
+    /// after a restart would let a save overwrite an outside return to it.
+    pub fn adopt_published_queued(&mut self) -> Option<DraftWrite> {
+        let retired = self.adopt_published_base()?;
+        self.draft.pending_input = true;
+        self.advance_generation();
+        self.base_generation = self.generation;
+        let mut write = self.pending_write();
+        write.retired.push(retired);
+        Some(write)
     }
 
     pub fn reload(&mut self) -> Result<()> {
@@ -1512,6 +1559,10 @@ impl FileEditor {
         Ok(())
     }
     fn save_before_exchange(&mut self, before_exchange: impl FnOnce()) -> Result<Save> {
+        self.save_using(|editor| editor.save_before_exchange_locked(before_exchange))
+    }
+    /// Order, journal and admit one save, then record what `publish` confirmed.
+    fn save_using(&mut self, publish: impl FnOnce(&mut Self) -> Result<Save>) -> Result<Save> {
         // An editor without ownership has nothing of its own to publish. A
         // clean navigation save touches nothing; an edit must own the note.
         if self.lock.is_none() {
@@ -1546,18 +1597,48 @@ impl FileEditor {
         } else {
             None
         };
-        let result = self.save_before_exchange_locked(before_exchange);
-        if matches!(result, Ok(Save::Saved)) {
+        let result = publish(self);
+        // The note holds our exact bytes although its permissions could not be
+        // confirmed. Record them as the base, or the next save and refresh
+        // would call our own publication an outside change (#4634). The draft
+        // stays pending, so it is kept until a later save is acknowledged.
+        let published = self.raw_transaction.is_none()
+            && result
+                .as_ref()
+                .is_err_and(|error| error.is::<PublishedPermissionsUnconfirmed>());
+        if published {
+            // A changed link keeps its old binding; the next save refuses it.
+            let _ = self.refresh_link_binding();
+            self.sync_draft_link();
+            self.draft.base = self.draft.text.clone();
+            self.draft.pending_input = true;
+            self.on_disk = None;
+            // Best effort: the journal written before publication still holds
+            // this text, and the save error is the outcome to report.
+            let _ = self.persist();
+        }
+        if published || matches!(result, Ok(Save::Saved)) {
             order.saved = Some((self.draft.base.clone(), self.on_disk, requested_generation));
             let receipt = SaveReceipt {
                 digest: Sha256::digest(self.base_bytes()).into(),
                 base: self.draft.base.clone(),
                 generation: requested_generation,
+                permissions_unconfirmed: published,
             };
             let retired = self.writes.receipt.lock().unwrap().replace(receipt);
             drop(retired); // Never destroy a full old Rope while holding the UI receipt lock.
         }
         result
+    }
+    /// Publish this draft, then report the error of a permission check that
+    /// could not confirm the published file.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn save_with_unconfirmed_permissions_for_test(&mut self) -> Result<Save> {
+        self.save_using(|editor| {
+            fs::write(&editor.publish_path, editor.text())?;
+            Err(anyhow::anyhow!("Published DACL differs from the source")
+                .context(PublishedPermissionsUnconfirmed))
+        })
     }
     fn refuse_symlink_publication(&self) -> Result<()> {
         if self.vault_symlink_read_only {
@@ -3784,6 +3865,139 @@ mod persistence_order_tests {
             assert!(take_work().flattened_bytes >= bytes - 7);
             pending.persist().unwrap();
         }
+    }
+}
+
+/// #4634: a save that published the text but could not confirm the note's
+/// permissions is our own write, never an outside change.
+#[cfg(test)]
+mod published_permissions_tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, FileEditor) {
+        let temp = tempfile::tempdir().unwrap();
+        let note = temp.path().join("Note.md");
+        let state = temp.path().join("drafts");
+        fs::write(&note, "base\n").unwrap();
+        let editor = FileEditor::open(&note, &state).unwrap();
+        (temp, note, state, editor)
+    }
+    /// An autosave worker that publishes, then fails on the permissions.
+    fn autosave_with_permission_failure(editor: &FileEditor, note: &Path) {
+        let error = editor
+            .save_copy()
+            .unwrap()
+            .save_with_unconfirmed_permissions_for_test()
+            .unwrap_err();
+        assert!(error.is::<PublishedPermissionsUnconfirmed>(), "{error:#}");
+        assert_eq!(fs::read_to_string(note).unwrap(), editor.text());
+    }
+
+    #[test]
+    fn windows_issue4634_typing_after_permission_failure_saves_without_conflict() {
+        let (_temp, note, state, mut editor) = fixture();
+        editor.set_text("first\n".into()).unwrap();
+        autosave_with_permission_failure(&editor, &note);
+        // Only Windows reports a pending draft whose bytes are already on disk.
+        assert_eq!(
+            FileEditor::has_unsaved_draft(&note, &state).unwrap(),
+            cfg!(windows)
+        );
+        editor.set_text("first second\n".into()).unwrap();
+        let mut worker = editor.save_copy().unwrap();
+        assert_eq!(worker.save().unwrap(), Save::Saved);
+        assert_eq!(fs::read_to_string(&note).unwrap(), "first second\n");
+    }
+
+    #[test]
+    fn windows_issue4634_refresh_after_permission_failure_is_not_an_outside_change() {
+        let (_temp, note, _state, mut editor) = fixture();
+        editor.set_text("first\n".into()).unwrap();
+        autosave_with_permission_failure(&editor, &note);
+        editor.set_text("first second\n".into()).unwrap();
+        assert_eq!(editor.refresh_from_disk().unwrap(), Save::Saved);
+        assert_eq!(editor.text(), "first second\n");
+        assert_eq!(editor.base(), "first\n");
+        assert!(editor.dirty());
+    }
+
+    #[test]
+    fn windows_issue4634_outside_change_after_permission_failure_still_conflicts() {
+        let (_temp, note, _state, mut editor) = fixture();
+        editor.set_text("first\n".into()).unwrap();
+        autosave_with_permission_failure(&editor, &note);
+        editor.set_text("first second\n".into()).unwrap();
+        fs::write(&note, "external\n").unwrap();
+        assert_eq!(editor.refresh_from_disk().unwrap(), Save::Conflict);
+        assert_eq!(editor.save().unwrap(), Save::Conflict);
+        assert_eq!(fs::read_to_string(&note).unwrap(), "external\n");
+        assert_eq!(editor.text(), "first second\n");
+    }
+
+    /// The file returned to the text before the failed save: an outside change.
+    fn assert_reverted_file_conflicts(editor: &mut FileEditor, note: &Path) {
+        assert_eq!(editor.text(), "first second\n");
+        assert_eq!(editor.refresh_from_disk().unwrap(), Save::Conflict);
+        assert_eq!(editor.save().unwrap(), Save::Conflict);
+        assert_eq!(fs::read_to_string(note).unwrap(), "base\n");
+        assert_eq!(editor.text(), "first second\n");
+    }
+
+    #[test]
+    fn windows_issue4634_outside_revert_conflicts_before_and_after_restart() {
+        let (_temp, note, state, mut editor) = fixture();
+        editor.set_text("first\n".into()).unwrap();
+        autosave_with_permission_failure(&editor, &note);
+        // Typed before this editor looked at the disk again.
+        editor.set_text("first second\n".into()).unwrap();
+        fs::write(&note, "base\n").unwrap();
+        // No refresh or save before the restart: the journal alone decides.
+        drop(editor);
+        let mut reopened = FileEditor::open(&note, &state).unwrap();
+        assert_reverted_file_conflicts(&mut reopened, &note);
+        drop(reopened);
+
+        let (_temp, note, _state, mut editor) = fixture();
+        editor.set_text("first\n".into()).unwrap();
+        autosave_with_permission_failure(&editor, &note);
+        editor.set_text("first second\n".into()).unwrap();
+        fs::write(&note, "base\n").unwrap();
+        assert_reverted_file_conflicts(&mut editor, &note);
+    }
+
+    #[test]
+    fn windows_issue4634_typing_during_the_failed_save_keeps_the_published_base() {
+        let (_temp, note, state, mut editor) = fixture();
+        editor.set_text("first\n".into()).unwrap();
+        let mut worker = editor.save_copy().unwrap();
+        // This journal write still has the base from before the save.
+        editor.set_text("first second\n".into()).unwrap();
+        let stale = editor.recovery_write();
+        worker
+            .save_with_unconfirmed_permissions_for_test()
+            .unwrap_err();
+        drop(worker);
+        if let Some(write) = editor.adopt_published_queued() {
+            write.persist().unwrap();
+        }
+        stale.persist().unwrap(); // Superseded: it must not restore that base.
+        fs::write(&note, "base\n").unwrap();
+        drop(editor);
+        let mut reopened = FileEditor::open(&note, &state).unwrap();
+        assert_reverted_file_conflicts(&mut reopened, &note);
+    }
+
+    #[test]
+    fn windows_issue4634_unchanged_draft_survives_reopen_and_is_acknowledged() {
+        let (_temp, note, state, mut editor) = fixture();
+        editor.set_text("first\n".into()).unwrap();
+        autosave_with_permission_failure(&editor, &note);
+        drop(editor);
+        let mut reopened = FileEditor::open(&note, &state).unwrap();
+        assert_eq!(reopened.text(), "first\n");
+        assert_eq!(reopened.save().unwrap(), Save::Saved);
+        assert!(!reopened.has_pending_revision());
+        assert!(!FileEditor::has_unsaved_draft(&note, &state).unwrap());
     }
 }
 

@@ -517,6 +517,11 @@ impl EditorMut<'_, '_> {
         self.reader.pane.editing = None;
     }
 
+    /// The copy an autosave worker would save.
+    pub fn store_copy(&mut self) -> okilum_core::file_editor::FileEditor {
+        self.editing_mut().store.save_copy().unwrap()
+    }
+
     /// Marks an autosave of `text` as writing on a worker; returns the
     /// editor's UI-thread save count.
     pub fn set_autosaving(&mut self, text: &str) -> u64 {

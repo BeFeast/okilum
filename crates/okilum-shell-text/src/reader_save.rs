@@ -108,7 +108,9 @@ impl LifecycleSave {
     }
 }
 
-use okilum_core::file_editor::{PublishedSaveNeedsAttention, UnconfirmedSave};
+use okilum_core::file_editor::{
+    PublishedPermissionsUnconfirmed, PublishedSaveNeedsAttention, UnconfirmedSave,
+};
 
 /// Consult before errno-based access notices: the cause can also contain EIO.
 fn publication_notice(error: &anyhow::Error) -> Option<&'static str> {
@@ -117,6 +119,9 @@ fn publication_notice(error: &anyhow::Error) -> Option<&'static str> {
             UnconfirmedSave::UnknownPublication => "The drive did not confirm the save. Your draft and recovery copy are kept. Inspect the file before retrying.",
             UnconfirmedSave::Published => "The file was replaced, but save completion was not confirmed. Recovery is kept. Inspect the file before retrying.",
         });
+    }
+    if error.is::<PublishedPermissionsUnconfirmed>() {
+        return Some("Your text was written to the file, but Okilum couldn’t confirm the file’s permissions. Your draft and recovery copy are kept. Check who owns the file and who can access it.");
     }
     error.is::<PublishedSaveNeedsAttention>().then_some(
         "The save was published, but recovery changed during verification. Your draft is preserved. Inspect the file before saving again.",
@@ -173,6 +178,20 @@ mod tests {
         }
         assert!(publication_notice(&anyhow::anyhow!("ordinary access failure")).is_none());
         assert!(publication_notice(&anyhow::Error::new(PublishedSaveNeedsAttention)).is_some());
+    }
+    #[test]
+    fn permission_failure_after_publication_names_permissions() {
+        let error = anyhow::anyhow!("Published DACL differs from the source")
+            .context(PublishedPermissionsUnconfirmed)
+            .context("Saving note");
+        let notice = file_access_notice(&error);
+        assert!(notice.contains("permissions"), "{notice}");
+        assert!(!notice.contains("couldn’t access"), "{notice}");
+        assert!(!notice.contains("changed outside"), "{notice}");
+        // The published outcome wins over an I/O cause of the failed repair.
+        let caused_by_io = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context(PublishedPermissionsUnconfirmed);
+        assert_eq!(file_access_notice(&caused_by_io), notice);
     }
     #[test]
     fn each_access_failure_keeps_its_own_notice() {

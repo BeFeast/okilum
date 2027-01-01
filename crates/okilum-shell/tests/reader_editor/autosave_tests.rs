@@ -974,6 +974,43 @@ fn issue4430_save_after_redo_during_an_autosave_runs_right_after_it(cx: &mut Tes
     });
 }
 
+/// #4634: an autosave published its text but could not confirm the file's
+/// permissions while more was typed. Recovery then carries the published text
+/// as its base, so after a restart an outside return to the older text is a
+/// conflict and is not overwritten.
+#[gpui::test]
+fn issue4634_recovery_base_follows_a_published_autosave(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    let input_id = input(&f, visual).entity_id();
+    let mut worker = f.reader.update(visual, |r| r.store_copy());
+    let saves = f.reader.update(visual, |r| r.set_autosaving("aoriginal"));
+    type_at_start(&f, visual, "b");
+    wait(visual, 1200);
+    let failed = worker.save_with_unconfirmed_permissions_for_test();
+    assert_eq!(on_disk(&f), "aoriginal");
+    drop(worker);
+    f.reader.update(visual, |r| {
+        r.autosaved(input_id, saves, "aoriginal".into(), failed, None)
+    });
+    // A refresh may clear the status later; the notice stays.
+    f.reader.read_with(visual, |r| assert!(r.save_failed()));
+    visual.run_until_parked();
+    f.reader.read_with(visual, |r| {
+        let notice = r.link_notice().unwrap_or_default();
+        assert!(notice.contains("permissions"), "{notice}");
+        assert!(!r.protecting(), "the recovery write finished");
+    });
+    std::fs::write(&f.file, "original").unwrap();
+    f.reader.update(visual, |r| r.drop_editing());
+    visual.run_until_parked();
+    let mut recovered =
+        FileEditor::open(&f.file, &f._temp.path().join("state/editor-drafts")).unwrap();
+    assert_eq!(recovered.text(), "baoriginal");
+    assert_eq!(recovered.save().unwrap(), Save::Conflict);
+    assert_eq!(on_disk(&f), "original");
+}
+
 /// #4430: a Save asked for during a save that fails is still tried.
 #[gpui::test]
 fn issue4430_save_during_a_failing_autosave_is_tried(cx: &mut TestAppContext) {
