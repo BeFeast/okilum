@@ -4,9 +4,9 @@ use crate::reader_keymap::{
     put, read, save, set_recording, target_args, Document, Keymap, Override, Row,
 };
 use gpui::{
-    div, px, uniform_list, AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowId,
+    div, list, px, AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle,
+    FontWeight, InteractiveElement as _, IntoElement, ListAlignment, ListState, Modifiers,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, WindowId,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -39,6 +39,8 @@ pub struct KeyboardSettings {
     status: Option<String>,
     saving: bool,
     visible: Vec<Row>,
+    list: ListState,
+    list_key: Option<(String, u64)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -87,6 +89,8 @@ impl KeyboardSettings {
             status: None,
             saving: false,
             visible: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, px(200.)),
+            list_key: None,
         }
     }
 
@@ -313,6 +317,7 @@ impl KeyboardSettings {
         let reset = row.clone();
         h_flex()
             .id(("keymap-row", index))
+            .debug_selector(move || format!("keymap-row-{index}"))
             .w_full()
             .min_h(px(76.))
             .gap_3()
@@ -344,10 +349,13 @@ impl KeyboardSettings {
             .child(
                 h_flex()
                     .id(("keymap-keys", index))
+                    .debug_selector(move || format!("keymap-keys-{index}"))
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
                     .gap_1()
-                    .w(px(260.))
-                    .flex_none()
-                    .overflow_x_scroll()
+                    .max_w(px(260.))
+                    .min_w_0()
                     .children(row.keys.iter().enumerate().map(|(key_index, key)| {
                         let entry = Override {
                             context: row.context.clone(),
@@ -358,6 +366,7 @@ impl KeyboardSettings {
                         Button::new(SharedString::from(format!(
                             "keymap-remove-{index}-{key_index}"
                         )))
+                        .debug_selector(move || format!("keymap-remove-{index}-{key_index}"))
                         .small()
                         .ghost()
                         .label(format!("{} ×", key_label(key)))
@@ -373,24 +382,30 @@ impl KeyboardSettings {
                     })),
             )
             .child(
-                Button::new(("keymap-record", index))
-                    .small()
-                    .label("Record")
-                    .debug_selector(move || format!("keymap-record-{index}"))
-                    .disabled(self.saving || self.pending.is_some())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.record(record.clone(), window, cx)
-                    })),
-            )
-            .child(
-                Button::new(("keymap-reset", index))
-                    .small()
-                    .ghost()
-                    .label("Reset")
-                    .disabled(!row.changed || self.saving || self.pending.is_some())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.reset_row(reset.clone(), window, cx)
-                    })),
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .child(
+                        Button::new(("keymap-record", index))
+                            .small()
+                            .label("Record")
+                            .debug_selector(move || format!("keymap-record-{index}"))
+                            .disabled(self.saving || self.pending.is_some())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.record(record.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(("keymap-reset", index))
+                            .debug_selector(move || format!("keymap-reset-{index}"))
+                            .small()
+                            .ghost()
+                            .label("Reset")
+                            .disabled(!row.changed || self.saving || self.pending.is_some())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.reset_row(reset.clone(), window, cx)
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -422,12 +437,18 @@ impl Render for KeyboardSettings {
         }
         let query = self.search.read(cx).value().to_string().to_lowercase();
         let keymap = cx.global::<Keymap>();
+        let generation = keymap.generation;
         self.visible = keymap
             .rows
             .iter()
             .filter(|row| matches_query(row, query.trim()))
             .cloned()
             .collect();
+        let next_key = (query, generation);
+        if self.list_key.as_ref() != Some(&next_key) {
+            self.list_key = Some(next_key);
+            self.list.reset(self.visible.len());
+        }
         let error = keymap.error.clone().or_else(|| self.error.clone());
         let path = keymap.path.clone();
         let can_edit = path.is_some() && !self.saving && self.pending.is_none();
@@ -574,15 +595,184 @@ impl Render for KeyboardSettings {
             .children(pending)
             .child(div().text_sm().child(format!("{} actions / contexts", self.visible.len())))
             .child(
-                uniform_list(
-                    "keymap-action-list",
-                    self.visible.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        range.map(|index| this.row(index, cx)).collect::<Vec<_>>()
-                    }),
+                list(
+                    self.list.clone(),
+                    cx.processor(|this, index, _, cx| this.row(index, cx)),
                 )
                 .w_full()
                 .h(px(460.)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader_keymap::{install_at, Hooks};
+    use gpui::{size, Action as _, ScrollHandle, TestAppContext};
+    use gpui_component::Root;
+    use okilum_shell_kit::{
+        reader_settings::Section,
+        reader_settings_ui::{navigation_sidebar, settings_content_pane, SettingsContentPaneProps},
+        ui_zoom,
+    };
+
+    struct SettingsHost {
+        keyboard: Entity<KeyboardSettings>,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for SettingsHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            settings_content_pane(SettingsContentPaneProps {
+                section_key: Section::Keyboard.key(),
+                navigation: navigation_sidebar(
+                    Section::Keyboard,
+                    None,
+                    window,
+                    Rc::new(|_, _, _| {}),
+                    cx,
+                ),
+                body: self.keyboard.clone().into_any_element(),
+                scroll: self.scroll.clone(),
+                on_key_down: Rc::new(|_, _, _| {}),
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn shortcuts_3942_four_bindings_wrap_without_clipping_at_default_settings_width(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("keymap.json");
+        cx.update(|cx| {
+            okilum_shell_kit::test_support::init(cx);
+            cx.bind_keys([
+                gpui::key_binding("ctrl-)", ui_zoom::Reset, None),
+                gpui::key_binding("ctrl-shift-)", ui_zoom::Reset, None),
+                gpui::key_binding("ctrl-shift-0", ui_zoom::Reset, None),
+                gpui::key_binding("ctrl-shift-f9", ui_zoom::Reset, None),
+            ]);
+            install_at(
+                Some(path),
+                Hooks {
+                    action_label: |name| {
+                        if name == ui_zoom::Reset::name_for_type() {
+                            "Actual UI size".to_owned()
+                        } else {
+                            name.rsplit("::").next().unwrap_or(name).to_owned()
+                        }
+                    },
+                    update_menus: |_| {},
+                },
+                cx,
+            );
+        });
+
+        let mut panel = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let keyboard =
+                cx.new(|cx| KeyboardSettings::new(Rc::new(|_| None), None, |_| {}, window, cx));
+            panel = Some(keyboard.clone());
+            let host = cx.new(|_| SettingsHost {
+                keyboard,
+                scroll: ScrollHandle::new(),
+            });
+            Root::new(host, window, cx)
+        });
+        let panel = panel.expect("KeyboardSettings created");
+
+        // Default Settings window size is 780x640 (reader_settings::window_options).
+        visual.simulate_resize(size(px(780.), px(640.)));
+        panel.update_in(visual, |panel, window, cx| {
+            panel.search.update(cx, |input, cx| {
+                input.set_value("Actual UI size", window, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        let row = visual
+            .debug_bounds("keymap-row-0")
+            .expect("Actual UI size row drawn");
+        let keys = visual
+            .debug_bounds("keymap-keys-0")
+            .expect("Actual UI size keys container drawn");
+        let record = visual
+            .debug_bounds("keymap-record-0")
+            .expect("Record button drawn");
+        let reset = visual
+            .debug_bounds("keymap-reset-0")
+            .expect("Reset button drawn");
+
+        let chips: Vec<_> = [
+            "keymap-remove-0-0",
+            "keymap-remove-0-1",
+            "keymap-remove-0-2",
+            "keymap-remove-0-3",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, selector)| {
+            visual
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("shortcut chip {i} drawn"))
+        })
+        .collect();
+
+        assert!(
+            keys.right() <= record.origin.x,
+            "keys container overlaps Record button: keys={keys:?}, record={record:?}"
+        );
+        assert!(
+            record.right() <= reset.origin.x,
+            "Record overlaps Reset button: record={record:?}, reset={reset:?}"
+        );
+        assert!(
+            reset.right() <= row.right(),
+            "Reset button overflows row: reset={reset:?}, row={row:?}"
+        );
+
+        for (i, chip) in chips.iter().enumerate() {
+            assert!(
+                chip.size.width > px(0.) && chip.size.height > px(0.),
+                "chip {i} must have non-zero size: {chip:?}"
+            );
+            assert!(
+                chip.origin.x >= keys.origin.x && chip.right() <= keys.right(),
+                "chip {i} clips horizontally outside keys container at 780px: chip={chip:?}, keys={keys:?}"
+            );
+            assert!(
+                chip.origin.y >= keys.origin.y && chip.bottom() <= keys.bottom(),
+                "chip {i} overflows keys container vertically: chip={chip:?}, keys={keys:?}"
+            );
+            assert!(
+                chip.origin.y >= row.origin.y && chip.bottom() <= row.bottom(),
+                "chip {i} overflows row vertically: chip={chip:?}, row={row:?}"
+            );
+        }
+
+        for i in 0..chips.len() {
+            for j in (i + 1)..chips.len() {
+                let overlaps_x =
+                    chips[i].origin.x < chips[j].right() && chips[j].origin.x < chips[i].right();
+                let overlaps_y =
+                    chips[i].origin.y < chips[j].bottom() && chips[j].origin.y < chips[i].bottom();
+                assert!(
+                    !(overlaps_x && overlaps_y),
+                    "chips {i} and {j} overlap: {:?} vs {:?}",
+                    chips[i],
+                    chips[j]
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            chips[3].origin.y >= chips[0].bottom(),
+            "4th chip should wrap onto a lower line at 780px: chip0={:?}, chip3={:?}",
+            chips[0],
+            chips[3]
+        );
     }
 }
