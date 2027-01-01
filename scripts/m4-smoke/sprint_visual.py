@@ -39,7 +39,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from lib import parse_diagnostic_tail
+from lib import parse_diagnostic_tail, run_vision_ocr as run_vision_ocr_attempts
 
 # Reserved by okilum-sprint.sh so a missing status file cannot hide a bad build.
 SPRINT_BUILD_FAILED = 65
@@ -287,23 +287,15 @@ def capture_window_screenshot(window_id: int, target_png: Path) -> Tuple[bool, s
     return True, ""
 
 
-def run_vision_ocr(helper: Path, image_path: Path) -> Optional[List[Dict[str, Any]]]:
+def run_vision_ocr(
+    helper: Path, image_path: Path, *, attempts: Optional[List[Dict[str, Any]]] = None
+) -> Optional[List[Dict[str, Any]]]:
     try:
-        result = subprocess.run(
-            [str(helper), "--ocr", str(image_path)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        return run_vision_ocr_attempts(helper, image_path, attempts=attempts)
+    except subprocess.TimeoutExpired:
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
-    if result.returncode != 0:
-        return None
-    try:
-        data = json.loads(result.stdout)
-    except ValueError:
-        return None
-    return data if isinstance(data, list) else None
 
 
 def validate_visual_ocr(ocr_lines: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -478,7 +470,7 @@ def run_visual_check(
     Returns `(exit_code, result_dict)`:
     - `0`: PASS, SKIPPED (screen locked), or TOOL_ERROR (check could not run; install proceeds)
     - `75`: DEFERRED (another Okilum process is running; refuses to steal focus)
-    - `65`: FAILED (build failure: app crash, missing window/first frame, or missing landmarks)
+    - `65`: FAILED (app crash, missing window/first frame, missing landmarks, or unrecovered OCR timeout)
     """
     started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     base_result: Dict[str, Any] = {
@@ -487,6 +479,7 @@ def run_visual_check(
         "started_at": started_at,
         "status": "FAILED",
         "reason": "",
+        "ocr_attempts": [],
     }
 
     helper = ensure_helper(cache_dir=cache_dir, explicit_helper=explicit_helper)
@@ -631,7 +624,20 @@ def run_visual_check(
             retry_path = root / "retry.png"
             while True:
                 ok_cap, cap_err = capture_window_screenshot(window_id, shot_path)
-                ocr_lines = run_vision_ocr(helper, shot_path) if ok_cap else None
+                try:
+                    ocr_lines = (
+                        run_vision_ocr(helper, shot_path, attempts=base_result["ocr_attempts"])
+                        if ok_cap else None
+                    )
+                except subprocess.TimeoutExpired:
+                    base_result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
+                    return _finish_build_failure(
+                        base_result,
+                        "Vision OCR timed out without a usable result for the pre-swap screenshot",
+                        evidence_dir=evidence_dir,
+                        status_file=status_file,
+                        screenshot=shot_path,
+                    )
                 if ocr_lines is not None:
                     last_verdict = validate_visual_ocr(ocr_lines)
                     verdict_shot = shot_path
