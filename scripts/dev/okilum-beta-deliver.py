@@ -10,8 +10,11 @@ few minutes inside the graphical session. One run:
    sha256, and the signed provenance identity;
 2. stops when the managed AppImage (~/.local/share/okilum/Okilum.AppImage)
    already holds that build or a newer one;
-3. if Okilum is open, offers Install or Later without taking keyboard focus.
-   If Okilum closes on its own, installs immediately and leaves it closed;
+3. if Okilum is open and the screen is unlocked, shows a 15-second countdown
+   overlay with «Отменить» without taking keyboard focus. Without a click it
+   installs automatically when the countdown ends; «Отменить» defers for 1 hour.
+   If the screen is locked or Okilum is closed, installs immediately with no
+   prompt window;
 4. downloads and verifies the payload in a private cache. Only Install
    requests SIGTERM via pidfd, which Okilum handles like Quit;
 5. checks the installed build again under the locks (never a downgrade), installs with the updater's own transaction beside the AppImage (install and
@@ -97,6 +100,12 @@ class Settings:
         self.lock_wait = float(env.get('OKILUM_DELIVER_LOCK_SECONDS', '60'))
         self.max_failures = int(env.get('OKILUM_DELIVER_MAX_FAILURES', '2'))
         self.log_bytes = int(env.get('OKILUM_DELIVER_LOG_BYTES', str(1 << 20)))
+        self.countdown_seconds = max(1, int(env.get('OKILUM_DELIVER_COUNTDOWN_SECONDS', '15')))
+        self.defer_seconds = max(1, int(env.get('OKILUM_DELIVER_DEFER_SECONDS', '3600')))
+        self.screen_locked_override = env.get('OKILUM_DELIVER_SCREEN_LOCKED', '').strip().lower()
+        self.lock_check_cmd = env.get('OKILUM_DELIVER_LOCK_CHECK_CMD', '').strip()
+        self.hyprland_signature = env.get('HYPRLAND_INSTANCE_SIGNATURE', '').strip()
+        self.xdg_session_id = env.get('XDG_SESSION_ID', '').strip()
         self.event_cmd = env.get('OKILUM_DELIVER_EVENT_CMD', '').strip()
         self.gpgv = env.get('OKILUM_DELIVER_GPGV', 'gpgv')
 
@@ -444,15 +453,97 @@ def quit_app(proc, lock, image, term_wait, monotonic=time.monotonic):
             close_pidfd(fd)
 
 
+LOCKER_BINARIES = frozenset({'hyprlock', 'swaylock', 'gtklock', 'waylock'})
+
+
+def locker_process_running(proc='/proc'):
+    """True when a known Wayland screen-locker process owned by this user is live."""
+    try:
+        entries = os.listdir(proc)
+    except OSError:
+        return False
+    uid = os.getuid()
+    for name in entries:
+        if not name.isdigit():
+            continue
+        base = Path(proc) / name
+        try:
+            if base.stat().st_uid != uid:
+                continue
+            exe = os.readlink(base / 'exe').split(' (deleted)')[0]
+            if os.path.basename(exe) not in LOCKER_BINARIES:
+                continue
+            state, _ = process_stat(proc, name)
+            if state not in ('Z', 'X'):
+                return True
+        except (OSError, ValueError, IndexError):
+            continue
+    return False
+
+
+def screen_locked(settings, proc='/proc'):
+    """Detect whether the graphical session screen is currently locked.
+
+    Supports explicit test overrides (`OKILUM_DELIVER_SCREEN_LOCKED` or
+    `OKILUM_DELIVER_LOCK_CHECK_CMD`), then checks Hyprland `ext-session-lock`
+    (`hyprctl -j monitors` solitaryBlockedBy LOCK, used by Omarchy Quickshell
+    and hyprlock), systemd-logind `LockedHint`, and known locker processes.
+    Uncertain checks fail safe as unlocked.
+    """
+    if settings.screen_locked_override in ('1', 'true', 'yes'):
+        return True
+    if settings.screen_locked_override in ('0', 'false', 'no'):
+        return False
+    if settings.lock_check_cmd:
+        try:
+            result = subprocess.run(
+                shlex.split(settings.lock_check_cmd),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            return result.returncode == 0
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+    if settings.hyprland_signature:
+        try:
+            result = subprocess.run(
+                ['hyprctl', '-j', 'monitors'],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
+            )
+            if result.returncode == 0:
+                monitors = json.loads(result.stdout)
+                if isinstance(monitors, list) and any(
+                    isinstance(m, dict) and 'LOCK' in (m.get('solitaryBlockedBy') or ())
+                    for m in monitors
+                ):
+                    return True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    if settings.xdg_session_id:
+        try:
+            result = subprocess.run(
+                ['loginctl', 'show-session', settings.xdg_session_id, '-p', 'LockedHint', '--value'],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
+            )
+            if result.returncode == 0 and result.stdout.strip().lower() == 'yes':
+                return True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return locker_process_running(proc)
+
+
 # ------------------------------------------------------------------ prompt
 
-def prompt_spec(build):
+def prompt_spec(build, countdown=15):
+    countdown = max(1, int(countdown))
+    template = 'Установлю через {seconds} с. Okilum сохранит правки, закроется и откроется снова.'
     return {
         'title': f'Новая версия Okilum: {build}',
         'lines': [],
-        'hint': '«Поставить»: Okilum сохранит правки, закроется и откроется снова. '
-                '«Отложить»: поставлю сам, когда Okilum будет закрыт.',
-        'buttons': {'later': 'Отложить', 'install': 'Поставить'},
+        'countdown': countdown,
+        'countdown_template': template,
+        'hint': template.format(seconds=countdown),
+        'buttons': {'later': 'Отменить', 'install': 'Поставить сейчас'},
         'busy': 'Ставлю. Okilum сейчас закроется и откроется снова.',
         'error': 'Не удалось обновить Okilum. Можно попробовать ещё раз.',
         'retry': 'Повторить',
@@ -507,16 +598,35 @@ def prompt_window():
         label(spec['title']).add_css_class('delivery-title')
         for line in spec['lines']:
             label(line)
-        hint = label(spec['hint'])
+        remaining = max(1, int(spec.get('countdown', 15)))
+        countdown_template = spec.get('countdown_template', spec['hint'])
+
+        def countdown_text(seconds):
+            try:
+                return countdown_template.format(seconds=seconds)
+            except (KeyError, ValueError):
+                return spec['hint']
+
+        hint = label(countdown_text(remaining))
         buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
         card.append(buttons)
 
         primary = None
         action = 'install'
         failed = False
+        decided = False
+        timer_id = None
+
+        def stop_countdown():
+            nonlocal timer_id
+            if timer_id is not None:
+                GLib.source_remove(timer_id)
+                timer_id = None
 
         def clicked(_button, choice):
-            nonlocal failed
+            nonlocal failed, decided
+            stop_countdown()
+            decided = True
             failed = False
             buttons.set_visible(False)
             if choice != 'later':
@@ -524,6 +634,16 @@ def prompt_window():
             print(choice, flush=True)
             if choice == 'later':
                 window.close()
+
+        def tick():
+            nonlocal remaining, timer_id
+            remaining -= 1
+            if remaining <= 0:
+                timer_id = None
+                clicked(None, action)
+                return GLib.SOURCE_REMOVE
+            hint.set_text(countdown_text(remaining))
+            return GLib.SOURCE_CONTINUE
 
         for choice, caption in spec['buttons'].items():
             button = Gtk.Button(label=caption)
@@ -536,25 +656,34 @@ def prompt_window():
             buttons.append(button)
 
         def parent_message(fd, _condition):
-            nonlocal failed, action
+            nonlocal failed, action, decided
             if os.read(fd, 1) != b'E':
+                stop_countdown()
                 window.close()
                 return GLib.SOURCE_REMOVE
-            failed, action = True, 'retry'
+            stop_countdown()
+            failed, action, decided = True, 'retry', False
             hint.set_text(spec['error'])
             primary.set_label(spec['retry'])
             buttons.set_visible(True)
             return GLib.SOURCE_CONTINUE
 
         def close_requested(_window):
-            if failed:
+            stop_countdown()
+            if not decided:
                 print('later', flush=True)
             return False
+
+        def on_map(_window):
+            nonlocal timer_id
+            print('shown', flush=True)
+            if timer_id is None and not decided and not failed:
+                timer_id = GLib.timeout_add_seconds(1, tick)
 
         window.connect('close-request', close_requested)
         GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT,
                           GLib.IO_IN | GLib.IO_HUP, parent_message)
-        window.connect('map', lambda _window: print('shown', flush=True))
+        window.connect('map', on_map)
         window.present()
 
     app.connect('activate', activate)
@@ -562,13 +691,13 @@ def prompt_window():
 
 
 @contextlib.contextmanager
-def open_prompt(build, command=None):
+def open_prompt(build, command=None, countdown=15):
     if command is None:
         command = [sys.executable, '-I', str(Path(__file__).resolve()), '--prompt-window']
     child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
         try:
-            child.stdin.write((json.dumps(prompt_spec(build)) + '\n').encode('utf-8'))
+            child.stdin.write((json.dumps(prompt_spec(build, countdown=countdown)) + '\n').encode('utf-8'))
             child.stdin.flush()
         except BrokenPipeError:
             pass
@@ -1182,6 +1311,30 @@ def wait_for_hold(settings, build, until, reopened=''):
     return f'held until {until.astimezone():%d.%m %H:%M}'
 
 
+def deferred_until(settings, build):
+    """Return the active defer deadline for `build`, or None if not deferred or expired."""
+    path = settings.own_state / f'deferred-{build}'
+    try:
+        st = path.stat()
+        first = path.read_text(errors='replace').partition('\n')[0].strip()
+    except OSError:
+        return None
+    until = None
+    if first:
+        with contextlib.suppress(ValueError):
+            parsed = datetime.datetime.fromisoformat(first.replace('Z', '+00:00'))
+            if parsed.tzinfo is not None:
+                until = parsed
+    if until is None:
+        written = datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc)
+        until = written + datetime.timedelta(seconds=settings.defer_seconds)
+    if until > now():
+        return until
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+    return None
+
+
 def deliver(settings, proc='/proc'):
     if not settings.image.is_file():
         return 'no managed Okilum AppImage'
@@ -1216,22 +1369,36 @@ def deliver(settings, proc='/proc'):
             raise
 
     deferred = settings.own_state / f'deferred-{build}'
-    if windows and deferred.exists():
+    if windows and deferred_until(settings, build) is not None:
         return 'deferred while Okilum is open'
     emit_event(settings, 'ready', build)
     if not windows:
         return install_closed('not running')
 
+    if screen_locked(settings, proc=proc):
+        log_line(settings, f'screen is locked; installing build {build} immediately')
+        try:
+            outcome = install_with_consent(settings, release, published, seen, proc, lock)
+        except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
+            log_line(settings, f'build {build} failed: {error}')
+            emit_event(settings, 'failed', build)
+            return 'install failed'
+        if outcome in ('Okilum changed', 'Okilum did not quit', 'Okilum running',
+                       'rolled back', 'unconfirmed', 'gave up on this build'):
+            emit_event(settings, 'failed', build)
+        return outcome
+
     def defer():
-        atomic_write(deferred, f'{build}\n')
-        log_line(settings, f'deferred build {build} until Okilum closes')
+        until = now() + datetime.timedelta(seconds=settings.defer_seconds)
+        atomic_write(deferred, f'{until.isoformat(timespec="seconds")}\n')
+        log_line(settings, f'deferred build {build} for {settings.defer_seconds} s (until {clock(until)})')
         emit_event(settings, 'deferred', build)
         return 'deferred by user'
 
-    # Keep the same overlay open through busy, error and retry states.
+    # Keep the same overlay open through countdown, busy, error and retry states.
     with contextlib.ExitStack() as stack:
         try:
-            child = stack.enter_context(open_prompt(build))
+            child = stack.enter_context(open_prompt(build, countdown=settings.countdown_seconds))
             choice = wait_for_prompt(child, running, on_shown=lambda: emit_event(settings, 'prompt', build))
         except OSError as error:
             log_line(settings, f'build {build} waits: cannot show update prompt ({error})')

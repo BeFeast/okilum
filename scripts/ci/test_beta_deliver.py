@@ -144,6 +144,13 @@ class PromptProtocol(unittest.TestCase):
         self.assertEqual(spec['retry'], 'Повторить')
         self.assertNotRegex(spec['error'].replace('Okilum', ''), r'[a-zA-Z0-9/#`$]')
 
+    def test_prompt_spec_has_15s_countdown_and_cancel_button(self):
+        spec = D.prompt_spec(7760)
+        self.assertEqual(spec['countdown'], 15)
+        self.assertEqual(spec['buttons']['later'], 'Отменить')
+        self.assertIn('15', spec['hint'])
+        self.assertIn('{seconds}', spec['countdown_template'])
+
     def test_child_dies_without_a_response(self):
         with D.open_prompt(7760, [sys.executable, '-c', 'raise SystemExit(1)']) as child:
             self.assertEqual(D.wait_for_prompt(child, lambda: True), 'unavailable')
@@ -393,8 +400,8 @@ class Delivery(unittest.TestCase):
         self.proc.add(51058, '/tmp/x/usr/bin/okilum', lock, str(self.image))
 
     @contextlib.contextmanager
-    def fake_prompt(self, build):
-        self.prompts.append(build)
+    def fake_prompt(self, build, countdown=15):
+        self.prompts.append((build, countdown))
         self.prompt_open = True
         try:
             yield None
@@ -661,24 +668,117 @@ class Delivery(unittest.TestCase):
 
         self.patch('launch', reopen)
         self.assertEqual(self.deliver(), 'installed 7760')
-        self.assertEqual(self.prompts, [7760])
+        self.assertEqual(self.prompts, [(7760, 15)])
         self.assertFalse(self.prompt_open)
         self.assertEqual(len(self.launches), 1)
 
-    def test_later_suppresses_same_build_until_app_closes(self):
+    def test_later_suppresses_same_build_for_one_hour_or_until_app_closes(self):
+        events = self.record_events()
+        self.open_window()
+        self.choice = 'later'
+        before = D.now()
+        self.assertEqual(self.deliver(), 'deferred by user')
+        until = D.deferred_until(self.settings, 7760)
+        self.assertIsNotNone(until)
+        self.assertAlmostEqual((until - before).total_seconds(), 3600, delta=10)
+        self.assertEqual(self.deliver(), 'deferred while Okilum is open')
+        self.assertEqual(events(), ['ready 7760', 'prompt 7760', 'deferred 7760'])
+        self.assertEqual((self.prompts, self.signals, self.launches), ([(7760, 15)], [], []))
+        self.assertEqual(self.image.read_bytes(), self.old)
+        self.proc.exit(51058)
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual((self.prompts, self.signals, self.launches), ([(7760, 15)], [], []))
+        self.assertFalse((self.settings.own_state / 'deferred-7760').exists())
+
+    def test_cancel_defer_expires_after_one_hour_and_reoffers(self):
         events = self.record_events()
         self.open_window()
         self.choice = 'later'
         self.assertEqual(self.deliver(), 'deferred by user')
-        self.assertEqual((self.settings.own_state / 'deferred-7760').read_text(), '7760\n')
         self.assertEqual(self.deliver(), 'deferred while Okilum is open')
-        self.assertEqual(events(), ['ready 7760', 'prompt 7760', 'deferred 7760'])
-        self.assertEqual((self.prompts, self.signals, self.launches), ([7760], [], []))
-        self.assertEqual(self.image.read_bytes(), self.old)
-        self.proc.exit(51058)
+        # Simulate the 1-hour defer deadline expiring.
+        expired = (D.now() - datetime.timedelta(seconds=5)).isoformat(timespec='seconds')
+        (self.settings.own_state / 'deferred-7760').write_text(expired + '\n')
+        self.choice = 'install'
         self.assertEqual(self.deliver(), 'installed 7760')
-        self.assertEqual((self.prompts, self.signals, self.launches), ([7760], [], []))
-        self.assertFalse((self.settings.own_state / 'deferred-7760').exists())
+        self.assertEqual(self.prompts, [(7760, 15), (7760, 15)])
+        self.assertEqual(events(), ['ready 7760', 'prompt 7760', 'deferred 7760',
+                                    'ready 7760', 'prompt 7760', 'installed 7760'])
+
+    def test_countdown_expiry_auto_installs_without_click(self):
+        events = self.record_events()
+        self.open_window()
+        self.choice = 'install'
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(self.prompts, [(7760, 15)])
+        self.assertEqual(self.signals, [[51058]])
+        self.assertEqual(len(self.launches), 1)
+        self.assertEqual(self.image.read_bytes(), self.payload)
+        self.assertEqual(events(), ['ready 7760', 'prompt 7760', 'installed 7760'])
+
+    def test_screen_locked_installs_immediately_without_prompt(self):
+        events = self.record_events()
+        self.open_window()
+        self.settings.screen_locked_override = '1'
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(self.signals, [[51058]])
+        self.assertEqual(len(self.launches), 1)
+        self.assertEqual(self.image.read_bytes(), self.payload)
+        self.assertEqual(events(), ['ready 7760', 'installed 7760'])
+        self.assertIn('screen is locked', self.log())
+
+    def test_screen_locked_install_failure_emits_failed_without_prompt(self):
+        events = self.record_events()
+        self.open_window()
+        self.settings.screen_locked_override = '1'
+        self.publish(7760, self.payload, provenance_sha='b' * 64)
+        self.assertEqual(self.deliver(), 'install failed')
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(self.errors_shown, 0)
+        self.assertEqual(self.image.read_bytes(), self.old)
+        self.assertEqual(events(), ['ready 7760', 'failed 7760'])
+
+    def test_screen_locked_detection_mechanisms(self):
+        # Explicit override
+        self.settings.screen_locked_override = '1'
+        self.assertTrue(D.screen_locked(self.settings, proc=str(self.proc.root)))
+        self.settings.screen_locked_override = '0'
+        self.assertFalse(D.screen_locked(self.settings, proc=str(self.proc.root)))
+        self.settings.screen_locked_override = ''
+
+        # Hook command override
+        self.settings.lock_check_cmd = f'{sys.executable} -c "import sys; sys.exit(0)"'
+        self.assertTrue(D.screen_locked(self.settings, proc=str(self.proc.root)))
+        self.settings.lock_check_cmd = f'{sys.executable} -c "import sys; sys.exit(1)"'
+        self.assertFalse(D.screen_locked(self.settings, proc=str(self.proc.root)))
+        self.settings.lock_check_cmd = ''
+
+        # Hyprland monitors solitaryBlockedBy LOCK
+        self.settings.hyprland_signature = 'test-sig'
+        with patch.object(subprocess, 'run') as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess(
+                ['hyprctl'], 0, json.dumps([{'name': 'eDP-1', 'solitaryBlockedBy': ['LOCK']}]), '')
+            self.assertTrue(D.screen_locked(self.settings, proc=str(self.proc.root)))
+            mock_run.return_value = subprocess.CompletedProcess(
+                ['hyprctl'], 0, json.dumps([{'name': 'eDP-1', 'solitaryBlockedBy': ['WINDOWED']}]), '')
+            self.assertFalse(D.screen_locked(self.settings, proc=str(self.proc.root)))
+        self.settings.hyprland_signature = ''
+
+        # loginctl LockedHint
+        self.settings.xdg_session_id = '3'
+        with patch.object(subprocess, 'run') as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess(['loginctl'], 0, 'yes\n', '')
+            self.assertTrue(D.screen_locked(self.settings, proc=str(self.proc.root)))
+            mock_run.return_value = subprocess.CompletedProcess(['loginctl'], 0, 'no\n', '')
+            self.assertFalse(D.screen_locked(self.settings, proc=str(self.proc.root)))
+        self.settings.xdg_session_id = ''
+
+        # Locker process in /proc
+        self.proc.add(90001, '/usr/bin/hyprlock', '/dev/null', '')
+        self.assertTrue(D.screen_locked(self.settings, proc=str(self.proc.root)))
+        self.proc.state(90001, 'Z')
+        self.assertFalse(D.screen_locked(self.settings, proc=str(self.proc.root)))
 
     def test_later_allows_a_newer_offer(self):
         self.open_window()
@@ -686,7 +786,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.deliver(), 'deferred by user')
         self.publish(7761, self.payload + b'#')
         self.assertEqual(self.deliver(), 'deferred by user')
-        self.assertEqual((self.prompts, self.signals, self.launches), ([7760, 7761], [], []))
+        self.assertEqual((self.prompts, self.signals, self.launches), ([(7760, 15), (7761, 15)], [], []))
 
     def test_app_closes_during_prompt(self):
         self.open_window()
@@ -699,7 +799,7 @@ class Delivery(unittest.TestCase):
 
         self.patch('apply', apply_without_prompt)
         self.assertEqual(self.deliver(), 'installed 7760')
-        self.assertEqual((self.prompts, self.signals, self.launches), ([7760], [], []))
+        self.assertEqual((self.prompts, self.signals, self.launches), ([(7760, 15)], [], []))
 
     def test_unavailable_prompt_leaves_app_running_even_with_old_override(self):
         self.open_window()
@@ -721,12 +821,12 @@ class Delivery(unittest.TestCase):
         with D.single_run(self.settings) as mine:
             self.assertTrue(mine)
             self.assertEqual(self.deliver(), 'deferred by user')
-        self.assertEqual(self.prompts, [7760])
+        self.assertEqual(self.prompts, [(7760, 15)])
 
     def test_prompt_spawn_failure_leaves_app_running(self):
         self.open_window()
 
-        def unavailable(build):
+        def unavailable(build, **_):
             raise FileNotFoundError('prompt command')
 
         self.patch('open_prompt', unavailable)
@@ -793,7 +893,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.deliver(), 'installed 7760')
         self.assertEqual(events(), ['ready 7760', 'prompt 7760', 'failed 7760', 'installed 7760'])
         self.assertEqual(attempts, [True, True])
-        self.assertEqual((self.prompts, self.errors_shown, self.signals), ([7760], 1, [[51058]]))
+        self.assertEqual((self.prompts, self.errors_shown, self.signals), ([(7760, 15)], 1, [[51058]]))
 
     def test_later_after_install_failure_defers_and_reopens_the_old_build(self):
         self.open_window()
@@ -802,10 +902,10 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.deliver(), 'deferred by user')
         self.assertEqual(self.image.read_bytes(), self.old)
         self.assertEqual(self.launches, [(self.old, None)])
-        self.assertEqual((self.settings.own_state / 'deferred-7760').read_text(), '7760\n')
+        self.assertIsNotNone(D.deferred_until(self.settings, 7760))
         self.open_window()
         self.assertEqual(self.deliver(), 'deferred while Okilum is open')
-        self.assertEqual((self.prompts, self.errors_shown), ([7760], 1))
+        self.assertEqual((self.prompts, self.errors_shown), ([(7760, 15)], 1))
 
     def real_quit(self, **kernel):
         D.quit_app = self.patches['quit_app']           # the real one; restore() keeps the original
