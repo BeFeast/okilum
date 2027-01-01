@@ -11,10 +11,9 @@ use super::*;
 use anyhow::Context as _;
 use gpui_component::{input::InputEvent, RopeExt as _, WindowExt as _};
 use okilum_core::daily_notes::{Settings as DailySettings, Today};
-#[allow(unused_imports)]
-pub(super) use okilum_shell_text::reader_daily_notes::{
-    effective_settings, effective_summary, folder_in_vault, load_with_folders, now, save,
-    setup_preview, template_label, typed_folder, Origin, Prefs, Templates, FORMATS,
+pub(super) use okilum_shell_kit::reader_daily_notes::now;
+use okilum_shell_kit::reader_daily_notes::{
+    effective_settings, folder_in_vault, setup_settings, Origin, Prefs, SettingsChange,
 };
 use okilum_shell_text::reader_daily_notes_ui::{self as ui, OtherTemplate, PickTemplate};
 
@@ -43,84 +42,41 @@ impl Reader {
     /// Settings shows the same preference «Today's note» uses; read once per
     /// vault and again after each change.
     pub(super) fn ensure_daily_prefs(&mut self) {
-        if self
-            .daily_notes
-            .as_ref()
-            .is_some_and(|(root, _)| root == &self.vault_root)
-        {
-            return;
+        if !self.daily_notes.is_loaded_for(&self.vault_root) {
+            let _ = self.reload_daily_prefs();
         }
-        let _ = self.reload_daily_prefs();
     }
 
     fn reload_daily_prefs(&mut self) -> Result<Prefs, String> {
-        let folders = self.vault.folders();
-        let loaded = match &self.session_directory {
-            Some(state) => load_with_folders(state, &self.vault_root, folders)
-                .map_err(|error| format!("{error:#}")),
-            None => Err("No preference storage is available.".into()),
-        };
-        self.daily_templates = self
-            .creation_templates()
-            .map(|catalog| {
-                let candidates =
-                    okilum_core::daily_notes::template_candidates(&self.vault_root, &catalog);
-                Templates {
-                    suggested: okilum_core::daily_notes::suggested_template(&candidates),
-                    candidates,
-                }
-            })
-            .unwrap_or_default();
-        self.daily_notes = Some((self.vault_root.clone(), loaded.clone()));
-        loaded
+        let catalog = self.creation_templates();
+        self.daily_notes.reload(
+            self.session_directory.as_deref(),
+            &self.vault_root,
+            self.vault.folders(),
+            catalog,
+        )
     }
 
     fn set_daily_settings(&mut self, settings: DailySettings, cx: &mut Context<Self>) -> bool {
-        let Some(state) = self.session_directory.clone() else {
+        let Some(state) = self.session_directory.as_deref() else {
             return false;
         };
-        self.daily_notes_error = save(&state, &self.vault_root, &settings)
-            .err()
-            .map(|error| format!("Could not save: {error}"));
-        if self.daily_notes_error.is_none() {
-            self.daily_notes = Some((
-                self.vault_root.clone(),
-                Ok(Prefs {
-                    settings,
-                    origin: Origin::Okilum,
-                }),
-            ));
-        }
+        let saved = self.daily_notes.save(state, &self.vault_root, settings);
         cx.notify();
-        self.daily_notes_error.is_none()
+        saved
     }
 
-    /// The settings to change from Settings: those in effect (what the
-    /// dialog would propose while nothing is set up), or the defaults when the
-    /// stored preference cannot be read (choosing again repairs it).
-    fn daily_settings(&mut self) -> DailySettings {
+    fn change_daily_settings(&mut self, change: SettingsChange, cx: &mut Context<Self>) {
         self.ensure_daily_prefs();
-        match &self.daily_notes {
-            Some((_, Ok(prefs))) => effective_settings(prefs, &self.daily_templates),
-            _ => DailySettings::default(),
+        match change.apply(self.daily_notes.settings(&self.vault_root)) {
+            Ok(settings) => {
+                self.set_daily_settings(settings, cx);
+            }
+            Err(error) => {
+                self.daily_notes.error = Some(error);
+                cx.notify();
+            }
         }
-    }
-
-    fn set_daily_format(&mut self, format: &str, cx: &mut Context<Self>) {
-        let mut settings = self.daily_settings();
-        settings.format = format.into();
-        self.set_daily_settings(settings, cx);
-    }
-
-    fn set_daily_template(&mut self, template: Option<String>, cx: &mut Context<Self>) {
-        let mut settings = self.daily_settings();
-        settings.template = template.unwrap_or_default();
-        if let Err(error) = settings.template_parts() {
-            self.daily_notes_error = Some(format!("{error:#}"));
-            cx.notify();
-            return;
-        }
-        self.set_daily_settings(settings, cx);
     }
 
     fn choose_daily_folder(&mut self, cx: &mut Context<Self>) {
@@ -144,13 +100,9 @@ impl Reader {
                     return;
                 }
                 match folder {
-                    Some(folder) => {
-                        let mut settings = this.daily_settings();
-                        settings.folder = folder;
-                        this.set_daily_settings(settings, cx);
-                    }
+                    Some(folder) => this.change_daily_settings(SettingsChange::Folder(folder), cx),
                     None => {
-                        this.daily_notes_error =
+                        this.daily_notes.error =
                             Some("Choose a folder inside this vault, not the vault itself.".into());
                         cx.notify();
                     }
@@ -190,15 +142,19 @@ impl Reader {
                             dialog.error = Some(error);
                             cx.notify();
                         }),
-                        None => this.daily_notes_error = Some(error),
+                        None => this.daily_notes.error = Some(error),
                     }
                     cx.notify();
                     return;
                 };
                 match target {
                     PickFor::Setup => this.set_setup_template(Some(note), cx),
-                    PickFor::Template => this.set_daily_template(Some(note), cx),
-                    PickFor::Entry => this.set_daily_entry(Some(note), cx),
+                    PickFor::Template => {
+                        this.change_daily_settings(SettingsChange::Template(Some(note)), cx)
+                    }
+                    PickFor::Entry => {
+                        this.change_daily_settings(SettingsChange::Entry(Some(note)), cx)
+                    }
                 }
             });
         })
@@ -207,18 +163,15 @@ impl Reader {
 
     fn set_setup_template(&mut self, template: Option<String>, cx: &mut Context<Self>) {
         if let Some(setup) = self.daily_setup.clone() {
-            let check = DailySettings {
-                template: template.clone().unwrap_or_default(),
-                ..Default::default()
-            };
-            let checked = check.template_parts();
+            let checked =
+                SettingsChange::Template(template.clone()).apply(DailySettings::default());
             setup.update(cx, |setup, cx| {
                 match checked {
                     Ok(_) => {
                         setup.template = template;
                         setup.error = None;
                     }
-                    Err(error) => setup.error = Some(format!("{error:#}")),
+                    Err(error) => setup.error = Some(error),
                 }
                 cx.notify();
             });
@@ -289,8 +242,8 @@ impl Reader {
         });
         let opened = folder.clone();
         let vault_name = vault_name::read(&self.vault_root);
-        let template = self.daily_templates.suggested.clone();
-        let candidates = self.daily_templates.candidates.clone();
+        let template = self.daily_notes.templates.suggested.clone();
+        let candidates = self.daily_notes.templates.candidates.clone();
         let root = self.vault_root.clone();
         let setup = cx.new(|cx| {
             let subscription = cx.subscribe_in(
@@ -348,33 +301,11 @@ impl Reader {
             window.close_dialog(cx);
             return;
         }
-        let folder = typed_folder(&input.read(cx).value());
-        let settings = folder.and_then(|folder| {
-            let settings = DailySettings {
-                folder,
-                format: okilum_core::daily_notes::DEFAULT_FORMAT.into(),
-                template,
-                entry: String::new(),
-            };
-            settings
-                .relative_path(now())
-                .and(settings.template_parts())
-                .map_err(|error| format!("{error:#}"))?;
-            Ok(settings)
+        let saved = setup_settings(&input.read(cx).value(), template, now()).and_then(|settings| {
+            self.set_daily_settings(settings, cx)
+                .then_some(())
+                .ok_or_else(|| self.daily_notes.save_error())
         });
-        let saved = match settings {
-            Ok(settings) => {
-                if self.set_daily_settings(settings, cx) {
-                    Ok(())
-                } else {
-                    Err(self
-                        .daily_notes_error
-                        .clone()
-                        .unwrap_or_else(|| "No preference storage is available.".into()))
-                }
-            }
-            Err(error) => Err(error),
-        };
         if let Err(error) = saved {
             setup.update(cx, |setup, cx| {
                 setup.error = Some(error);
@@ -462,7 +393,7 @@ impl Reader {
             self.begin_daily_setup(window, cx);
             return;
         }
-        let settings = effective_settings(&prefs, &self.daily_templates);
+        let settings = effective_settings(&prefs, &self.daily_notes.templates);
         let root = self.vault_root.clone();
         let result = (|| -> anyhow::Result<Today> {
             let state = self
@@ -710,17 +641,6 @@ impl Reader {
         }
         cx.notify();
     }
-
-    fn set_daily_entry(&mut self, entry: Option<String>, cx: &mut Context<Self>) {
-        let mut settings = self.daily_settings();
-        settings.entry = entry.unwrap_or_default();
-        if let Err(error) = settings.entry_parts() {
-            self.daily_notes_error = Some(format!("{error:#}"));
-            cx.notify();
-            return;
-        }
-        self.set_daily_settings(settings, cx);
-    }
 }
 
 /// A waiting draft of today's note: Restore it, or start fresh and keep it
@@ -813,13 +733,8 @@ fn setup_dialog(
 pub(super) fn controls(reader: &Entity<Reader>, cx: &App) -> AnyElement {
     let state = reader.read(cx);
     let storage = state.session_directory.is_some();
-    let (prefs, load_error) = match &state.daily_notes {
-        Some((root, Ok(prefs))) if root == &state.vault_root => (Some(prefs.clone()), None),
-        Some((root, Err(error))) if root == &state.vault_root => (None, Some(error.clone())),
-        _ => (None, None),
-    };
-    let templates = state.daily_templates.clone();
-    let error = load_error.or_else(|| state.daily_notes_error.clone());
+    let (prefs, error) = state.daily_notes.for_controls(&state.vault_root);
+    let templates = state.daily_notes.templates.clone();
     let (folder_reader, format_reader) = (reader.clone(), reader.clone());
     let pick_reader = reader.downgrade();
     let other_reader = reader.downgrade();
@@ -835,10 +750,14 @@ pub(super) fn controls(reader: &Entity<Reader>, cx: &App) -> AnyElement {
                 folder_reader.update(cx, |reader, cx| reader.choose_daily_folder(cx))
             }),
             on_set_format: Rc::new(move |format, cx| {
-                format_reader.update(cx, |reader, cx| reader.set_daily_format(format, cx))
+                format_reader.update(cx, |reader, cx| {
+                    reader.change_daily_settings(SettingsChange::Format(format.into()), cx)
+                })
             }),
             on_pick_template: Rc::new(move |template, _, cx| {
-                let _ = pick_reader.update(cx, |this, cx| this.set_daily_template(template, cx));
+                let _ = pick_reader.update(cx, |this, cx| {
+                    this.change_daily_settings(SettingsChange::Template(template), cx)
+                });
             }),
             on_other_template: Rc::new(move |_, cx| {
                 let _ = other_reader.update(cx, |this, cx| {
@@ -846,7 +765,9 @@ pub(super) fn controls(reader: &Entity<Reader>, cx: &App) -> AnyElement {
                 });
             }),
             on_pick_entry: Rc::new(move |entry, _, cx| {
-                let _ = entry_reader.update(cx, |this, cx| this.set_daily_entry(entry, cx));
+                let _ = entry_reader.update(cx, |this, cx| {
+                    this.change_daily_settings(SettingsChange::Entry(entry), cx)
+                });
             }),
             on_other_entry: Rc::new(move |_, cx| {
                 let _ = other_entry_reader.update(cx, |this, cx| {

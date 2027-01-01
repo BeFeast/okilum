@@ -32,7 +32,7 @@ pub mod reader_batch_ui;
 pub mod reader_code;
 pub mod reader_code_language;
 pub mod reader_context_menu_core;
-pub mod reader_daily_notes;
+pub use okilum_shell_kit::reader_daily_notes;
 pub mod reader_daily_notes_ui;
 pub mod reader_document;
 pub mod reader_document_decorations_ui;
