@@ -19,6 +19,8 @@ pub mod update_notice;
 pub mod diagnostic_trace;
 // The "Items needing attention" dialog for unreadable notes and warnings.
 pub mod diagnostic_attention;
+// AppImage lifecycle and platform uninstall orchestration.
+pub mod app_footprint;
 // #974, #3307: pure uninstall purge and unsaved-draft settlement engine.
 pub mod app_footprint_purge;
 // #1528, #3474: untitled draft storage, link-rewriting save, retype, archive, and discard core.

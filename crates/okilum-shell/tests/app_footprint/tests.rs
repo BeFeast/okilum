@@ -973,7 +973,7 @@ const BASE_DIRECTORY_SITES: &[(&str, usize)] = &[
     // the drafts export, the macOS home, and the places removed after the
     // purge that exports must avoid (macOS Library, Velopack's install
     // folder; all in the inventory).
-    ("crates/okilum-shell/src/app_footprint.rs", 10),
+    ("crates/okilum-shell-platform/src/app_footprint.rs", 10),
     // Windows crash dumps and the Velopack log folder.
     ("crates/okilum-shell-platform/src/windows_uninstall.rs", 1),
     // The macOS terminal command is removed separately as an owned file.

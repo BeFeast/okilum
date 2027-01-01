@@ -6533,6 +6533,7 @@ dependencies = [
  "okilum-shell-editor",
  "okilum-shell-feedback",
  "okilum-shell-kit",
+ "okilum-sync-controller",
  "okilum-t3",
  "okilum-text-platform",
  "okilum-write-authority",
