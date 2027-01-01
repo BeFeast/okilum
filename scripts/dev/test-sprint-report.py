@@ -1146,7 +1146,7 @@ exit {result}
         first = script.index('prepare_replacement() {\n    local other_rc closed remaining\n    snapshot_sync_helper\n')
         self.assertLess(first, close)
         swap = script.index('swap_sprint_bundle\nprintf')
-        restart = script.index('fi\n# Only now: rollback is disarmed.')
+        restart = script.index('# Only now: rollback is disarmed.')
         self.assertEqual(script.count('restart_old_sync_helper "$old_sync_helper"'), 1)
         self.assertLess(restart, script.index('restart_old_sync_helper "$old_sync_helper"'))
         confirm = script.index('confirm_sprint_launch\n    set_stage startup-check')
