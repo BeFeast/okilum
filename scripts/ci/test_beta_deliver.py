@@ -161,6 +161,36 @@ class PromptProtocol(unittest.TestCase):
             self.assertEqual(D.wait_for_prompt(child, lambda: next(checks), interval=0.01), 'closed')
         self.assertIsNotNone(child.poll())
 
+    def test_show_timeout_returns_timeout_show_and_kills_silent_child(self):
+        with D.open_prompt(7760, [sys.executable, '-c', 'import time; time.sleep(30)']) as child:
+            self.assertEqual(
+                D.wait_for_prompt(child, lambda: True, interval=0.02, show_timeout=0.1, total_timeout=5.0),
+                'timeout-show',
+            )
+        self.assertIsNotNone(child.poll())
+
+    def test_total_timeout_returns_timeout_response_for_hung_child_after_shown(self):
+        shown = []
+        cmd = [sys.executable, '-c', 'import sys, time; sys.stdin.readline(); print("shown", flush=True); time.sleep(30)']
+        with D.open_prompt(7760, cmd) as child:
+            self.assertEqual(
+                D.wait_for_prompt(child, lambda: True, interval=0.02,
+                                  on_shown=lambda: shown.append(True),
+                                  show_timeout=2.0, total_timeout=0.15),
+                'timeout-response',
+            )
+            self.assertEqual(shown, [True])
+        self.assertIsNotNone(child.poll())
+
+    def test_error_prompt_timeout_returns_timeout_response(self):
+        cmd = [sys.executable, '-c',
+               'import sys, time; sys.stdin.buffer.readline(); print("install", flush=True); '
+               'sys.stdin.buffer.read(1); time.sleep(30)']
+        with D.open_prompt(7760, cmd) as child:
+            self.assertEqual(D.wait_for_prompt(child, lambda: True), 'install')
+            self.assertEqual(D.show_prompt_error(child, timeout=0.15), 'timeout-response')
+        self.assertIsNotNone(child.poll())
+
 
 class FakeProc:
     """A /proc with Okilum windows: exe link, lock fd, stat and environ."""
@@ -408,14 +438,14 @@ class Delivery(unittest.TestCase):
         finally:
             self.prompt_open = False
 
-    def fake_response(self, child, running, on_shown=None):
+    def fake_response(self, child, running, on_shown=None, **_):
         if on_shown:
             on_shown()
         if self.on_wait:
             self.on_wait()
         return self.choice if running() else 'closed'
 
-    def fake_error_response(self, child):
+    def fake_error_response(self, child, **_):
         self.assertTrue(self.prompt_open)
         self.errors_shown += 1
         return self.error_choices.pop(0) if self.error_choices else 'unavailable'
@@ -801,12 +831,15 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.deliver(), 'installed 7760')
         self.assertEqual((self.prompts, self.signals, self.launches), ([(7760, 15)], [], []))
 
-    def test_unavailable_prompt_leaves_app_running_even_with_old_override(self):
+    def test_unavailable_prompt_logs_reason_and_auto_installs(self):
+        events = self.record_events()
         self.open_window()
         self.choice = 'unavailable'
-        with patch.dict(os.environ, {'OKILUM_DELIVER_ASSUME_USER_ABSENT': '1'}):
-            self.assertEqual(self.deliver(), 'prompt unavailable')
-        self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [], []))
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual((self.image.read_bytes(), self.signals, len(self.launches)),
+                         (self.payload, [[51058]], 1))
+        self.assertIn('prompt unavailable; installing build 7760 immediately', self.log())
+        self.assertEqual(events(), ['ready 7760', 'prompt 7760', 'installed 7760'])
         self.assertFalse(self.prompt_open)
 
     def test_prompt_holds_the_run_lock(self):
@@ -823,15 +856,97 @@ class Delivery(unittest.TestCase):
             self.assertEqual(self.deliver(), 'deferred by user')
         self.assertEqual(self.prompts, [(7760, 15)])
 
-    def test_prompt_spawn_failure_leaves_app_running(self):
+    def test_prompt_spawn_failure_logs_reason_and_auto_installs(self):
+        events = self.record_events()
         self.open_window()
 
         def unavailable(build, **_):
             raise FileNotFoundError('prompt command')
 
         self.patch('open_prompt', unavailable)
-        self.assertEqual(self.deliver(), 'prompt unavailable')
-        self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [], []))
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual((self.image.read_bytes(), self.signals, len(self.launches)),
+                         (self.payload, [[51058]], 1))
+        self.assertIn('prompt failed to start (prompt command); installing build 7760 immediately', self.log())
+        self.assertEqual(events(), ['ready 7760', 'installed 7760'])
+
+    def test_crashed_prompt_logs_exit_code_and_stderr_and_auto_installs(self):
+        events = self.record_events()
+        self.open_window()
+        real_open = self.patches['open_prompt']
+        real_wait = self.patches['wait_for_prompt']
+        crash_cmd = [sys.executable, '-c', 'import sys; sys.stderr.write("cannot open wayland display\\n"); sys.exit(1)']
+        self.patch('open_prompt', lambda build, countdown=15: real_open(build, command=crash_cmd, countdown=countdown))
+        self.patch('wait_for_prompt', real_wait)
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(self.image.read_bytes(), self.payload)
+        self.assertIn('exit 1', self.log())
+        self.assertIn('cannot open wayland display', self.log())
+        self.assertEqual(events(), ['ready 7760', 'installed 7760'])
+
+    def test_hung_prompt_before_shown_times_out_kills_child_logs_and_installs(self):
+        self.open_window()
+        self.settings.prompt_show_timeout = 0.15
+        real_open = self.patches['open_prompt']
+        real_wait = self.patches['wait_for_prompt']
+        children = []
+        hang_cmd = [sys.executable, '-c', 'import time; time.sleep(30)']
+
+        @contextlib.contextmanager
+        def open_hung(build, countdown=15):
+            with real_open(build, command=hang_cmd, countdown=countdown) as child:
+                children.append(child)
+                yield child
+
+        self.patch('open_prompt', open_hung)
+        self.patch('wait_for_prompt', real_wait)
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(self.image.read_bytes(), self.payload)
+        self.assertIsNotNone(children[0].poll())
+        self.assertIn('prompt did not show within', self.log())
+
+    def test_hung_prompt_after_shown_times_out_kills_child_logs_and_installs(self):
+        self.open_window()
+        self.settings.countdown_seconds = 0.1
+        self.settings.prompt_margin_seconds = 0.1
+        self.settings.prompt_show_timeout = 2.0
+        real_open = self.patches['open_prompt']
+        real_wait = self.patches['wait_for_prompt']
+        children = []
+        hang_cmd = [sys.executable, '-c', 'import sys, time; sys.stdin.readline(); print("shown", flush=True); time.sleep(30)']
+
+        @contextlib.contextmanager
+        def open_hung(build, countdown=15):
+            with real_open(build, command=hang_cmd, countdown=countdown) as child:
+                children.append(child)
+                yield child
+
+        self.patch('open_prompt', open_hung)
+        self.patch('wait_for_prompt', real_wait)
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(self.image.read_bytes(), self.payload)
+        self.assertIsNotNone(children[0].poll())
+        self.assertIn('prompt hung after countdown', self.log())
+
+    def test_corrupted_far_future_defer_timestamp_is_capped_by_mtime(self):
+        self.settings.own_state.mkdir(parents=True, exist_ok=True)
+        path = self.settings.own_state / 'deferred-7760'
+        path.write_text('2099-01-01T00:00:00+00:00\n')
+        until = D.deferred_until(self.settings, 7760)
+        self.assertIsNotNone(until)
+        self.assertAlmostEqual((until - D.now()).total_seconds(), 3600, delta=15)
+        old_mtime = time.time() - 7200
+        os.utime(path, (old_mtime, old_mtime))
+        self.assertIsNone(D.deferred_until(self.settings, 7760))
+        self.assertFalse(path.exists())
+
+    def test_error_prompt_timeout_logs_and_exits_cleanly(self):
+        self.open_window()
+        self.publish(7760, self.payload, provenance_sha='b' * 64)
+        self.error_choices = ['timeout-response']
+        self.assertEqual(self.deliver(), 'install failed')
+        self.assertIn('error prompt timed out', self.log())
+        self.assertFalse(self.prompt_open)
 
     def test_install_without_owner_marker_records_the_build(self):
         # #3248: muninn's managed AppImage had no .appimage-owner (its launch never

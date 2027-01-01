@@ -1,13 +1,13 @@
-# Installs the newest Okilum Linux beta when Okilum is closed or the user accepts.
+# Installs the newest Okilum Linux beta after a 15 s countdown (or immediately when closed/locked).
 # Started by okilum-beta-deliver.timer; docs: scripts/dev/README.md.
 [Unit]
-Description=Okilum: install the newest Linux beta with consent to quit
+Description=Okilum: install the newest Linux beta with 15s countdown and lock bypass
 After=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I %h/.local/bin/okilum-beta-deliver
-# The prompt can stay open until the user responds or Okilum quits.
+# Parent-side prompt deadlines bound each run; systemd does not cut off a download/install.
 TimeoutStartSec=infinity
 Nice=10
