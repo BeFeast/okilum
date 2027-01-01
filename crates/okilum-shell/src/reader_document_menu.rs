@@ -5,6 +5,8 @@ use super::*;
 #[path = "reader_document_menu/fixture.rs"]
 pub mod fixture;
 use crate::platform::labels::Os;
+use gpui_component::menu::PopupMenuItem;
+use okilum_shell_kit::reader_document_menu::{NoteMenuItem, NoteMenuState, NoteToolbar};
 use okilum_shell_text::reader_empty_vault_ui::{
     document_more_button, file_surface, header_icon_button, note_surface, pinned_surface,
 };
@@ -181,18 +183,8 @@ impl Reader {
         if self.pane.file_preview.is_some() {
             return self.render_file_header(window, cx);
         }
-        use gpui_component::menu::PopupMenuItem;
-        let is_file = self.pane.file_preview.is_some();
-        let file_editable = self
-            .pane
-            .file_preview
-            .as_ref()
-            .is_some_and(|p| reader_delimited::editable(&p.rel))
-            && self.code_file_editable(cx);
-        #[cfg(any(unix, windows))]
         let editing = self.pane.editing.is_some();
-        #[cfg(any(unix, windows))]
-        let reader = cx.entity().downgrade();
+        let allow_find = !self.pane.outside_link;
         let available = if self.body_bounds.size.width > px(0.) {
             self.body_bounds.size.width.as_f32()
         } else {
@@ -220,77 +212,29 @@ impl Reader {
                     .map(|part| toolbar_text_width(part, FontWeight::NORMAL, window) + 24.)
                     .sum::<f32>()
             });
-        let compact_parent = if parent_width > 0. { 32. } else { 0. };
         let archive_action = self.archive_successor_action(cx);
         let archive_action_width = archive_action.as_ref().map_or(0., |action| {
             toolbar_text_width(&action.label, FontWeight::MEDIUM, window) + 28.
         });
         let fixed_width = 208. + if dirty { 32. } else { 0. } + archive_action_width;
-        let mut spare = document_width - fixed_width - title_width - compact_parent;
-        // Reveal also lives in Document actions. Let it yield its toolbar slot
-        // before the title, while Maximize remains directly available (#1909).
-        let show_reveal = spare >= 32.;
-        if show_reveal {
-            spare -= 32.;
-        }
-        // One toggle to the other editor mode (#992).
-        let show_presentation = !is_file && self.pane.editing.is_some() && spare >= 32.;
-        if show_presentation {
-            spare -= 32.;
-        }
-        let show_save = dirty && spare >= 32.;
-        if show_save {
-            spare -= 32.;
-        }
-        let allow_find = is_file || !self.pane.outside_link;
-        let show_find = allow_find && spare >= 32.;
-        if show_find {
-            spare -= 32.;
-        }
-        // Normal or full note width, wherever the page is text.
-        let width_applies = self
-            .pane
-            .file_preview
-            .as_ref()
-            .is_none_or(|p| p.code.is_some() || p.text.is_some());
-        let show_width = width_applies && spare >= 32.;
-        if show_width {
-            spare -= 32.;
-        }
-        // What the page shows now; Find from Live Preview shows Source until it
-        // closes, and the mode toggle offers Live Preview meanwhile.
-        #[cfg(any(unix, windows))]
         let live = self.live_preview_shown();
-        #[cfg(any(unix, windows))]
-        let labels_width = [if editing { "Read" } else { "Edit" }]
-            .into_iter()
-            .chain(show_presentation.then_some(if live { "Source" } else { "Live Preview" }))
-            .map(|label| toolbar_text_width(label, FontWeight::MEDIUM, window) + 12.)
-            .sum::<f32>();
-        #[cfg(any(unix, windows))]
-        let labels = reader_ui_state::toolbar_labels(cx) && spare >= labels_width;
-        #[cfg(any(unix, windows))]
-        if labels {
-            spare -= labels_width;
-        }
-        // «Open in <Editor>» (#1400) yields first; Document actions keep
-        // every editor under «Open in ▸». Its label needs room of its own.
-        let mut open_in_labelled = false;
-        let show_open_in = match open_in::toolbar_widths(cx, window) {
-            Some((wide, narrow)) if spare >= narrow + 4. => {
-                spare -= narrow + 4.;
-                #[cfg(any(unix, windows))]
-                if labels && spare >= wide - narrow {
-                    spare -= wide - narrow;
-                    open_in_labelled = true;
-                }
-                #[cfg(not(any(unix, windows)))]
-                let _ = wide;
-                true
-            }
-            _ => false,
-        };
-        let collapse_parents = parent_width > compact_parent + spare.max(0.);
+        let toolbar = NoteToolbar::layout(
+            document_width - fixed_width - title_width,
+            parent_width,
+            editing,
+            dirty,
+            allow_find,
+            |presentation| {
+                reader_ui_state::toolbar_labels(cx).then(|| {
+                    [if editing { "Read" } else { "Edit" }]
+                        .into_iter()
+                        .chain(presentation.then_some(if live { "Source" } else { "Live Preview" }))
+                        .map(|label| toolbar_text_width(label, FontWeight::MEDIUM, window) + 12.)
+                        .sum()
+                })
+            },
+            || open_in::toolbar_widths(cx, window),
+        );
         let root = self.vault_root.clone();
         let rel = self.selected_file().to_owned();
         let mut row = h_flex()
@@ -321,7 +265,7 @@ impl Reader {
                 cx.listener(|this, _, window, cx| this.history_move(1, window, cx)),
                 cx,
             ))
-            .when(show_reveal, |row| {
+            .when(toolbar.reveal, |row| {
                 row.child(header_icon_button(
                     "reader-reveal-current",
                     Icon::default().path(brand::READER_FOCUS_ICON),
@@ -332,7 +276,7 @@ impl Reader {
                     cx,
                 ))
             })
-            .child(self.render_breadcrumbs(collapse_parents, cx));
+            .child(self.render_breadcrumbs(toolbar.collapse_parents, cx));
         if rel.is_empty() {
             return row;
         }
@@ -350,13 +294,7 @@ impl Reader {
             );
         }
         #[cfg(any(unix, windows))]
-        if !self.read_only
-            && (if is_file {
-                file_editable
-            } else {
-                !self.pane.outside_link
-            })
-        {
+        if !self.read_only && !self.pane.outside_link {
             // Only the action that leaves the current mode is offered (#992):
             // Reader shows Edit (pencil, #871), the editor shows Read.
             let (id, label, icon): (&'static str, &'static str, Icon) = if editing {
@@ -368,14 +306,14 @@ impl Reader {
                     Icon::default().path("icons/pencil.svg"),
                 )
             };
-            row = row.child(self.render_note_mode_button(id, label, icon, labels, cx));
+            row = row.child(self.render_note_mode_button(id, label, icon, toolbar.labels, cx));
             if editing {
-                if show_presentation && !is_file {
-                    row = row.child(self.render_live_preview_control(labels, cx));
+                if toolbar.presentation {
+                    row = row.child(self.render_live_preview_control(toolbar.labels, cx));
                 }
                 if dirty {
                     row = row.child(self.render_save_status(cx));
-                    if show_save {
+                    if toolbar.save {
                         let is_draft = self.current_draft().is_some();
                         row = row.child(header_icon_button(
                             "source-save",
@@ -400,7 +338,7 @@ impl Reader {
                 }
             }
         }
-        if (!is_file || editing) && show_find {
+        if toolbar.find {
             row = row.child(header_icon_button(
                 "note-find",
                 Icon::default().path("icons/text-search.svg"),
@@ -411,7 +349,7 @@ impl Reader {
                 cx,
             ));
         }
-        if show_width {
+        if toolbar.width {
             let full = reader_ui_state::full_note_width(cx);
             let icon = if full {
                 brand::NOTE_WIDTH_NORMAL_ICON
@@ -428,11 +366,11 @@ impl Reader {
                 cx,
             ));
         }
-        if show_open_in {
+        if toolbar.open_in {
             row = row.children(open_in::toolbar_button(
                 root.clone(),
                 rel.clone(),
-                open_in_labelled,
+                toolbar.open_in_labelled,
                 cx,
             ));
         }
@@ -456,210 +394,145 @@ impl Reader {
                 cx,
             ),
         ));
-        let width_label = (width_applies && !show_width).then(|| note_width_label(cx));
-        let read_only = self.read_only;
-        let pin_reader = cx.entity().downgrade();
-        let can_check = self.can_check_note();
-        let draft_file = self
+        let width_label = note_width_label(cx);
+        let reader = cx.entity().downgrade();
+        let draft = self
             .current_draft()
             .and_then(|folder| reader_untitled::document(&folder));
+        let items = NoteMenuState {
+            writable: cfg!(any(unix, windows)) && !self.read_only,
+            editing,
+            dirty,
+            live,
+            allow_find,
+            can_check: self.can_check_note(),
+            draft: draft.is_some(),
+        }
+        .items(&toolbar);
         row.child(document_more_button(
-            move |mut menu: gpui_component::menu::PopupMenu,
-                  window: &mut Window,
-                  cx: &mut Context<gpui_component::menu::PopupMenu>| {
-                menu = menu
+            move |menu, window, cx| {
+                let menu = menu
                     .scrollable(true)
-                    .max_h((window.viewport_size().height - px(80.)).max(px(40.)))
-                    .menu_with_icon(
-                        "Reveal in sidebar",
-                        Icon::default().path(brand::READER_FOCUS_ICON),
-                        Box::new(FocusCurrentFolder),
-                    )
-                    .separator();
-                // The ⋯ menu holds what the toolbar does not show right now (#992).
-                if let Some(label) = width_label {
-                    menu = menu.menu(label, Box::new(ToggleNoteWidth));
-                }
-                // Linux and Windows have no menu bar: View zoom lives here
-                // too, with its shortcuts (#1652).
-                if width_applies {
-                    menu = menu
-                        .menu("Zoom In", Box::new(reader_text_zoom::ZoomIn))
-                        .menu("Zoom Out", Box::new(reader_text_zoom::ZoomOut))
-                        .menu("Actual Size", Box::new(reader_text_zoom::Reset))
-                        .separator();
-                }
-                // Linux and Windows have no menu bar, so interface zoom lives
-                // here as well as in the View menu (#2848).
-                menu = menu
-                    .menu("Zoom In UI", Box::new(ui_zoom::ZoomIn))
-                    .menu("Zoom Out UI", Box::new(ui_zoom::ZoomOut))
-                    .menu("Actual UI Size", Box::new(ui_zoom::Reset))
-                    .separator();
-                if allow_find && (!is_file || editing) && !show_find {
-                    menu = menu.menu_with_icon(
-                        "Find in note",
-                        Icon::default().path("icons/text-search.svg"),
-                        Box::new(FindInNote),
-                    );
-                }
-                if !is_file {
-                    #[cfg(any(unix, windows))]
-                    if !read_only {
-                        if editing && dirty && !show_save {
-                            menu = menu.menu("Save", Box::new(SaveSource));
+                    .max_h((window.viewport_size().height - px(80.)).max(px(40.)));
+                let file_item = |label, action| {
+                    let (root, rel) = (root.clone(), rel.clone());
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        reader_files::run(action, &root, &rel, window, cx);
+                    })
+                };
+                items.iter().fold(menu, |menu, item| {
+                    use NoteMenuItem::*;
+                    match item {
+                        RevealInSidebar => menu.menu_with_icon(
+                            "Reveal in sidebar",
+                            Icon::default().path(brand::READER_FOCUS_ICON),
+                            Box::new(FocusCurrentFolder),
+                        ),
+                        Separator => menu.separator(),
+                        ToggleWidth => menu.menu(width_label, Box::new(ToggleNoteWidth)),
+                        ZoomIn => menu.menu("Zoom In", Box::new(reader_text_zoom::ZoomIn)),
+                        ZoomOut => menu.menu("Zoom Out", Box::new(reader_text_zoom::ZoomOut)),
+                        ResetZoom => menu.menu("Actual Size", Box::new(reader_text_zoom::Reset)),
+                        ZoomInUi => menu.menu("Zoom In UI", Box::new(ui_zoom::ZoomIn)),
+                        ZoomOutUi => menu.menu("Zoom Out UI", Box::new(ui_zoom::ZoomOut)),
+                        ResetZoomUi => menu.menu("Actual UI Size", Box::new(ui_zoom::Reset)),
+                        Find => menu.menu_with_icon(
+                            "Find in note",
+                            Icon::default().path("icons/text-search.svg"),
+                            Box::new(FindInNote),
+                        ),
+                        Save => menu.menu("Save", Box::new(SaveSource)),
+                        LivePreview => menu.menu("Live Preview", Box::new(OpenLivePreview)),
+                        FocusMode => menu.menu_with_check(
+                            "Focus mode",
+                            reader_ui_state::focus_mode(cx),
+                            Box::new(ToggleFocusMode),
+                        ),
+                        TypewriterMode => menu.menu_with_check(
+                            "Typewriter mode",
+                            reader_ui_state::typewriter_mode(cx),
+                            Box::new(ToggleTypewriterMode),
+                        ),
+                        Source => menu.item(note_menu_click(
+                            PopupMenuItem::new("Source"),
+                            &reader,
+                            |this, window, cx| this.set_live_preview(false, window, cx),
+                        )),
+                        Rename => menu.item(note_menu_click(
+                            PopupMenuItem::new("Rename").action(Box::new(RenameNote)),
+                            &reader,
+                            Reader::rename_note_title,
+                        )),
+                        MoveToFolder => {
+                            menu.menu("Move to…", Box::new(reader_move_picker::MoveToFolder))
                         }
-                        // Shows ⌘⇧E / Ctrl+Shift+E and works from Reader too (#916).
-                        if !editing || (!live && !show_presentation) {
-                            menu = menu.menu("Live Preview", Box::new(OpenLivePreview));
-                        }
-                        // #1643: here too, for Linux and Windows,
-                        // which have no menu bar.
-                        if editing {
-                            menu = menu
-                                .menu_with_check(
-                                    "Focus mode",
-                                    reader_ui_state::focus_mode(cx),
-                                    Box::new(ToggleFocusMode),
-                                )
-                                .menu_with_check(
-                                    "Typewriter mode",
-                                    reader_ui_state::typewriter_mode(cx),
-                                    Box::new(ToggleTypewriterMode),
-                                );
-                        }
-                        if editing && live && !show_presentation {
-                            let reader = reader.clone();
-                            menu = menu.item(PopupMenuItem::new("Source").on_click(
-                                move |_, window, cx| {
-                                    let _ = reader.update(cx, |this, cx| {
-                                        this.set_live_preview(false, window, cx);
-                                    });
-                                },
-                            ));
-                        }
-                        menu = menu
-                            .item(
-                                PopupMenuItem::new("Rename")
-                                    .action(Box::new(RenameNote))
-                                    .on_click({
-                                        let reader = reader.clone();
-                                        move |_, window, cx| {
-                                            let _ = reader.update(cx, |this, cx| {
-                                                this.rename_note_title(window, cx)
-                                            });
-                                        }
-                                    }),
-                            )
-                            .menu("Move to…", Box::new(reader_move_picker::MoveToFolder))
-                            .menu("Note history", Box::new(NoteSourceHistory));
-                        if can_check {
-                            let reader = reader.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(okilum_shell_text::note_check::LABEL).on_click(
-                                    move |_, window, cx| {
-                                        let _ = reader
-                                            .update(cx, |this, cx| this.check_note(window, cx));
-                                    },
-                                ),
-                            );
-                        }
-                        menu = menu.separator();
-                    }
-                    for (label, action) in [
-                        (Os::CURRENT.reveal(), reader_files::FileAction::Reveal),
-                        (
+                        History => menu.menu("Note history", Box::new(NoteSourceHistory)),
+                        Check => menu.item(note_menu_click(
+                            PopupMenuItem::new(okilum_shell_text::note_check::LABEL),
+                            &reader,
+                            Reader::check_note,
+                        )),
+                        RevealFile => menu.item(file_item(
+                            Os::CURRENT.reveal(),
+                            reader_files::FileAction::Reveal,
+                        )),
+                        Terminal => menu.item(file_item(
                             reader_files::TERMINAL_LABEL,
                             reader_files::FileAction::Terminal,
-                        ),
-                        ("Copy path", reader_files::FileAction::Absolute),
-                    ] {
-                        let root = root.clone();
-                        let rel = rel.clone();
-                        menu =
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                reader_files::run(action, &root, &rel, window, cx)
-                            }));
-                    }
-                    // #1439: a single-file view copies the file's own link.
-                    let link_reader = reader.clone();
-                    menu = menu.item(PopupMenuItem::new("Copy Okilum link").on_click(
-                        move |_, window, cx| {
-                            let _ = link_reader
-                                .update(cx, |this, cx| this.copy_document_link(window, cx));
+                        )),
+                        CopyPath => {
+                            menu.item(file_item("Copy path", reader_files::FileAction::Absolute))
+                        }
+                        CopyLink => menu.item(note_menu_click(
+                            PopupMenuItem::new("Copy Okilum link"),
+                            &reader,
+                            |this, window, cx| this.copy_document_link(window, cx),
+                        )),
+                        Share => menu.item(note_menu_click(
+                            PopupMenuItem::new(reader_note_share::SHARE_LABEL)
+                                .action(Box::new(reader_note_share::ShareNote)),
+                            &reader,
+                            Reader::share_note,
+                        )),
+                        OpenIn => open_in::submenu(menu, root.clone(), rel.clone(), window, cx),
+                        Split => {
+                            let note = rel.clone();
+                            menu.item(note_menu_click(
+                                PopupMenuItem::new("Open in Split"),
+                                &reader,
+                                move |this, window, cx| this.open_beside(&note, None, window, cx),
+                            ))
+                        }
+                        NewWindow => {
+                            menu.menu("Open in new window", Box::new(reader_open::NewWindow))
+                        }
+                        Pin => match reader_pin_row::pin_menu_item(&reader, &rel, cx) {
+                            Some(pin) => menu.item(pin),
+                            None => menu,
                         },
-                    ));
-                    // #3997: publish through pomoi and copy the link.
-                    let share_reader = reader.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(reader_note_share::SHARE_LABEL)
-                            .action(Box::new(reader_note_share::ShareNote))
-                            .on_click(move |_, window, cx| {
-                                let _ =
-                                    share_reader.update(cx, |this, cx| this.share_note(window, cx));
-                            }),
-                    );
-                } else {
-                    for (label, action) in [
-                        ("Copy vault path", reader_files::FileAction::Relative),
-                        ("Copy wikilink", reader_files::FileAction::Wiki),
-                    ] {
-                        let root = root.clone();
-                        let rel = rel.clone();
-                        menu =
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                reader_files::run(action, &root, &rel, window, cx)
-                            }));
-                    }
-                }
-                // Installed editors for this note or file (#873).
-                menu = super::open_in::submenu(menu, root.clone(), rel.clone(), window, cx);
-                if !is_file {
-                    let reader = pin_reader.clone();
-                    let note = rel.clone();
-                    menu = menu
-                        .item(
-                            PopupMenuItem::new("Open in Split").on_click(move |_, window, cx| {
-                                let _ = reader.update(cx, |this, cx| {
-                                    this.open_beside(&note, None, window, cx)
-                                });
-                            }),
-                        )
-                        .menu("Open in new window", Box::new(reader_open::NewWindow));
-                }
-                // Keeps this file in the pinned row; last before Trash (#2789).
-                if let Some(pin) = reader_pin_row::pin_menu_item(&pin_reader, &rel, cx) {
-                    menu = menu.item(pin);
-                }
-                if draft_file.is_some() {
-                    menu = menu
-                        .separator()
-                        .menu("Save As…", Box::new(SaveSource))
-                        .menu(
+                        SaveAs => menu.menu("Save As…", Box::new(SaveSource)),
+                        ChangeDraftType => menu.menu(
                             reader_untitled::types::CHANGE_LABEL,
                             Box::new(reader_untitled::types::ChangeDraftType),
-                        );
-                }
-                #[cfg(any(unix, windows))]
-                if !read_only {
-                    menu = menu.separator().item(if let Some(file) = &draft_file {
-                        reader_untitled::discard::menu_item(reader.clone(), file.clone())
-                    } else {
-                        let reader = reader.clone();
-                        let rel = rel.clone();
-                        PopupMenuItem::new(platform::labels::Os::CURRENT.move_to_trash()).on_click(
-                            move |_, window, cx| {
-                                let _ = reader.update(cx, |this, cx| {
-                                    this.delete_path(rel.clone(), window, cx);
-                                });
-                            },
-                        )
-                    });
-                }
-                menu.separator().menu(
-                    if is_file { "Close file" } else { "Close note" },
-                    Box::new(CloseNote),
-                )
+                        ),
+                        DiscardDraft => match &draft {
+                            Some(file) => menu.item(reader_untitled::discard::menu_item(
+                                reader.clone(),
+                                file.clone(),
+                            )),
+                            None => menu,
+                        },
+                        Trash => {
+                            let rel = rel.clone();
+                            menu.item(note_menu_click(
+                                PopupMenuItem::new(Os::CURRENT.move_to_trash()),
+                                &reader,
+                                move |this, window, cx| this.delete_path(rel.clone(), window, cx),
+                            ))
+                        }
+                        Close => menu.menu("Close note", Box::new(CloseNote)),
+                    }
+                })
             },
             cx,
         ))
@@ -803,4 +676,15 @@ impl Reader {
             cx,
         )
     }
+}
+
+fn note_menu_click(
+    item: PopupMenuItem,
+    reader: &WeakEntity<Reader>,
+    click: impl Fn(&mut Reader, &mut Window, &mut Context<Reader>) + 'static,
+) -> PopupMenuItem {
+    let reader = reader.clone();
+    item.on_click(move |_, window, cx| {
+        let _ = reader.update(cx, |this, cx| click(this, window, cx));
+    })
 }
