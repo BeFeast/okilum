@@ -4,6 +4,10 @@
 //! `tests/reader.rs` (`reader_project_navigation`) (#3983, #4008).
 use super::*;
 use gpui_component::menu::PopupMenu;
+use okilum_shell_kit::{
+    reader_project_navigation as navigation,
+    reader_project_sections_ui::{self as sections, FileList, LogsAction},
+};
 use okilum_shell_project::reader_project_navigation::{
     discover_projects, open_project_icon_dialog, open_project_menu, palette_projects, pickers,
     record_recent_project, refresh_project_icon, refresh_project_statuses, release_picker_focus,
@@ -18,14 +22,8 @@ use okilum_t3::projects::Project;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
 
+type Saved = navigation::Saved;
 pub(super) type State = okilum_shell_project::reader_project_navigation::State<Saved>;
-
-pub(super) struct Saved {
-    pub(super) tree: reader_tree::Tree,
-    pub(super) panels: reader_layout::Panels,
-    pub(super) widths: reader_layout::Widths,
-    pub(super) tree_offset: Point<Pixels>,
-}
 
 impl Host for Reader {
     type Saved = Saved;
@@ -273,24 +271,16 @@ impl Reader {
     /// older layout or another command leaves Notes enabled in raw panel state.
     pub(super) fn workspace_panels(&self) -> reader_layout::Panels {
         let project = self.project_navigation.active.is_some();
-        let mut panels = self.panels.workspace(project);
-        // The Grove root Пульт without a bound Manager has no Manager pane;
-        // only this derived view changes, never the saved layout (#3993).
-        if project && t3_picker::hides_t3_dashboard_manager(self) {
-            panels.backlinks = false;
-            if panels.active == reader_layout::Panel::Backlinks {
-                panels.active = reader_layout::Panel::Closed;
-            }
-        }
-        panels
+        navigation::workspace_panels(
+            &self.panels,
+            project,
+            project && t3_picker::hides_t3_dashboard_manager(self),
+        )
     }
 
     pub(super) fn active_project_folder_in_vault(&self) -> Option<String> {
-        self.project_navigation
-            .active
-            .as_ref()
-            .and_then(|project| project.folder.strip_prefix(&self.vault_root).ok())
-            .map(okilum_core::vault::note_path)
+        let project = self.project_navigation.active.as_ref()?;
+        navigation::relative_folder(&self.vault_root, &project.folder)
     }
 
     pub(super) fn show_project_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -566,15 +556,11 @@ impl Reader {
                     Err(error) => {
                         // The failed project becomes a muted problem row, not a recent.
                         let navigation = &mut this.project_navigation;
-                        navigation.discovery.projects.retain(|p| p.folder != folder);
-                        navigation
-                            .discovery
-                            .errors
-                            .retain(|(path, _)| path != &folder);
-                        navigation
-                            .discovery
-                            .errors
-                            .push((folder, format!("{error:#}")));
+                        navigation::record_entry_failure(
+                            &mut navigation.discovery,
+                            folder,
+                            format!("{error:#}"),
+                        );
                         navigation.section = Section::Projects;
                         this.sync_projects_picker(cx);
                         cx.notify();
@@ -594,23 +580,18 @@ impl Reader {
         if !reader_features::enabled(reader_features::Feature::Agents, cx) {
             return;
         }
-        if self.project_navigation.status_managers.get(&project.folder) == Some(&project.manager)
-            && self
-                .project_navigation
-                .statuses
-                .get(&project.folder)
-                .is_some_and(|s| s.restartable())
-        {
-            project.manager = okilum_t3::projects::Manager::NotStarted;
-        }
-        let relative = project
-            .folder
-            .strip_prefix(&self.vault_root)
-            .ok()
-            .map(okilum_core::vault::note_path);
-        if relative.is_none() && self.project_navigation.t3.active_id.is_none() {
+        let Some(route) = navigation::EntryRoute::resolve(
+            &self.vault_root,
+            &project.folder,
+            self.project_navigation.t3.active_id.is_some(),
+        ) else {
             return;
-        }
+        };
+        let nav = &self.project_navigation;
+        let folder = project.folder.as_path();
+        let manager = nav.status_managers.get(folder);
+        let status = nav.statuses.get(folder);
+        navigation::apply_manager_status(&mut project, manager, status);
         if self.project_navigation.active.is_some() {
             self.project_navigation.layout = Some(reader_layout::ViewLayout::capture(
                 &self.panels,
@@ -625,8 +606,8 @@ impl Reader {
                 tree_offset: self.tree_scroll.0.borrow().base_handle.offset(),
             });
         }
-        self.project_navigation.dashboard_visible = self.project_navigation.t3.active_id.is_some();
-        if self.project_navigation.dashboard_visible {
+        self.project_navigation.dashboard_visible = route.dashboard_visible;
+        if route.dashboard_visible {
             // The retained document will not lay out behind the dashboard. A previous
             // landing must not keep polling its now-hidden TextView.
             if !self.pane.current_rel.is_empty() {
@@ -643,24 +624,18 @@ impl Reader {
             self.pane.navigation.preparation_generation =
                 self.pane.navigation.preparation_generation.wrapping_add(1);
         }
-        if let Some(layout) = &self.project_navigation.layout {
-            (self.panels, self.panel_widths) = layout.restore();
-        } else {
-            // Preserve the existing first-entry default when migrating profiles.
-            self.panel_widths.backlinks = self.panel_widths.backlinks.max(560.);
-            self.panels.close(reader_layout::Panel::Notes);
-            self.panels.open(reader_layout::Panel::Backlinks);
-        }
+        navigation::restore_project_layout(
+            self.project_navigation.layout.as_ref(),
+            &mut self.panels,
+            &mut self.panel_widths,
+        );
         self.panel_widths_revision = self.panel_widths_revision.wrapping_add(1);
         self.tree_sticky.clear();
         self.tree_earlier_roots.clear();
         self.project_navigation.active = Some(project.clone());
         self.project_navigation.section = Section::Reader;
         if let Some(id) = self.project_navigation.t3.active_id.clone() {
-            let recent = &mut self.sidebar.recent_t3_projects;
-            recent.retain(|entry| entry != &id);
-            recent.insert(0, id);
-            recent.truncate(32);
+            navigation::record_recent_t3_project(&mut self.sidebar.recent_t3_projects, id);
             self.save_sidebar(cx);
         } else {
             record_recent_project(self, &project.folder, cx);
@@ -669,7 +644,7 @@ impl Reader {
         self.sync_projects_picker(cx);
         self.release_picker_focus(window, cx);
         self.focus_handle.focus(window, cx);
-        if relative.is_some() && self.project_navigation.t3.uses_local_manager() {
+        if route.in_vault && self.project_navigation.t3.uses_local_manager() {
             self.open_project_area(project.folder, window, cx);
         } else {
             self.close_project(window, cx);
@@ -724,151 +699,90 @@ impl Reader {
     }
 
     pub(super) fn render_app_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let section = self.project_navigation.section;
-        let mut body = v_flex()
-            .id("app-section")
-            .debug_selector(|| "app-section".into())
-            .size_full()
-            .overflow_y_scroll()
-            .p_4()
-            .gap_3();
-        match section {
+        match self.project_navigation.section {
             Section::Projects => {
-                body = body.overflow_hidden().child(
-                    h_flex()
-                        .w_full()
-                        .max_w(px(760.))
-                        .justify_between()
-                        .items_center()
-                        .child(div().text_lg().child("Projects"))
-                        .child(crate::reader_projects_help::entry()),
-                );
                 // The vault's Пульт first, one click away (#3582).
-                if self.vault_dashboard_available(cx) {
-                    let name = self
-                        .project_navigation
-                        .t3
-                        .start_dashboard
-                        .clone()
-                        .unwrap_or_default();
-                    body = body.child(
-                        Button::new("projects-vault-dashboard")
-                            .ghost()
-                            .icon(IconName::LayoutDashboard)
-                            .label(format!("{name} Dashboard"))
-                            .tooltip(reader_shortcuts::hint(
-                                "Open the vault dashboard",
-                                &OpenVaultDashboard,
-                                cx,
-                            ))
-                            .debug_selector(|| "projects-vault-dashboard".into())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_vault_dashboard(window, cx);
-                            })),
-                    );
-                }
-                body = match &self.project_navigation.picker {
-                    Some(picker) => body.child(div().flex_1().min_h_0().child(picker.clone())),
-                    None => body.child("Loading projects…"),
-                };
+                let dashboard = self.vault_dashboard_available(cx).then(|| {
+                    sections::dashboard_button(
+                        self.project_navigation
+                            .t3
+                            .start_dashboard
+                            .as_deref()
+                            .unwrap_or_default(),
+                        reader_shortcuts::hint("Open the vault dashboard", &OpenVaultDashboard, cx),
+                        cx.listener(|this, _, window, cx| this.open_vault_dashboard(window, cx)),
+                    )
+                });
+                let picker = self
+                    .project_navigation
+                    .picker
+                    .clone()
+                    .map(IntoElement::into_any_element);
+                sections::projects(picker, dashboard)
             }
             Section::Inbox => {
-                body = body.child(div().text_lg().child("Inbox"));
-                for (index, item) in self.inbox.iter().enumerate() {
+                sections::inbox(self.inbox.iter().enumerate().map(|(index, item)| {
                     let path = item.path.clone();
                     let opened = reader_sidebar::inbox::Opened::new(item);
-                    let preview = self.list_preview_entry(&path, self.note_label(&path));
-                    let button = Button::new(("inbox-note", index))
-                        .ghost()
-                        .label(self.note_label(&path))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                    let label = self.note_label(&path);
+                    let preview = self.list_preview_entry(&path, label.clone());
+                    let row = sections::file_row(
+                        FileList::Inbox,
+                        index,
+                        label,
+                        cx.listener(move |this, _, window, cx| {
                             this.project_navigation.section = Section::Reader;
                             this.inbox_opened = Some(opened.clone());
                             this.open_note(&path, None, window, cx);
-                        }));
-                    body = body.child(reader_recent::list_hover(
-                        div().id(("inbox-note-hover", index)).child(button),
-                        &self.vault_root,
-                        preview,
-                    ));
-                }
+                        }),
+                    );
+                    reader_recent::list_hover(row, &self.vault_root, preview).into_any_element()
+                }))
             }
             Section::Logs => {
-                body = body
-                    .child(div().text_lg().child("Logs"))
-                    .child(
-                        Button::new("app-kibana-sources")
-                            .ghost()
-                            .label("Kibana sources…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                reader_log::remote::show(
-                                    this.vault_root.clone(),
-                                    crate::linux_sprint::app_id(),
-                                    cx,
-                                )
-                            })),
-                    )
-                    .child(
-                        Button::new("app-kubernetes-workspace")
-                            .ghost()
-                            .label("Kubernetes workspace…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                kubernetes_workspace::show(this.vault_root.clone(), cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("app-kubernetes-logs")
-                            .ghost()
-                            .label("Kubernetes logs…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                reader_log_kubernetes::show(this.vault_root.clone(), cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("app-sftp-logs")
-                            .ghost()
-                            .label("SFTP logs…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                reader_log_sftp::show(this.vault_root.clone(), cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("app-virtual-logs")
-                            .ghost()
-                            .label("Virtual logs…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                reader_log::virtual_sources::show(
-                                    this.vault_root.clone(),
-                                    this.session_directory.clone(),
-                                    cx,
-                                )
-                            })),
-                    );
-                for (index, entry) in self
+                let rows = self
                     .vault
                     .entries
                     .iter()
                     .filter(|entry| okilum_core::log::is_log_path(Path::new(&entry.path)))
                     .enumerate()
-                {
-                    let path = entry.path.clone();
-                    let preview = self.list_preview_entry(&path, path.clone());
-                    let button = Button::new(("app-log-file", index))
-                        .ghost()
-                        .label(path.clone())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.project_navigation.section = Section::Reader;
-                            this.preview_file(&path, window, cx);
-                        }));
-                    body = body.child(reader_recent::list_hover(
-                        div().id(("app-log-file-hover", index)).child(button),
-                        &self.vault_root,
-                        preview,
-                    ));
-                }
+                    .map(|(index, entry)| {
+                        let path = entry.path.clone();
+                        let preview = self.list_preview_entry(&path, path.clone());
+                        let row = sections::file_row(
+                            FileList::Logs,
+                            index,
+                            path.clone(),
+                            cx.listener(move |this, _, window, cx| {
+                                this.project_navigation.section = Section::Reader;
+                                this.preview_file(&path, window, cx);
+                            }),
+                        );
+                        reader_recent::list_hover(row, &self.vault_root, preview).into_any_element()
+                    });
+                sections::logs(
+                    rows,
+                    cx.listener(|this, action, _, cx| {
+                        this.open_project_logs_source(*action, cx);
+                    }),
+                )
             }
-            Section::Reader => {}
+            Section::Reader => sections::section_body().into_any_element(),
         }
-        body.into_any_element()
+    }
+
+    fn open_project_logs_source(&self, action: LogsAction, cx: &mut Context<Self>) {
+        let root = self.vault_root.clone();
+        match action {
+            LogsAction::KibanaSources => {
+                reader_log::remote::show(root, crate::linux_sprint::app_id(), cx);
+            }
+            LogsAction::KubernetesWorkspace => kubernetes_workspace::show(root, cx),
+            LogsAction::KubernetesLogs => reader_log_kubernetes::show(root, cx),
+            LogsAction::SftpLogs => reader_log_sftp::show(root, cx),
+            LogsAction::VirtualLogs => {
+                reader_log::virtual_sources::show(root, self.session_directory.clone(), cx);
+            }
+        }
     }
 }

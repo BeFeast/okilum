@@ -6,6 +6,8 @@ use okilum_shell_kit::projects_picker::{
     picker::PickerModel, ConnectionAction, LeaveProject, NewProject, OpenInT3, Presentation,
     ProjectMenu, ProjectsPicker, Selected,
 };
+use okilum_shell_kit::reader_project_navigation::relative_folder;
+pub use okilum_shell_kit::reader_project_navigation::Section;
 use okilum_shell_kit::reader_sidebar;
 use okilum_t3::projects::{
     icon::{Counterpart, ProjectIcon, Saved as IconSaved},
@@ -266,15 +268,6 @@ pub mod t3_probe {
             probe.manager_gateways.fetch_add(1, SeqCst);
         }
     }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum Section {
-    #[default]
-    Reader,
-    Projects,
-    Inbox,
-    Logs,
 }
 
 pub struct State<S> {
@@ -1185,10 +1178,9 @@ pub fn sync_projects_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
 }
 
 pub fn record_recent_project<H: Host>(host: &mut H, folder: &Path, cx: &mut Context<H>) {
-    let Ok(relative) = folder.strip_prefix(host.vault_root()) else {
+    let Some(relative) = relative_folder(host.vault_root(), folder) else {
         return;
     };
-    let relative = okilum_core::vault::note_path(relative);
     let changed = {
         let recent = &mut host.sidebar_mut().recent_projects;
         if recent.first() != Some(&relative) {

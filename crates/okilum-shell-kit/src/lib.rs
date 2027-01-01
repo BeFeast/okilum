@@ -72,6 +72,8 @@ pub mod reader_open_drafts_ui;
 pub mod reader_open_windows;
 pub mod reader_panel_resize;
 pub mod reader_perf_probe;
+pub mod reader_project_navigation;
+pub mod reader_project_sections_ui;
 pub mod reader_projects_help;
 pub mod reader_reading_controls;
 pub mod reader_recent_clear;
