@@ -22,31 +22,8 @@ use gpui_component::{notification::Notification, WindowExt};
 
 struct DeletedNotice;
 
-/// What is on disk at the note's own place now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Disk {
-    /// Nothing: the contents are only in this window.
-    Missing,
-    /// A file is back, with other contents than the window shows (Read).
-    Different,
-}
-
-pub(super) struct DeletedNote {
-    root: PathBuf,
-    rel: String,
-    /// The source the Reader showed when the file went away. While editing,
-    /// the editor's buffer is used instead: it may have changed since.
-    contents: String,
-    pub(super) disk: Disk,
-}
-
-/// The answer to «leave a deleted note?».
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Leave {
-    SaveAs,
-    DontSave,
-    Cancel,
-}
+pub(super) use okilum_shell_kit::reader_deleted_note::{DeletedNote, Disk, NavigationGuard};
+use okilum_shell_kit::reader_deleted_note::{Leave, Observation, RecoveryAction, SAVE_AS_LABEL};
 
 pub(super) type Continue = Box<dyn FnOnce(&mut Reader, &mut Window, &mut Context<Reader>)>;
 
@@ -58,14 +35,7 @@ fn ask_leave(
     title: String,
     disk: Disk,
 ) -> async_channel::Receiver<Leave> {
-    let text = match disk {
-        Disk::Missing => format!(
-            "«{title}» was deleted from disk. Its contents are only in Okilum now and will be lost if you leave without saving."
-        ),
-        Disk::Different => format!(
-            "«{title}» came back on disk with different contents. The version on screen is only in Okilum now and will be lost if you leave without saving."
-        ),
-    };
+    let text = disk.leave_message(&title);
     let (send, receive) = async_channel::bounded(1);
     window.open_dialog(cx, move |dialog, _, _| {
         let cancel = send.clone();
@@ -113,7 +83,7 @@ fn ask_leave(
                         Button::new("deleted-note-save-as")
                             .debug_selector(|| "deleted-note-save-as".into())
                             .primary()
-                            .label("Save As…")
+                            .label(SAVE_AS_LABEL)
                             .on_click(move |_, window, cx| {
                                 let _ = save_as.try_send(Leave::SaveAs);
                                 window.close_dialog(cx);
@@ -136,9 +106,11 @@ impl Reader {
     /// The deleted-note state for the note on screen, if any.
     pub(super) fn deleted_current(&self) -> Option<&DeletedNote> {
         self.pane.deleted_note.as_ref().filter(|deleted| {
-            deleted.root == self.vault_root
-                && deleted.rel == self.pane.current_rel
-                && self.pane.file_preview.is_none()
+            deleted.is_current(
+                &self.vault_root,
+                &self.pane.current_rel,
+                self.pane.file_preview.is_some(),
+            )
         })
     }
 
@@ -146,10 +118,8 @@ impl Reader {
     /// the source the Reader showed.
     fn deleted_contents(&self, cx: &App) -> Option<String> {
         let deleted = self.deleted_current()?;
-        Some(
-            self.source_text(cx)
-                .unwrap_or_else(|| deleted.contents.clone()),
-        )
+        let editor = self.source_text(cx);
+        Some(deleted.contents(editor.as_deref()).to_owned())
     }
 
     /// Inventory reconciliation of the note on screen. Looks at the note's own
@@ -212,42 +182,20 @@ impl Reader {
             return false;
         }
         let editing = self.pane.editing.is_some();
-        let retained = self.source_text(cx);
-        let mut returned = false;
-        let held = match (on_disk, self.pane.deleted_note.as_mut()) {
-            (None, Some(deleted)) => {
-                deleted.disk = Disk::Missing;
-                true
-            }
-            (None, None) => {
-                let contents = self.source_text(cx).unwrap_or_else(|| {
-                    self.pane
-                        .note_canonical_source
-                        .as_deref()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| self.pane.note_source.clone())
-                });
-                self.pane.deleted_note = Some(DeletedNote {
-                    root: self.vault_root.clone(),
-                    rel: self.pane.current_rel.clone(),
-                    contents,
-                    disk: Disk::Missing,
-                });
-                true
-            }
-            (Some(text), Some(deleted)) => {
-                if text == retained.as_deref().unwrap_or(&deleted.contents) {
-                    self.pane.deleted_note = None;
-                    returned = true;
-                    false
-                } else {
-                    deleted.disk = Disk::Different;
-                    true
-                }
-            }
-            (Some(_), None) => false,
-        };
-        if returned && editing {
+        let editor = self.source_text(cx);
+        let observation = DeletedNote::observe(
+            &mut self.pane.deleted_note,
+            &self.vault_root,
+            &self.pane.current_rel,
+            on_disk.as_deref(),
+            editor.as_deref(),
+            self.pane
+                .note_canonical_source
+                .as_deref()
+                .unwrap_or(&self.pane.note_source),
+        );
+        let held = observation == Observation::Held;
+        if observation == Observation::Returned && editing {
             self.source_file_returned(cx);
         }
         if held && editing {
@@ -334,9 +282,7 @@ impl Reader {
     /// The persistent notice. Overlays the document like every Reader notice,
     /// so it never takes a layout row.
     pub(super) fn sync_deleted_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self
-            .deleted_current()
-            .map(|deleted| (deleted.rel.clone(), deleted.disk));
+        let shown = self.deleted_current().map(DeletedNote::notice_key);
         if shown.is_some() && self.pane.editing.is_some() {
             // The editor's own «moved or deleted» notice says less than this one.
             self.clear_moved_or_deleted_notice();
@@ -358,68 +304,68 @@ impl Reader {
                 let Some((_, disk)) = shown else {
                     return;
                 };
-                let message = match disk {
-                    Disk::Missing => format!(
-                        "«{title}» was deleted from disk. Its contents are only in Okilum for now."
-                    ),
-                    Disk::Different => format!(
-                        "«{title}» is back on disk with different contents. This window still shows the earlier version."
-                    ),
-                };
+                let notice = disk.notice(&title);
+                let recovery = notice.recovery;
                 let actions = cx.weak_entity();
                 window.push_notification(
                     Notification::new()
                         .id::<DeletedNotice>()
-                        .message(message)
+                        .message(notice.message)
                         .content(move |_, _, cx| {
                             let restore = actions.clone();
                             let save = actions.clone();
                             h_flex()
                                 .debug_selector(|| "deleted-note-notice".into())
                                 .gap_1()
-                                .map(|row| match disk {
-                                    Disk::Missing => row.child(
+                                .map(|row| match recovery {
+                                    RecoveryAction::Restore => row.child(
                                         reader_icon_button(
                                             "deleted-note-restore",
                                             IconName::Undo2,
-                                            "Restore",
+                                            recovery.label(),
                                             cx,
                                         )
                                         .debug_selector(|| "deleted-note-restore".into())
-                                        .on_click(move |_, window, cx| {
-                                            let _ = restore.update(cx, |this, cx| {
-                                                this.restore_deleted_note(window, cx)
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let _ = restore.update(cx, |this, cx| {
+                                                    this.restore_deleted_note(window, cx)
+                                                });
+                                            },
+                                        ),
                                     ),
-                                    Disk::Different => row.child(
+                                    RecoveryAction::Reload => row.child(
                                         reader_icon_button(
                                             "deleted-note-reload",
                                             IconName::RotateCw,
-                                            "Reload from disk",
+                                            recovery.label(),
                                             cx,
                                         )
                                         .debug_selector(|| "deleted-note-reload".into())
-                                        .on_click(move |_, window, cx| {
-                                            let _ = restore.update(cx, |this, cx| {
-                                                this.reload_returned_note(window, cx)
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let _ = restore.update(cx, |this, cx| {
+                                                    this.reload_returned_note(window, cx)
+                                                });
+                                            },
+                                        ),
                                     ),
                                 })
                                 .child(
                                     reader_icon_button(
                                         "deleted-note-save-as",
                                         save_icon(),
-                                        "Save As…",
+                                        SAVE_AS_LABEL,
                                         cx,
                                     )
                                     .debug_selector(|| "deleted-note-notice-save-as".into())
-                                    .on_click(move |_, window, cx| {
-                                        let _ = save.update(cx, |this, cx| {
-                                            this.save_deleted_note_as(None, window, cx)
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = save.update(cx, |this, cx| {
+                                                this.save_deleted_note_as(None, window, cx)
+                                            });
+                                        },
+                                    ),
                                 )
                                 .into_any_element()
                         })
@@ -444,7 +390,11 @@ impl Reader {
         let Some(contents) = self.deleted_contents(cx) else {
             return;
         };
-        if self.deleted_current().map(|deleted| deleted.disk) != Some(Disk::Missing) {
+        if self
+            .deleted_current()
+            .map(|deleted| deleted.disk.recovery_action())
+            != Some(RecoveryAction::Restore)
+        {
             return;
         }
         let rel = self.pane.current_rel.clone();
@@ -503,7 +453,11 @@ impl Reader {
 
     /// The file came back different: show the version on disk.
     pub(super) fn reload_returned_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.deleted_current().map(|deleted| deleted.disk) != Some(Disk::Different) {
+        if self
+            .deleted_current()
+            .map(|deleted| deleted.disk.recovery_action())
+            != Some(RecoveryAction::Reload)
+        {
             return;
         }
         if self.pane.editing.is_some() {
@@ -539,19 +493,21 @@ impl Reader {
             }
             return;
         };
-        let root = self.vault_root.clone();
-        let rel = self.pane.current_rel.clone();
-        let original = root.join(&rel);
+        let guard = NavigationGuard::new(
+            &self.vault_root,
+            &self.pane.current_rel,
+            self.pane.navigation.preparation_generation,
+        );
+        let original = guard.root.join(&guard.rel);
         let directory = original
             .parent()
             .filter(|parent| parent.is_dir())
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| root.clone());
+            .unwrap_or_else(|| guard.root.clone());
         let name = original
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Note.md".into());
-        let generation = self.pane.navigation.preparation_generation;
         let picker = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(mut path))) = picker.await else {
@@ -563,10 +519,11 @@ impl Reader {
             let _ = this.update_in_own_window(cx, |this, window, cx| {
                 // A picker can outlive the document or edits made behind it.
                 // Never mark newer contents saved or replay stale navigation.
-                if this.vault_root != root
-                    || this.pane.current_rel != rel
-                    || this.pane.navigation.preparation_generation != generation
-                {
+                if !guard.matches(
+                    &this.vault_root,
+                    &this.pane.current_rel,
+                    this.pane.navigation.preparation_generation,
+                ) {
                     return;
                 }
                 if this.deleted_contents(cx).as_deref() != Some(contents.as_str()) {
@@ -587,23 +544,20 @@ impl Reader {
                     );
                     return;
                 }
-                let same = this.vault_root == root && this.pane.current_rel == rel;
-                if same {
-                    this.pane.deleted_note = None;
-                    // Its contents are saved: the editor of the deleted file
-                    // has nothing left to protect.
-                    this.source_saved_elsewhere(cx);
-                    this.remember_source_mode();
-                    this.pane.editing = None;
-                }
-                let inside = root.canonicalize().ok().and_then(|root| {
+                this.pane.deleted_note = None;
+                // Its contents are saved: the editor of the deleted file
+                // has nothing left to protect.
+                this.source_saved_elsewhere(cx);
+                this.remember_source_mode();
+                this.pane.editing = None;
+                let inside = guard.root.canonicalize().ok().and_then(|root| {
                     let parent = path.parent()?.canonicalize().ok()?;
                     let full = parent.join(path.file_name()?);
                     full.strip_prefix(&root)
                         .ok()
                         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
                 });
-                if let Some(saved) = inside.as_ref().filter(|_| this.vault_root == root) {
+                if let Some(saved) = inside.as_ref().filter(|_| this.vault_root == guard.root) {
                     #[cfg(any(unix, windows))]
                     this.queue_vault_mutation(
                         okilum_core::Changes {
@@ -621,7 +575,7 @@ impl Reader {
                 match then {
                     Some(then) => this.continue_deleted_navigation(then, window, cx),
                     None => {
-                        if let Some(saved) = inside.filter(|_| same && this.vault_root == root) {
+                        if let Some(saved) = inside.filter(|_| this.vault_root == guard.root) {
                             this.continue_deleted_navigation(Box::new(move |this, window, cx| {
                                 this.open_note(&saved, None, window, cx);
                             }), window, cx);

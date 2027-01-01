@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-pub use super::Disk;
+pub use okilum_shell_kit::reader_deleted_note::Disk;
 pub use okilum_shell_platform::reader_untitled::save_new_copy;
 
 pub const MOVED_OR_DELETED_NOTICE: &str = crate::reader_editor::MOVED_OR_DELETED_NOTICE;

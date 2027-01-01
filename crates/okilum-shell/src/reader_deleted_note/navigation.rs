@@ -67,10 +67,12 @@ impl Reader {
         self.pane
             .deleted_note_leaving
             .as_ref()
-            .is_some_and(|(root, rel, generation)| {
-                root == &self.vault_root
-                    && rel == &self.pane.current_rel
-                    && *generation == self.pane.navigation.generation
+            .is_some_and(|guard| {
+                guard.matches(
+                    &self.vault_root,
+                    &self.pane.current_rel,
+                    self.pane.navigation.generation,
+                )
             })
     }
 
@@ -90,7 +92,10 @@ impl Reader {
         if self.pane.deleted_note.is_some() && self.deleted_current().is_none() {
             self.pane.deleted_note = None;
         }
-        self.pane.deleted_note.is_some() && target != Some(self.pane.current_rel.as_str())
+        self.pane
+            .deleted_note
+            .as_ref()
+            .is_some_and(|deleted| deleted.leaving_for(target))
     }
 
     pub(crate) fn ask_leaving_deleted_note_for(
@@ -131,19 +136,24 @@ impl Reader {
             .deleted_current()
             .map_or(Disk::Missing, |deleted| deleted.disk);
         let answer = ask_leave(window, cx, self.selected_title(), disk);
-        let root = self.vault_root.clone();
-        let rel = self.pane.current_rel.clone();
-        let generation = self.pane.navigation.preparation_generation;
+        let guard = NavigationGuard::new(
+            &self.vault_root,
+            &self.pane.current_rel,
+            self.pane.navigation.preparation_generation,
+        );
         cx.spawn_in(window, async move |this, cx| {
             let choice = answer.recv().await.unwrap_or(Leave::Cancel);
             let _ = this.update_in_own_window(cx, |this, window, cx| {
                 this.deleted_note_asking = false;
-                let current = this.vault_root == root
-                    && this.pane.current_rel == rel
-                    && this.pane.navigation.preparation_generation == generation;
-                if !current {
+                let Some(choice) = guard.resolve_leave(
+                    &this.vault_root,
+                    &this.pane.current_rel,
+                    this.pane.navigation.preparation_generation,
+                    choice,
+                    this.pane.deleted_note.is_some(),
+                ) else {
                     return;
-                }
+                };
                 match choice {
                     Leave::Cancel => {}
                     Leave::DontSave => {
@@ -156,12 +166,11 @@ impl Reader {
                         }
                         this.pane.deleted_note = None;
                         this.continue_deleted_navigation(retry, window, cx);
-                        this.dismiss_left_deleted_note(&root, &rel, cx);
+                        this.dismiss_left_deleted_note(&guard.root, &guard.rel, cx);
                     }
-                    Leave::SaveAs if current && this.pane.deleted_note.is_some() => {
+                    Leave::SaveAs => {
                         this.save_deleted_note_as(Some(retry), window, cx);
                     }
-                    Leave::SaveAs => {}
                 }
                 cx.notify();
             });
@@ -177,9 +186,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pane.deleted_note_leaving = Some((
-            self.vault_root.clone(),
-            self.pane.current_rel.clone(),
+        self.pane.deleted_note_leaving = Some(NavigationGuard::new(
+            &self.vault_root,
+            &self.pane.current_rel,
             self.pane.navigation.generation,
         ));
         retry(self, window, cx);
