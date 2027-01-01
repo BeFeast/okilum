@@ -1,0 +1,102 @@
+gpui: classify pointer-bearing FileDropEvent variants as mouse input
+
+External file drags on Windows (OLE DoDragDrop), macOS (AppKit) and Linux
+(Wayland/X11) can enter a window directly after keyboard input without a
+preceding native MouseMove event. Because Window::dispatch_event determines
+last_input_modality before translating FileDropEvent::Entered, Pending and
+Submit into MouseMove / MouseUp, last_input_modality remained Keyboard,
+causing HitboxId::is_hovered to return false and silently discarding all
+on_drop::<ExternalPaths> listeners.
+
+Classify FileDropEvent::Entered, Pending and Submit as InputModality::Mouse
+alongside DataEntered and DataSubmit, leaving Exited, Ended and keyboard-only
+hover suppression unchanged.
+
+diff --git a/src/window.rs b/src/window.rs
+index 051e821..d1ac1ae 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -6709,10 +6709,15 @@ impl Window {
+         self.last_input_modality = match &event {
+             PlatformInput::KeyDown(_) => InputModality::Keyboard,
+             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
+-            // External data drags can arrive directly after a keystroke, without
+-            // a native MouseMove. Hover hit testing must see the drop target.
++            // External file and data drags can arrive directly after a keystroke,
++            // without a native MouseMove (Windows OLE DoDragDrop, AppKit, Wayland/X11).
++            // Hover hit testing must see the drop target.
+             PlatformInput::FileDrop(
+-                FileDropEvent::DataEntered { .. } | FileDropEvent::DataSubmit { .. },
++                FileDropEvent::Entered { .. }
++                | FileDropEvent::Pending { .. }
++                | FileDropEvent::Submit { .. }
++                | FileDropEvent::DataEntered { .. }
++                | FileDropEvent::DataSubmit { .. },
+             ) => InputModality::Mouse,
+             PlatformInput::Touch(_) => InputModality::Touch,
+             _ => self.last_input_modality,
+@@ -12508,6 +12513,64 @@ mod tests {
+         assert_eq!(dropped[0].contents(&text), Some(&b"dropped"[..]));
+         assert_eq!(dropped[0].contents(&html), None);
+     }
++
++    struct FileDropView {
++        dropped: Rc<RefCell<Vec<ExternalPaths>>>,
++    }
++
++    impl Render for FileDropView {
++        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
++            let dropped = self.dropped.clone();
++            div()
++                .size_full()
++                .on_drop(move |paths: &ExternalPaths, _, _| dropped.borrow_mut().push(paths.clone()))
++        }
++    }
++
++    #[gpui::test]
++    fn dropped_external_files_after_keyboard_input_reach_drop_target(cx: &mut TestAppContext) {
++        let dropped = Rc::new(RefCell::new(Vec::new()));
++        let window: AnyWindowHandle = cx
++            .add_window({
++                let dropped = dropped.clone();
++                move |_, _| FileDropView { dropped }
++            })
++            .into();
++        let position = point(px(10.), px(10.));
++        let path = std::path::PathBuf::from("dropped.png");
++        cx.update_window(window, |_, window, cx| {
++            window.draw(cx).clear(cx);
++            // Windows OLE DoDragDrop can deliver DragEnter/Drop directly after
++            // keyboard input without a preceding WM_MOUSEMOVE.
++            window.dispatch_keystroke(Keystroke::parse("home").unwrap(), cx);
++            assert!(window.last_input_was_keyboard());
++            // Exited alone must not clear keyboard modality.
++            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
++            assert!(window.last_input_was_keyboard());
++            window.dispatch_event(
++                FileDropEvent::Entered {
++                    position,
++                    paths: ExternalPaths(smallvec::smallvec![path.clone()]),
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(!window.last_input_was_keyboard());
++            window.dispatch_event(FileDropEvent::Pending { position }.to_platform_input(), cx);
++            assert!(!window.last_input_was_keyboard());
++            let drag = cx.active_drag.as_ref().expect("a file drag is active");
++            assert_eq!(
++                drag.value.downcast_ref::<ExternalPaths>().unwrap().paths(),
++                &[path.clone()]
++            );
++            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
++            assert!(cx.active_drag.is_none(), "the drop consumed the drag");
++        })
++        .unwrap();
++        let dropped = dropped.borrow();
++        assert_eq!(dropped.len(), 1);
++        assert_eq!(dropped[0].paths(), &[path]);
++    }
+ }
+ 
+ #[cfg(all(test, any(feature = "inspector", debug_assertions)))]

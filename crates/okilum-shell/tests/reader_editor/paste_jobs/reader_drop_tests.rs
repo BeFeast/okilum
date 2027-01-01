@@ -1001,3 +1001,83 @@ fn live_drop_before_first_layout_appends_a_block(cx: &mut TestAppContext) {
     let (source, _) = source_and_line(&reader, visual, "Marker");
     assert_eq!(source, format!("{note}\n\nMarker\n"));
 }
+
+/// #3942: positive control — a mouse move clears keyboard modality before an
+/// external file drop (`FileDropEvent::Entered` + `Submit`) in Live Preview.
+#[gpui::test]
+fn external_file_after_mouse_in_live_preview_control(cx: &mut TestAppContext) {
+    let note = "First paragraph.\n\nSecond paragraph.\n";
+    let (reader, visual, temp) = reader_on(cx, note);
+    visual.update(|window, cx| reader.open_live_preview(window, cx));
+    visual.run_until_parked();
+    visual.simulate_keystrokes("home");
+    let center = visual.update(|window, cx| {
+        assert!(reader.source_live_preview(cx));
+        assert!(window.last_input_was_keyboard());
+        reader.body_bounds_center(cx)
+    });
+    visual.simulate_event(gpui::MouseMoveEvent {
+        position: center,
+        ..Default::default()
+    });
+    visual.update(|window, _| assert!(!window.last_input_was_keyboard()));
+    drop_at(visual, center, temp.path().join("vault/docs/spec.txt"));
+    let (source, line) = source_and_line(&reader, visual, "spec.txt");
+    assert!(line.is_some(), "missing dropped file link: {source:?}");
+}
+
+/// #3942: Windows OLE `DoDragDrop` delivers `FileDropEvent::Entered` + `Submit`
+/// directly after keyboard input without an intervening `WM_MOUSEMOVE`.
+#[gpui::test]
+fn external_file_after_keyboard_in_live_preview(cx: &mut TestAppContext) {
+    let note = "First paragraph.\n\nSecond paragraph.\n";
+    let (reader, visual, temp) = reader_on(cx, note);
+    visual.update(|window, cx| reader.open_live_preview(window, cx));
+    visual.run_until_parked();
+    visual.simulate_keystrokes("home");
+    let center = visual.update(|window, cx| {
+        assert!(reader.source_live_preview(cx));
+        assert!(window.last_input_was_keyboard());
+        reader.body_bounds_center(cx)
+    });
+    drop_at(visual, center, temp.path().join("vault/docs/spec.txt"));
+    let (source, line) = source_and_line(&reader, visual, "spec.txt");
+    assert!(line.is_some(), "missing dropped file link: {source:?}");
+}
+
+/// #3942: external file drop directly after keyboard input in Source mode.
+#[gpui::test]
+fn external_file_after_keyboard_in_source(cx: &mut TestAppContext) {
+    let note = "First paragraph.\n\nSecond paragraph.\n";
+    let (reader, visual, temp) = reader_on(cx, note);
+    visual.update(|window, cx| reader.toggle_source(window, cx));
+    visual.run_until_parked();
+    visual.simulate_keystrokes("home");
+    let center = visual.update(|window, cx| {
+        assert!(reader.editing_is_some(cx));
+        assert!(!reader.source_live_preview(cx));
+        assert!(window.last_input_was_keyboard());
+        reader.body_bounds_center(cx)
+    });
+    drop_at(visual, center, temp.path().join("vault/docs/spec.txt"));
+    let (source, line) = source_and_line(&reader, visual, "spec.txt");
+    assert!(line.is_some(), "missing dropped file link: {source:?}");
+}
+
+/// #3942: external file drop directly after keyboard input in Read mode.
+#[gpui::test]
+fn external_file_after_keyboard_in_read(cx: &mut TestAppContext) {
+    let (reader, visual, temp) = reader_on_note(cx);
+    visual.simulate_keystrokes("home");
+    let target = visual.update(|window, cx| {
+        assert!(!reader.editing_is_some(cx));
+        assert!(window.last_input_was_keyboard());
+        reader
+            .list_item_bounds(2, cx)
+            .expect("the `## Next` block is laid out")
+            .center()
+    });
+    drop_at(visual, target, temp.path().join("vault/docs/spec.txt"));
+    let (source, line) = source_and_line(&reader, visual, "spec.txt");
+    assert!(line.is_some(), "missing dropped file link: {source:?}");
+}
