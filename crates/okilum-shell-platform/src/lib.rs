@@ -80,6 +80,7 @@ pub mod pdf_engine;
 pub mod platform;
 pub mod reader_cache;
 pub mod reader_capture;
+pub mod reader_cli;
 pub mod reader_confirm;
 pub mod startup_vault;
 // The source edit to painted frame timings in the diagnostic log.

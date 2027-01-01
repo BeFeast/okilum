@@ -14,11 +14,15 @@ pub use missing_note::fixture as missing_note_fixture;
 pub mod fixture;
 pub(crate) use missing_note::resolve_explicit_path;
 
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) use okilum_shell_platform::open_request::file_url_path;
-use okilum_shell_platform::open_request::{has_scheme, is_known_vault, open_error_text};
+use okilum_shell_platform::open_request::{is_known_vault, open_error_text, UrlTarget};
+#[cfg(any(target_os = "macos", all(feature = "reader-test-support", not(test))))]
+pub(crate) use okilum_shell_platform::open_request::{SINGLE_FILE_URL_PREFIX, VAULT_URL_PREFIX};
 pub(crate) use okilum_shell_platform::reader_cache::cache_base;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 use okilum_shell_platform::reader_cache::cache_base_with;
+use okilum_shell_platform::reader_cli;
 pub(crate) use okilum_shell_viewers::reader_open_intent::OpenIntent;
 pub(super) use okilum_shell_viewers::reader_open_intent::{
     enclosing_link_vault, resolve_requested_path,
@@ -44,272 +48,53 @@ pub(crate) fn request_reader_close(
         .unwrap_or(true)
 }
 
-pub(crate) enum Command {
-    Help,
-    Launch(Box<super::Opts>),
-    /// Remove this user's Okilum data, keeping vaults (#974).
-    UninstallData {
-        assume_yes: bool,
-    },
-    /// Print what the binary was built with, for QA tooling (#1043).
-    BuildInfo,
-}
+pub(crate) type Command = reader_cli::Command<super::Opts>;
 
 pub(crate) fn parse_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
     mut opts: super::Opts,
 ) -> Result<Command> {
-    let mut args = args.into_iter();
-    let mut positional = None;
-    let mut literal = false;
-    let mut explicit_reader = false;
-    let mut explicit_vault = false;
-    while let Some(arg) = args.next() {
-        if !literal && arg == "--" {
-            literal = true;
-            continue;
-        }
-        if !literal && (arg == "--help" || arg == "-h") {
-            return Ok(Command::Help);
-        }
-        if !literal && arg == "--build-info" {
-            if args.next().is_some() {
-                bail!("--build-info takes no other arguments");
-            }
-            return Ok(Command::BuildInfo);
-        }
-        if !literal && arg == "--uninstall-data" {
-            // Standalone: never combined with a document or vault launch.
-            let rest: Vec<_> = args.by_ref().collect();
-            return match rest
-                .iter()
-                .map(|a| a.to_str())
-                .collect::<Vec<_>>()
-                .as_slice()
-            {
-                [] => Ok(Command::UninstallData { assume_yes: false }),
-                [Some("--yes")] => Ok(Command::UninstallData { assume_yes: true }),
-                _ => bail!("--uninstall-data accepts only --yes"),
+    // Pass only the fields owned by the CLI and keep the rest of the launch
+    // context (session, diagnostics, test hooks) attached to the shell options.
+    macro_rules! parse_cli_fields {
+        ($($field:ident),+ $(,)?) => {{
+            let cli = reader_cli::Options {
+                $($field: std::mem::take(&mut opts.$field)),+
             };
-        }
-        let mut value = || {
-            args.next()
-                .context("An option is missing its required value")
-        };
-        if !literal {
-            match arg.to_str() {
-                Some("--restore-vault-window") => {
-                    let root = PathBuf::from(value()?);
-                    let note = value()?
-                        .into_string()
-                        .map_err(|_| anyhow::anyhow!("Note path must be UTF-8"))?;
-                    opts.restart_windows
-                        .push(super::reader_update_restart::Window::Vault {
-                            root,
-                            note: Some(note).filter(|note| !note.is_empty()),
-                        });
-                    continue;
+            match reader_cli::parse_args(args, cli, cfg!(all(unix, feature = "brain")))? {
+                reader_cli::Command::Help => Ok(Command::Help),
+                reader_cli::Command::BuildInfo => Ok(Command::BuildInfo),
+                reader_cli::Command::UninstallData { assume_yes } => {
+                    Ok(Command::UninstallData { assume_yes })
                 }
-                Some("--restore-quick-window") => {
-                    let root = PathBuf::from(value()?);
-                    let note = value()?
-                        .into_string()
-                        .map_err(|_| anyhow::anyhow!("Note path must be UTF-8"))?;
-                    opts.restart_windows
-                        .push(super::reader_update_restart::Window::Quick {
-                            root,
-                            note: Some(note).filter(|note| !note.is_empty()),
-                        });
-                    continue;
+                reader_cli::Command::Launch(cli) => {
+                    $(opts.$field = cli.$field;)+
+                    Ok(Command::Launch(Box::new(opts)))
                 }
-                Some("--restore-file-window") => {
-                    opts.restart_windows
-                        .push(super::reader_update_restart::Window::File {
-                            path: PathBuf::from(value()?),
-                        });
-                    continue;
-                }
-                Some("--reopen") => {
-                    let requests = super::reader_instance::parse_reopen(&value()?)?;
-                    if let Some(landings) =
-                        okilum_shell_platform::reader_instance::restart_landings(&requests)
-                    {
-                        opts.restart_landings = landings;
-                    } else {
-                        opts.reopen = requests;
-                    }
-                    continue;
-                }
-                Some("--update-restart-attempt") => {
-                    opts.update_restart_attempt = value()?.into_string().ok();
-                    continue;
-                }
-                Some("--vault") => {
-                    explicit_reader = true;
-                    explicit_vault = true;
-                    opts.vault = Some(value()?.into());
-                    continue;
-                }
-                Some("--new-draft") => {
-                    opts.new_draft = true;
-                    continue;
-                }
-                Some("--single-file") => {
-                    explicit_reader = true;
-                    opts.single_file = true;
-                    continue;
-                }
-                Some("--index-dir") => {
-                    opts.index_dir = Some(value()?.into());
-                    continue;
-                }
-                Some("--note") => {
-                    explicit_reader = true;
-                    let note = value()?
-                        .into_string()
-                        .map_err(|_| anyhow::anyhow!("Note path must be UTF-8"))?;
-                    opts.note = Some(okilum_core::vault::note_path(Path::new(&note)));
-                    continue;
-                }
-                Some("--query") => {
-                    opts.query = Some(
-                        value()?
-                            .into_string()
-                            .map_err(|_| anyhow::anyhow!("Query must be UTF-8"))?,
-                    );
-                    continue;
-                }
-                Some("--managed-workspace") => {
-                    opts.managed_workspace = true;
-                    continue;
-                }
-                Some("--brain-endpoint") => {
-                    let address: std::net::SocketAddr =
-                        value()?.to_str().context("Invalid endpoint")?.parse()?;
-                    if !address.ip().is_loopback() {
-                        bail!("--brain-endpoint requires a loopback IP:PORT");
-                    }
-                    opts.brain_endpoint = Some(address);
-                    continue;
-                }
-                Some("--html") => {
-                    opts.use_html = true;
-                    continue;
-                }
-                Some("--jump") => {
-                    opts.jump = true;
-                    continue;
-                }
-                Some("--copy-source") => {
-                    opts.copy_source = true;
-                    continue;
-                }
-                Some("--no-history") => {
-                    opts.no_history = true;
-                    continue;
-                }
-                Some(s) if s.starts_with('-') => bail!("Unknown option: {s}"),
-                _ => {}
             }
-        }
-        // `okilum okilum://…` (OS handlers pass the clicked link) (#1049).
-        if !literal && arg.to_str().is_some_and(|a| has_scheme(a, "okilum:")) {
-            if opts
-                .link
-                .replace(arg.to_string_lossy().into_owned())
-                .is_some()
-            {
-                bail!("Open one link per CLI invocation");
-            }
-            continue;
-        }
-        // `%u` in the .desktop file may hand a local file as a file: URL.
-        let arg = match arg.to_str() {
-            Some(a) if !literal && has_scheme(a, "file:") => file_url_path(a)?.into_os_string(),
-            _ => arg,
-        };
-        // Several log files open together in one view (#1160); anything
-        // else is one path per invocation.
-        let path = PathBuf::from(arg);
-        match &positional {
-            None => positional = Some(path),
-            Some(first)
-                if okilum_core::log::is_log_path(first) && okilum_core::log::is_log_path(&path) =>
-            {
-                opts.extra_logs.push(path)
-            }
-            Some(_) => {
-                bail!("Open one file or folder per CLI invocation; several log files open together")
-            }
-        }
+        }};
     }
-    if opts.new_draft {
-        if explicit_reader
-            || positional.is_some()
-            || opts.link.is_some()
-            || !opts.restart_windows.is_empty()
-            || opts.brain_endpoint.is_some()
-            || opts.managed_workspace
-        {
-            bail!("--new-draft cannot be combined with another launch target");
-        }
-        opts.vault = None;
-    }
-    if !opts.restart_windows.is_empty() {
-        if positional.is_some()
-            || explicit_reader
-            || opts.link.is_some()
-            || opts.brain_endpoint.is_some()
-            || opts.managed_workspace
-        {
-            bail!("Update window restoration cannot be combined with another launch target");
-        }
-        opts.vault = None;
-    }
-    #[cfg(not(all(unix, feature = "brain")))]
-    if opts.brain_endpoint.is_some() || opts.managed_workspace {
-        bail!("Brain and managed workspace are unavailable in this Reader build");
-    }
-    if opts.brain_endpoint.is_some() || opts.managed_workspace {
-        if positional.is_some() || explicit_reader {
-            bail!("A Reader path cannot be combined with a managed launch");
-        }
-        // An explicit managed launch takes precedence over inherited Reader defaults.
-        opts.vault = None;
-    }
-    if opts.single_file {
-        if explicit_vault {
-            bail!("--single-file cannot be combined with --vault");
-        }
-        if opts.link.is_some() {
-            bail!("--single-file cannot be combined with a link");
-        }
-        if positional.is_none() {
-            bail!("--single-file requires a file path");
-        }
-        // An explicit single-file launch takes precedence over inherited OKILUM_VAULT.
-        opts.vault = None;
-    }
-    if let Some(path) = positional {
-        if opts.note.is_some() {
-            bail!("A positional path cannot be combined with --note");
-        }
-        if opts.jump {
-            bail!("--jump cannot replace an explicitly requested document");
-        }
-        opts.open_path = Some(path);
-    } else if opts.vault.is_some() {
-        if opts
-            .note
-            .as_ref()
-            .is_some_and(|note| Path::new(note).is_absolute())
-        {
-            bail!("--note must be relative to --vault");
-        }
-    } else if opts.note.is_some() {
-        bail!("--note requires --vault");
-    }
-    Ok(Command::Launch(Box::new(opts)))
+    parse_cli_fields!(
+        restart_windows,
+        restart_landings,
+        reopen,
+        update_restart_attempt,
+        vault,
+        new_draft,
+        single_file,
+        index_dir,
+        note,
+        query,
+        managed_workspace,
+        brain_endpoint,
+        use_html,
+        jump,
+        copy_source,
+        no_history,
+        link,
+        extra_logs,
+        open_path,
+    )
 }
 
 /// Compute without touching the filesystem; preparation validates before writes.
@@ -541,26 +326,11 @@ fn new_vault(cx: &mut App) {
 
 pub(crate) fn dispatch_urls(urls: Vec<String>, cx: &mut App) {
     for url in urls {
-        if has_scheme(&url, "okilum:") {
-            open_deep_link(&url, cx);
-            continue;
-        }
-        if let Some(url) = url.strip_prefix(VAULT_URL_PREFIX) {
-            match file_url_path(url) {
-                Ok(path) => dispatch_vault(&path, cx),
-                Err(error) => show_error(error, cx),
-            }
-            continue;
-        }
-        if let Some(url) = url.strip_prefix(SINGLE_FILE_URL_PREFIX) {
-            match file_url_path(url) {
-                Ok(path) => dispatch_single_file(&path, cx),
-                Err(error) => show_error(error, cx),
-            }
-            continue;
-        }
-        match file_url_path(&url) {
-            Ok(path) => dispatch_path(&path, cx),
+        match UrlTarget::parse(&url) {
+            Ok(UrlTarget::Link(link)) => open_deep_link(link, cx),
+            Ok(UrlTarget::Vault(root)) => dispatch_vault(&root, cx),
+            Ok(UrlTarget::SingleFile(path)) => dispatch_single_file(&path, cx),
+            Ok(UrlTarget::Path(path)) => dispatch_path(&path, cx),
             Err(error) => show_error(error, cx),
         }
     }
@@ -619,20 +389,7 @@ fn known_roots(cx: &App) -> Vec<PathBuf> {
 
 /// [`known_roots`] with the reading history in `directory`.
 fn known_roots_from(directory: Option<&Path>, cx: &App) -> Vec<PathBuf> {
-    let mut roots = reusable_roots(cx);
-    if let Some(directory) = directory {
-        if let Ok(history) = super::reader_history::ReadingHistory::known_vault_roots(directory) {
-            for root in history {
-                if !roots.contains(&root) {
-                    roots.push(root);
-                }
-            }
-        }
-    }
-    roots
-        .into_iter()
-        .map(|root| root.canonicalize().unwrap_or(root))
-        .collect()
+    okilum_shell_kit::reader_open::known_roots(reusable_roots(cx), directory)
 }
 
 /// Open an external `okilum:` link (#1049). Links only navigate: they open a
@@ -715,12 +472,8 @@ fn open_deep_link_among(link: &str, known: &[PathBuf], cx: &mut App) {
         // a single-file view. Its folder is asked about once, like a vault,
         // and never becomes one.
         Resolution::SingleFile { file, position } => {
-            let (Some(root), Some(note)) = (
-                file.parent().map(Path::to_path_buf),
-                file.file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_owned),
-            ) else {
+            let Some((root, note)) = okilum_shell_kit::reader_open::single_file_target(&file)
+            else {
                 return show_error(anyhow::anyhow!("This file couldn\u{2019}t be opened."), cx);
             };
             let opts = super::Opts {
@@ -1012,12 +765,7 @@ pub(crate) fn open_outside_file_read_only(path: &Path, cx: &mut App) {
     if !path.is_file() {
         return show_error(anyhow::anyhow!("This file couldn\u{2019}t be opened."), cx);
     }
-    let (Some(root), Some(note)) = (
-        path.parent().map(Path::to_path_buf),
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned),
-    ) else {
+    let Some((root, note)) = okilum_shell_kit::reader_open::single_file_target(path) else {
         return show_error(anyhow::anyhow!("This file couldn\u{2019}t be opened."), cx);
     };
     let opts = super::Opts {
@@ -1036,16 +784,6 @@ pub(crate) fn open_outside_file_read_only(path: &Path, cx: &mut App) {
         confirm_link_vault(root, opts, cx);
     }
 }
-
-/// Prefix the Finder Service puts on its folder URL so the shared open queue
-/// can tell «Open in Okilum as Vault» from an ordinary folder open (#3098).
-/// No OS route delivers this scheme; at most it opens a folder as a vault,
-/// which the user can always do.
-pub(crate) const VAULT_URL_PREFIX: &str = "okilum-open-as-vault+";
-
-/// Prefix the Finder Service puts on its file URL so the shared open queue
-/// can tell «Open in Okilum as Single File» from an ordinary file open (#3264).
-pub(crate) const SINGLE_FILE_URL_PREFIX: &str = "okilum-open-as-single-file+";
 
 #[derive(Default)]
 struct OpeningDrafts(Vec<PathBuf>);
@@ -1453,63 +1191,43 @@ impl Render for VaultDestination {
 }
 
 fn focus_existing(opts: &super::Opts, cx: &mut App) -> bool {
-    if opts.single_file && opts.prefer_quick_viewer {
+    use okilum_shell_kit::reader_open::ReuseTarget;
+
+    let Some(target) = ReuseTarget::new(
+        opts.vault.as_deref(),
+        opts.note.as_deref(),
+        opts.single_file,
+        opts.prefer_quick_viewer,
+    ) else {
         return false;
-    }
+    };
     let active_window = cx.active_window();
     let last_reader = cx
         .try_global::<LastReader>()
         .and_then(|last| last.0.as_ref().map(|weak| weak.entity_id()));
+    let windows = cx.windows();
     let existing = cx.try_global::<Readers>().and_then(|readers| {
-        let mut best: Option<(u8, Entity<super::Reader>, AnyWindowHandle, Option<String>)> = None;
-        for (weak, root) in readers.0.iter().rev() {
-            let Some(reader) = weak.upgrade() else {
-                continue;
-            };
-            let state = reader.read(cx);
-            if state.single_file || !cx.windows().contains(&state.reader_window) {
-                continue;
-            }
-            let note = if opts.single_file {
-                let Some(path) = opts
-                    .vault
-                    .as_ref()
-                    .and_then(|v| opts.note.as_ref().map(|n| v.join(n)))
-                else {
-                    continue;
-                };
-                let Ok(relative) = path.strip_prefix(root) else {
-                    continue;
-                };
-                Some(okilum_core::vault::note_path(relative))
-            } else {
-                if opts.vault.as_ref() != Some(root) {
-                    continue;
+        // max_by_key keeps the last registered window when the ranks tie.
+        readers
+            .0
+            .iter()
+            .filter_map(|(weak, root)| {
+                let reader = weak.upgrade()?;
+                let state = reader.read(cx);
+                if state.single_file || !windows.contains(&state.reader_window) {
+                    return None;
                 }
-                opts.note.clone()
-            };
-            // Prefer a window already showing the target note, then the most
-            // recently focused window, then registration order.
-            let rank = if note
-                .as_deref()
-                .is_some_and(|target| state.selected_file() == target)
-            {
-                3
-            } else if Some(state.reader_window) == active_window {
-                2
-            } else if last_reader == Some(reader.entity_id()) {
-                1
-            } else {
-                0
-            };
-            if best
-                .as_ref()
-                .is_none_or(|(best_rank, ..)| rank > *best_rank)
-            {
-                best = Some((rank, reader.clone(), state.reader_window, note));
-            }
-        }
-        best.map(|(_, reader, handle, note)| (reader, handle, note))
+                let (rank, note) = target.match_window(
+                    root,
+                    state.selected_file(),
+                    Some(state.reader_window) == active_window,
+                    Some(reader.entity_id()) == last_reader,
+                )?;
+                let handle = state.reader_window;
+                Some((rank, reader, handle, note))
+            })
+            .max_by_key(|(rank, ..)| *rank)
+            .map(|(_, reader, handle, note)| (reader, handle, note))
     });
     let Some((reader, handle, note)) = existing else {
         return false;
