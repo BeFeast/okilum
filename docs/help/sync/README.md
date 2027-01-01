@@ -33,7 +33,9 @@ it does not currently serve this Help page. The separate [hosted tutorial](https
 has its page source in `web/sync-tutorial/index.html`. Publish that page alongside
 the existing `okilum-sync-tutorial.mp4`, which matches the bundled SHA-256.
 
-The hosted source includes Windows pairing steps. For
+The hosted source includes Windows pairing steps. Because Windows notifications
+have no action buttons, Step 3 directs the user back to Okilum on the first
+computer to verify the `Device ID` and select *Approve* in-app. For
 [#3535](https://git.oklabs.uk/BeFeast/okilum/issues/3535), add the Windows player
 and English WebVTT track to that section only after the recording from
 [#3534](https://git.oklabs.uk/BeFeast/okilum/issues/3534) is available. Use a clip
