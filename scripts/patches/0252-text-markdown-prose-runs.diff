@@ -1,0 +1,247 @@
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index 0a5e8127..25a3039e 100644
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -949,38 +949,34 @@ enum InlineGroup<'a> {
+ /// text. Pair the formatting tags this renderer knows with their closing tag
+ /// among the siblings and treat what lies between as a marked run, the same
+ /// way `**x**` is handled.
+-fn inline_groups(children: &[Node]) -> Vec<InlineGroup<'_>> {
+-    let mut groups = Vec::with_capacity(children.len());
+-    let mut ix = 0;
+-    while ix < children.len() {
+-        if let Some((false, name, _)) = inline_html_tag(&children[ix])
+-            && name == "q"
+-            && let Some(close) = matching_close_tag(children, ix, &name)
+-        {
+-            groups.push(InlineGroup::Quoted(
+-                &children[ix],
+-                &children[ix + 1..close],
+-                &children[close],
+-            ));
+-            ix = close + 1;
+-            continue;
+-        }
+-        if let Some((false, name, attrs)) = inline_html_tag(&children[ix])
+-            && let Some(mark) = inline_html_mark(&name, attrs)
+-        {
+-            // A tag left open ends with its container, as in HTML.
+-            let Some(close) = matching_close_tag(children, ix, &name) else {
+-                groups.push(InlineGroup::Marked(Box::new(mark), &children[ix + 1..]));
+-                break;
+-            };
+-            groups.push(InlineGroup::Marked(Box::new(mark), &children[ix + 1..close]));
+-            ix = close + 1;
+-            continue;
++fn inline_groups(children: &[Node]) -> impl Iterator<Item = InlineGroup<'_>> {
++    let mut index = 0;
++    std::iter::from_fn(move || {
++        let node = children.get(index)?;
++        let start = index;
++        index += 1;
++        if let Some((false, name, attrs)) = inline_html_tag(node) {
++            if name == "q"
++                && let Some(close) = matching_close_tag(children, start, &name)
++            {
++                index = close + 1;
++                return Some(InlineGroup::Quoted(
++                    node,
++                    &children[start + 1..close],
++                    &children[close],
++                ));
++            }
++            if let Some(mark) = inline_html_mark(&name, attrs) {
++                let close = matching_close_tag(children, start, &name);
++                index = close.map_or(children.len(), |close| close + 1);
++                return Some(InlineGroup::Marked(
++                    Box::new(mark),
++                    &children[start + 1..close.unwrap_or(children.len())],
++                ));
++            }
+         }
+-        groups.push(InlineGroup::Node(&children[ix]));
+-        ix += 1;
+-    }
+-    groups
++        Some(InlineGroup::Node(node))
++    })
+ }
+
+ thread_local! {
+@@ -1137,7 +1133,7 @@ fn parse_inline_children(
+     paragraph: &mut Paragraph,
+     children: &[Node],
+     cx: &mut NodeContext,
+-) -> String {
++) {
+     for group in inline_groups(children) {
+         match group {
+             InlineGroup::Node(child) => {
+@@ -1151,22 +1147,21 @@ fn parse_inline_children(
+             }
+         }
+     }
+-    normalize_inline_boundaries(paragraph)
++    normalize_inline_boundaries(paragraph);
+ }
+
+ /// Drops a text node's leading white space when the previous rendered
+ /// character is white space or a line break, so a run folded inside its node
+ /// stays one space across a dropped HTML comment, and nothing follows a
+ /// `<br>` or a hard break indented by the space the line ending became
+-/// (#3710). Returns the paragraph's rendered text.
++/// (#3710).
+ ///
+ /// The source mapping shifts with the trim: the removed white space's
+ /// segments and marks drop or shrink with it, so selection and copy still
+ /// land on the source the surviving characters were drawn from.
+-fn normalize_inline_boundaries(paragraph: &mut Paragraph) -> String {
++fn normalize_inline_boundaries(paragraph: &mut Paragraph) {
+     let mut at_line_start = true;
+     let mut previous_white_space = false;
+-    let mut text = String::new();
+
+     for node in &mut paragraph.children {
+         if node.custom.is_some() || node.image.is_some() {
+@@ -1182,7 +1177,6 @@ fn normalize_inline_boundaries(paragraph: &mut Paragraph) -> String {
+             // run after it is trimmed whether or not the break is marked.
+             at_line_start = true;
+             previous_white_space = false;
+-            text.push('\n');
+             continue;
+         }
+         let leading = node.text.len() - node.text.trim_start_matches([' ', '\t']).len();
+@@ -1204,13 +1198,11 @@ fn normalize_inline_boundaries(paragraph: &mut Paragraph) -> String {
+         }
+         at_line_start = false;
+         previous_white_space = node.text.ends_with([' ', '\t']);
+-        text.push_str(&node.text);
+     }
+
+     paragraph
+         .children
+         .retain(|node| node.custom.is_some() || node.image.is_some() || !node.text.is_empty());
+-    text
+ }
+
+ /// Removes the first `count` bytes of white space from the node's text,
+@@ -1331,17 +1323,19 @@ fn is_east_asian_wide(c: char) -> bool {
+ /// a run continued from the end of the existing text (#3710).
+ fn push_collapsed_white_space(collapsed: &mut String, text: &str) {
+     let mut in_white_space = collapsed.ends_with(' ');
+-    for ch in text.chars() {
+-        if matches!(ch, ' ' | '\t') {
++    let mut start = 0;
++    for (index, byte) in text.bytes().enumerate() {
++        let white_space = matches!(byte, b' ' | b'\t');
++        if white_space && (in_white_space || byte == b'\t') {
++            collapsed.push_str(&text[start..index]);
+             if !in_white_space {
+                 collapsed.push(' ');
+-                in_white_space = true;
+             }
+-        } else {
+-            collapsed.push(ch);
+-            in_white_space = false;
++            start = index + 1;
+         }
++        in_white_space = white_space;
+     }
++    collapsed.push_str(&text[start..]);
+ }
+
+ fn parse_table_row(source: &str, table: &mut Table, node: &mdast::TableRow, cx: &mut NodeContext) {
+@@ -1654,6 +1648,23 @@ fn aligned_source_segments(
+         .map_or(0, |newline| newline + 1);
+
+     while rendered_start < rendered.len() {
++        let matching = ordinary_aligned_prefix(
++            &raw.as_bytes()[raw_cursor..],
++            &rendered.as_bytes()[rendered_start..],
++        );
++        if matching != 0 {
++            push_source_segment(
++                &mut segments,
++                SourceSegment {
++                    rendered: rendered_start..rendered_start + matching,
++                    source: source_offset + raw_cursor..source_offset + raw_cursor + matching,
++                    linear: true,
++                },
++            );
++            rendered_start += matching;
++            raw_cursor += matching;
++            continue;
++        }
+         if decode_entities && entity_cursor != Some(raw_cursor) {
+             entity = decoded_entity(&raw[raw_cursor..]);
+             entity_cursor = Some(raw_cursor);
+@@ -1741,6 +1752,25 @@ fn aligned_source_segments(
+     segments
+ }
+
++/// Equal ASCII bytes before anything that may need special source alignment.
++/// A space before horizontal whitespace or a line ending still goes through
++/// the general path: it may stand for a soft break rather than a literal space.
++fn ordinary_aligned_prefix(raw: &[u8], rendered: &[u8]) -> usize {
++    let mut matched = 0;
++    for (&source, &visible) in raw.iter().zip(rendered) {
++        if source != visible
++            || !source.is_ascii()
++            || matches!(source, b'&' | b'\\' | b'\t' | b'\r' | b'\n')
++            || (source == b' '
++                && matches!(raw.get(matched + 1), Some(b' ' | b'\t' | b'\r' | b'\n')))
++        {
++            break;
++        }
++        matched += 1;
++    }
++    matched
++}
++
+ fn source_char_offset(
+     raw: &str,
+     raw_cursor: usize,
+@@ -1947,7 +1977,13 @@ fn parse_paragraph(
+
+     match node {
+         Node::Paragraph(val) => {
+-            text.push_str(&parse_inline_children(source, paragraph, &val.children, cx));
++            parse_inline_children(source, paragraph, &val.children, cx);
++            return paragraph
++                .children
++                .iter()
++                .filter(|node| node.custom.is_none() && node.image.is_none())
++                .map(|node| node.text.as_ref())
++                .collect();
+         }
+         Node::Text(val) => {
+             // A CommonMark *soft* break lives inside this value as a plain
+@@ -4269,6 +4305,28 @@ mod tests {
+         assert_eq!(select_rendered_range(source, 2..7), 2..7);
+     }
+
++    #[test]
++    fn source_alignment_between_prose_runs_preserves_special_segments() {
++        let raw = "a  \nb &amp; c\\* é";
++        let rendered = "a b & c* é";
++        let segments = aligned_source_segments(raw, rendered, 0, true, true);
++        let ranges: Vec<_> = segments
++            .into_iter()
++            .map(|segment| (segment.rendered, segment.source, segment.linear))
++            .collect();
++        assert_eq!(
++            ranges,
++            [
++                (0..1, 0..1, true),
++                (1..4, 3..6, true),
++                (4..5, 6..11, false),
++                (5..7, 11..13, true),
++                (7..8, 13..15, false),
++                (8..11, 15..18, true),
++            ]
++        );
++    }
++
+     #[test]
+     fn source_alignment_compacts_long_whitespace_runs() {
+         for raw in [
