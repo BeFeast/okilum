@@ -332,6 +332,7 @@ run_tests okilum-shell --test=reader reader_loading::quick_view_tests::quick_fol
 
 # #1986: retained deleted/returned notes and navigation choices on native macOS.
 run_tests okilum-shell --test=reader reader_editor::open_note_sync::tests::
+run_tests okilum-shell-kit --lib reader_deleted_note::tests::
 run_tests okilum-shell --test=reader reader_deleted_note::tests::
 cargo_args=("${base_cargo_args[@]}")
 run_tests okilum-sync-controller --lib direct::origin::tests::

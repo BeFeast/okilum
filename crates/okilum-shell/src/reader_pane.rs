@@ -155,7 +155,7 @@ pub(super) struct Surface {
     pub deleted_note: Option<reader_deleted_note::DeletedNote>,
     /// The person chose Don't Save / Save As for exactly this document and
     /// navigation generation; leaving it no longer asks.
-    pub deleted_note_leaving: Option<(PathBuf, String, u64)>,
+    pub deleted_note_leaving: Option<reader_deleted_note::NavigationGuard>,
 
     /// The Find field's subscription for a surface made after startup; the
     /// first surface's lives with the Reader's own subscriptions.
