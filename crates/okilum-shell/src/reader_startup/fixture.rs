@@ -349,7 +349,7 @@ impl StartupEntry {
         cx.update(|cx| {
             let window = cx
                 .global::<Startup>()
-                .entry
+                .entry_window()
                 .expect("the start screen is up");
             let entity = window
                 .downcast::<Root>()
