@@ -2830,6 +2830,12 @@ impl Reader {
                 editing.save_failed = true;
                 diagnostic_error!("Autosave failed: {error:#}");
                 self.link_notice = Some(file_access_notice(error).into());
+                // The text is in the file although the save failed: recovery
+                // must carry it as the base before anything else is typed.
+                if let Some(write) = editing.store.adopt_published_queued() {
+                    editing.recovery_pending = Some(recovery::Pending::new(write));
+                    self.flush_focus_recovery(cx);
+                }
             }
         }
         if focus_followup {
