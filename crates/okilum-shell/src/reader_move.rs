@@ -4,10 +4,9 @@ use super::*;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
 use gpui_component::{notification::Notification, WindowExt};
-use okilum_core::{
-    file_editor::{EditorLock, FileEditor},
-    link_rewrite::{Operation, Preview},
-    note_move::MovePlan,
+use okilum_core::link_rewrite::{Operation, Preview};
+use okilum_shell_kit::reader_move::{
+    changes_after_move, prepare_destination, prepare_link_preview, MoveGuards, PreparedMove,
 };
 
 pub(super) use okilum_shell_text::reader_move::display_name;
@@ -39,9 +38,7 @@ struct PendingMove {
     was_editing: bool,
     from_inbox: bool,
     current: String,
-    // In read mode hold the same path lock as source editing throughout preview.
-    guard: Option<FileEditor>,
-    destination_guard: Option<EditorLock>,
+    guards: Option<MoveGuards>,
 }
 
 pub(super) struct Renaming {
@@ -466,40 +463,15 @@ impl Reader {
     ) -> anyhow::Result<()> {
         self.check_move_editors(&[from.to_owned()], cx)?;
         let metadata = std::fs::symlink_metadata(self.vault_root.join(from))?;
-        let directory = metadata.is_dir();
-        let link = metadata.file_type().is_symlink();
         let edited = self.edited_in_any_pane(from, cx);
-        let state = self
-            .session_directory
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("No recovery storage is available"))?;
-        let guard = if !directory && !link && !edited {
-            let editor =
-                FileEditor::open(&self.vault_root.join(from), &state.join("editor-drafts"))?;
-            anyhow::ensure!(
-                !editor.dirty(),
-                "Restore and save this note's unsaved draft before moving it"
-            );
-            Some(editor)
-        } else {
-            None
-        };
-        let mut path: PathBuf = destination.components().collect();
-        if !directory && path.extension().is_none() {
-            path.set_extension("md");
-        }
-        let relative = path
-            .strip_prefix(&self.vault_root)
-            .map_err(|_| anyhow::anyhow!("Choose a destination inside the open folder"))?;
-        relative
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("Use a UTF-8 filename"))?;
-        let to = okilum_core::vault::note_path(relative);
-        if !directory && !link {
-            MovePlan::prepare(&self.vault_root, Path::new(from), Path::new(&to))?;
-        }
-        let destination_guard =
-            FileEditor::reserve_destination(&path, &state.join("editor-drafts"))?;
+        let PreparedMove { to, guards } = prepare_destination(
+            &self.vault_root,
+            from,
+            destination,
+            &metadata,
+            edited,
+            self.session_directory.as_deref(),
+        )?;
         let root = self.vault_root.clone();
         let from = from.to_owned();
         let current = self.pane.current_rel.clone();
@@ -530,19 +502,14 @@ impl Reader {
             let worker_from = from.clone();
             let worker_to = to.clone();
             let worker = cx.background_executor().spawn(async move {
-                let result = Preview::prepare_with(
+                let result = prepare_link_preview(
                     &worker_root,
                     &worker_from,
                     &worker_to,
                     index.as_deref(),
+                    expected,
                     &mut |_, _| worker_cancel.check(),
-                )
-                .and_then(|preview| {
-                    if let Some(hash) = expected {
-                        preview.check_inbox_revision(hash)?;
-                    }
-                    Ok(preview)
-                });
+                );
                 if let Ok(preview) = &result {
                     reader_diagnostics::record_move_preview(
                         &worker_root,
@@ -579,8 +546,7 @@ impl Reader {
                             was_editing,
                             from_inbox: expected.is_some(),
                             current,
-                            guard,
-                            destination_guard: Some(destination_guard),
+                            guards: Some(guards),
                         })
                     });
                     match result {
@@ -651,8 +617,7 @@ impl Reader {
                 "Loading changed. Preview again"
             );
             self.check_move_editors(&pending.links.editor_paths(), cx)?;
-            drop(pending.guard.take());
-            drop(pending.destination_guard.take());
+            drop(pending.guards.take());
             let mut selected = pending.links.clone();
             if !update {
                 selected.changes.clear();
@@ -719,46 +684,22 @@ impl Reader {
                     .focused(cx)
                     .filter(|f| header && Some(f) != editor.as_ref());
                 let journal = moved.journal.clone();
-                let mut changes = okilum_core::Changes {
-                    changed: std::collections::BTreeSet::from([pending.to.clone()]),
-                    removed: std::collections::BTreeSet::from([pending.from.clone()]),
-                    ..Default::default()
-                };
-                if pending.links.directory.is_some() {
-                    changes.directories.insert(pending.from.clone());
-                    changes.directories.insert(pending.to.clone());
-                    changes
-                        .changed
-                        .extend(pending.links.affected_paths().iter().map(|p| {
-                            okilum_core::link_rewrite::moved_path(p, &pending.from, &pending.to)
-                        }));
-                }
-                if update {
-                    changes
-                        .changed
-                        .extend(pending.links.changes.iter().map(|c| {
-                            okilum_core::link_rewrite::moved_path(
-                                &c.path,
-                                &pending.from,
-                                &pending.to,
-                            )
-                        }));
-                }
                 if self.vault_root == pending.root {
                     if let Some(opened) = self.inbox_opened.as_mut().filter(|opened| {
                         pending.from_inbox && moved.warning.is_none() && opened.path == pending.from
                     }) {
                         opened.moved_to(pending.to.clone());
                     }
-                    self.queue_vault_mutation(changes, cx);
+                    self.queue_vault_mutation(
+                        changes_after_move(&pending.from, &pending.to, &pending.links, update),
+                        cx,
+                    );
                 }
                 self.tree.note_moved(&pending.from, &pending.to);
                 #[cfg(any(unix, windows))]
                 if self.vault_root == pending.root {
                     self.follow_moved_reminder_note(&pending.from, &pending.to, cx);
                 }
-                drop(pending.guard);
-                drop(pending.destination_guard);
                 for path in self.pane.navigation.history.paths_mut() {
                     *path = okilum_core::link_rewrite::moved_path(path, &pending.from, &pending.to);
                 }
