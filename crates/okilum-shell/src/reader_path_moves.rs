@@ -100,7 +100,7 @@ impl Reader {
             self.follow_archive_cutover(cutover, cx);
         }
         self.remap_shortcuts(plan, cx);
-        for path in &mut self.quick_open.recent {
+        for path in &mut self.quick_open.model.recent {
             plan.remap(path);
         }
         self.recent_switcher.remap(&self.vault_root, plan);

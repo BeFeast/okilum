@@ -46,6 +46,7 @@ pub mod project_icon_dialog;
 pub mod projects_picker;
 pub mod quick_open;
 pub mod quick_open_agent_files_ui;
+pub mod quick_open_model;
 pub mod quick_open_palette_rows_ui;
 pub mod quick_open_results_ui;
 pub mod quit_watchdog;

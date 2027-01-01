@@ -2078,7 +2078,7 @@ impl Reader {
             self.set_backlinks(Vec::new(), true);
         }
         self.quick_open.invalidate();
-        self.quick_open.recent.clear();
+        self.quick_open.model.recent.clear();
         let warm = self.vault.inventory_scanned;
         self.quick_open.inventory = pending.quick_open_inventory.map(Arc::new);
         self.searcher = pending.searcher.map(|searcher| Arc::new(*searcher));
@@ -3011,7 +3011,7 @@ impl Reader {
         self.invalidate_links();
         let opts = Opts {
             force_source_read,
-            reconcile_recent: self.quick_open.recent.clone(),
+            reconcile_recent: self.quick_open.model.recent.clone(),
             vault: Some(self.vault_root.clone()),
             note: Some(self.pane.current_rel.clone()),
             diagnostics: self
@@ -3051,7 +3051,7 @@ impl Reader {
             opts.session_directory = self.session_directory.clone();
         }
         if opts.reconcile_recent.is_empty() {
-            opts.reconcile_recent = self.quick_open.recent.clone();
+            opts.reconcile_recent = self.quick_open.model.recent.clone();
         }
         if let Some(cancel) = self.incremental_cancel.take() {
             cancel.cancel();

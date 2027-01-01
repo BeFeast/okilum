@@ -372,7 +372,7 @@ impl Reader {
         self.pane.built_in_document = built_in;
         self.note_encoding = encoding;
         if !built_in && request.history_index.is_none() {
-            self.quick_open.remember(rel);
+            self.quick_open.model.remember(rel);
         }
         if self.pane.current_rel != rel {
             self.pane.timeline = None;
