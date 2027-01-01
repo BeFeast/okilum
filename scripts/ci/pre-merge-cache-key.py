@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # that set the flags, commands and feature combinations. Each must match a file.
 INPUTS = ("rust-toolchain.toml", "Cargo.lock", "Cargo.toml",
           "scripts/vendor-setup.sh", "scripts/*-setup.py", "scripts/patches/*.diff",
-          "scripts/comrak/*", "scripts/velopack/*", "scripts/gpui-0.3.0/*",
+          "scripts/comrak/*", "scripts/markdown/*", "scripts/velopack/*", "scripts/gpui-0.3.0/*",
           "scripts/ci/pool-pre-merge.sh", "scripts/ci/shell-feature-combos.sh",
           "scripts/ci/pre-merge-native-packages.txt",
           "scripts/ci/prune-workspace-artifacts.py", "scripts/ci/pre-merge-cache-key.py")

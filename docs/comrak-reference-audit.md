@@ -4,7 +4,7 @@ This is parser API groundwork. Reader remains unwired, the fragment cache keeps
 its full-parent-byte key, and this change provides no large-note admission,
 fragment replay, cross-edit reuse or performance acceptance.
 
-`scripts/comrak-setup.py` reconstructs the entire upstream **comrak 0.47.0**
+`scripts/markdown-parsers-setup.py` reconstructs the entire upstream **comrak 0.47.0**
 archive and applies `scripts/comrak/reference-audit.diff` in the generated
 `vendor/comrak-0.47.0` directory. The manifest pins archive checksum, patch checksum
 and the complete resulting source tree. `--verify` refuses missing/changed source;

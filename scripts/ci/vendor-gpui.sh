@@ -4,7 +4,8 @@
 # already pins GPUI 0.3.0, so Cargo only needs the path patches and a clean
 # restore of the pinned vendor lock on exit (vendor-setup.sh --verify).
 # Use as: cargo ... --manifest-path vendor/gpui-component/Cargo.toml "${VENDOR_GPUI[@]}"
-VENDOR_GPUI=()
+# The vendor workspace also needs the Reader parser selected by our root.
+VENDOR_GPUI=(--config "patch.crates-io.markdown.path='$PWD/vendor/markdown-1.0.0'")
 for crate in gpui gpui_platform_linux gpui_platform_macos gpui_platform_apple gpui_platform_windows gpui_renderer_d3d11 gpui_renderer_wgpu; do
     VENDOR_GPUI+=(--config "patch.crates-io.$crate.path='$PWD/vendor/$crate-0.3.0'")
 done

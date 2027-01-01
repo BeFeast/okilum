@@ -387,7 +387,7 @@ exec cat
             # Isolate the GPUI reset contract from the independent canonical
             # parser setup. Record that dependency invocation without networking
             # or substituting fake parser sources into a production build.
-            (scripts / 'comrak-setup.py').write_text(
+            (scripts / 'markdown-parsers-setup.py').write_text(
                 'from pathlib import Path\nimport json, sys\n'
                 'with Path(__file__).with_name("parser-calls.jsonl").open("a") as log:\n'
                 '    log.write(json.dumps(sys.argv[1:]) + "\\n")\n')

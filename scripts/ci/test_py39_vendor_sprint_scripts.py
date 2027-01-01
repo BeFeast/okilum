@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # Invoked by scripts/vendor-setup.sh and scripts/dev/okilum-sprint.sh on macOS Sprint.
 VENDOR_SCRIPTS = (
-    "scripts/comrak-setup.py",
+    "scripts/markdown-parsers-setup.py",
     "scripts/velopack-setup.py",
     "scripts/gpui-0.3.0-setup.py",
 )
