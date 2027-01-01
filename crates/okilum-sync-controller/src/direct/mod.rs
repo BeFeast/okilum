@@ -248,6 +248,10 @@ struct Shared {
     /// closing that removal by readmission (#3079): once a close is saved, no
     /// further effect of the closed removal starts.
     removal_effects: Mutex<()>,
+    /// Serializes choosing and saving the record of a received removal
+    /// (#3194). Taken before `removal_effects` and `db`, and never held
+    /// while a removal is applied.
+    removal_record: Mutex<()>,
     #[cfg(test)]
     removal_hook: Mutex<Option<RemovalHook>>,
     connection_watch: Mutex<addresses::ConnectionWatch>,
@@ -465,6 +469,7 @@ impl Controller {
                 observation_generation: Uuid::new_v4(),
                 transfer_lock: Mutex::new(()),
                 removal_effects: Mutex::new(()),
+                removal_record: Mutex::new(()),
                 #[cfg(test)]
                 removal_hook: Mutex::new(None),
                 policy_revisions: Mutex::new(BTreeMap::new()),

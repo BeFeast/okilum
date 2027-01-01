@@ -79,6 +79,13 @@ pub(super) struct Removal {
     /// those grants (#3105).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     relayed: BTreeMap<Uuid, BTreeSet<String>>,
+    /// The removal ID this part was delivered under, when that ID already
+    /// named a record of other vaults here. One decision can reach this
+    /// computer through several relays, each the owner of its own vaults.
+    /// Every part is a record with its own ID and a fixed set of vaults, so
+    /// it is applied, relayed, acknowledged and closed on its own (#3194).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part_of: Option<Uuid>,
 }
 /// An admission epoch: raised by every readmission. Ordered by counter, then
 /// by the readmitting computer's device, so two computers that readmit the
@@ -622,7 +629,70 @@ impl Removal {
             delivered: BTreeMap::new(),
             undo: None,
             relayed: BTreeMap::new(),
+            part_of: None,
         }
+    }
+    /// Whether this record holds removal `id` as delivered, or a part of it.
+    fn carries_decision(&self, id: Uuid) -> bool {
+        self.id == id || self.part_of == Some(id)
+    }
+}
+/// The record one delivery of a removal belongs to here (#3194).
+struct Part {
+    id: Uuid,
+    /// The delivered removal ID, when this record has its own.
+    part_of: Option<Uuid>,
+    /// The vaults a new record takes from this delivery.
+    vaults: BTreeSet<String>,
+}
+/// Finds the record for the `vaults` that `sender` delivers under removal
+/// `id`. A delivery through another relay names vaults that no record of this
+/// decision covers yet: they get a new part, and do not pass for a replay.
+fn part_for(
+    db: &Database,
+    sender: Uuid,
+    id: Uuid,
+    device: &str,
+    vaults: &BTreeSet<String>,
+) -> Part {
+    let parts: Vec<&Removal> = db
+        .removals
+        .iter()
+        .filter(|r| r.carries_decision(id))
+        .collect();
+    // Without a live pairing there is nothing to apply. A record without
+    // vaults, or of another computer, keeps answering for its ID alone.
+    let separable = !parts.is_empty()
+        && parts
+            .iter()
+            .all(|r| r.device == device && !r.vaults.is_empty())
+        && db.peers.contains_key(&sender);
+    let missing: BTreeSet<String> = vaults
+        .iter()
+        .filter(|v| {
+            separable
+                && !parts.iter().any(|r| r.vaults.contains(*v))
+                && knows(db, sender, v)
+                && db.attached.iter().any(|a| a.folder_id == **v)
+        })
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        return Part {
+            id: Uuid::new_v4(),
+            part_of: Some(id),
+            vaults: missing,
+        };
+    }
+    // Unfinished parts first, then those this delivery names completely.
+    let known = parts
+        .iter()
+        .filter(|r| !r.vaults.is_disjoint(vaults))
+        .min_by_key(|r| (r.local_applied, !r.vaults.is_subset(vaults)));
+    Part {
+        id: known.map_or(id, |r| r.id),
+        part_of: known.and_then(|r| r.part_of),
+        vaults: vaults.clone(),
     }
 }
 /// Applied removals of `device` that are still open: the ids a removed
@@ -1261,7 +1331,7 @@ impl Controller {
             let mut acted = false;
             if let Some(owned) = scope.get(&None).cloned() {
                 if !owned.is_empty() {
-                    self.queue_removal(Uuid::new_v4(), device, owned, None, None)?;
+                    self.queue_removal(Uuid::new_v4(), device, owned, None, None, None)?;
                     acted = true;
                 }
             }
@@ -1272,7 +1342,7 @@ impl Controller {
                 }
             }
             if !acted {
-                self.queue_removal(Uuid::new_v4(), device, BTreeSet::new(), None, None)?;
+                self.queue_removal(Uuid::new_v4(), device, BTreeSet::new(), None, None, None)?;
             }
         }
         self.reconcile_removals()?;
@@ -1288,6 +1358,7 @@ impl Controller {
         requested: BTreeSet<String>,
         sender: Option<Uuid>,
         epoch: Option<Epoch>,
+        part_of: Option<Uuid>,
     ) -> Result<()> {
         self.check()?;
         ensure!(valid(device) && !id.is_nil(), "Invalid removal identity");
@@ -1365,9 +1436,7 @@ impl Controller {
             );
         }
         #[cfg(test)]
-        if let Some(hook) = self.shared.removal_hook.lock().unwrap().clone() {
-            hook("queue", id);
-        }
+        self.removal_stage("queue", id);
         let mut db = self.shared.db.lock().unwrap();
         // A closed delivery of the same removal may have arrived during the
         // daemon inspection above (#3079); keep that record, never add another.
@@ -1408,7 +1477,14 @@ impl Controller {
         } else {
             epoch
         };
-        let older = stale_for(&db, device, epoch.as_ref(), &current, Some(&vaults), false);
+        // A readmission closes the whole decision. A part that arrives after
+        // another part was closed never takes effect (#3194).
+        let older = stale_for(&db, device, epoch.as_ref(), &current, Some(&vaults), false)
+            || part_of.is_some_and(|whole| {
+                db.removals
+                    .iter()
+                    .any(|r| r.carries_decision(whole) && r.superseded())
+            });
         db.removals.push(Removal {
             id,
             device: device.to_owned(),
@@ -1423,6 +1499,7 @@ impl Controller {
             delivered: BTreeMap::new(),
             undo: None,
             relayed,
+            part_of,
         });
         if older {
             if let Some(added) = db.removals.last_mut() {
@@ -1510,6 +1587,9 @@ impl Controller {
             let _effects = self.shared.removal_effects.lock().unwrap();
             let mut db = self.shared.db.lock().unwrap();
             ensure!(valid(&device) && !id.is_nil(), "Invalid removal identity");
+            let delivered = id;
+            let part = part_for(&db, scope, delivered, &device, &vaults);
+            let id = part.id;
             if let Some(known) = db.removals.iter().find(|r| r.id == id) {
                 ensure!(
                     known.device == device,
@@ -1529,7 +1609,7 @@ impl Controller {
                         queue_closed_to(&mut db, id, scope);
                         self.save(&db)?;
                     }
-                    return Ok(Reply::RemovalRecorded { id });
+                    return Ok(Reply::RemovalRecorded { id: delivered });
                 }
             }
             // A pull through a pairing revoked since may still deliver it;
@@ -1572,8 +1652,9 @@ impl Controller {
                     // tombstone room; the learned epoch closes it regardless.
                     None if room => {
                         let mut tombstone = Removal::tombstone(id, &device, scope);
+                        tombstone.part_of = part.part_of;
                         tombstone.epoch = version.epoch.clone();
-                        tombstone.vaults = authorized_vaults(&db, scope, &vaults);
+                        tombstone.vaults = authorized_vaults(&db, scope, &part.vaults);
                         db.removals.push(tombstone);
                     }
                     None => {}
@@ -1582,7 +1663,7 @@ impl Controller {
                     queue_closed_to(&mut db, id, scope);
                 }
                 self.save(&db)?;
-                return Ok(Reply::RemovalRecorded { id });
+                return Ok(Reply::RemovalRecorded { id: delivered });
             }
         }
         if let Some(mesh) = &mesh {
@@ -1604,7 +1685,7 @@ impl Controller {
                 ensure!(
                     vaults.contains(vault)
                         && (knows(&db, scope, vault)
-                            || db.removals.iter().any(|r| r.id == id
+                            || db.removals.iter().any(|r| r.carries_decision(id)
                                 && r.device == device
                                 && r.vaults.contains(vault))),
                     "Unrequested mesh handoff"
@@ -1627,7 +1708,29 @@ impl Controller {
                 }
             }
         }
-        self.queue_removal(id, &device, vaults, Some(scope), version.epoch.clone())?;
+        let delivered = id;
+        let id = {
+            // Choosing the record and saving it is one step: two relays that
+            // deliver their parts at once must not both take the first record
+            // (#3194). Only this computer's own daemon is read meanwhile.
+            let _record = self.shared.removal_record.lock().unwrap();
+            let part = part_for(
+                &self.shared.db.lock().unwrap(),
+                scope,
+                delivered,
+                &device,
+                &vaults,
+            );
+            self.queue_removal(
+                part.id,
+                &device,
+                part.vaults,
+                Some(scope),
+                version.epoch.clone(),
+                part.part_of,
+            )?;
+            part.id
+        };
         if let Some(mesh) = mesh {
             let mut db = self.shared.db.lock().unwrap();
             let removal = db.removals.iter_mut().find(|r| r.id == id).unwrap();
@@ -1640,10 +1743,30 @@ impl Controller {
         }
         self.prepare_removal(id)?;
         let _guard = self.shared.transfer_lock.lock().unwrap();
-        if self.apply_removal(id)? {
-            Ok(Reply::RemovalRecorded { id })
+        // Acknowledge only when every part with a delivered vault finished.
+        if self.apply_removal(id)?
+            && self
+                .shared
+                .db
+                .lock()
+                .unwrap()
+                .removals
+                .iter()
+                .filter(|r| r.carries_decision(delivered) && !r.vaults.is_disjoint(&vaults))
+                .all(|r| r.local_applied)
+        {
+            Ok(Reply::RemovalRecorded { id: delivered })
         } else {
             Ok(Reply::Pending)
+        }
+    }
+    /// Runs the test hook without holding its lock, so one suspended handler
+    /// does not block another at its own stage.
+    #[cfg(test)]
+    fn removal_stage(&self, stage: &'static str, id: Uuid) {
+        let hook = self.shared.removal_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(stage, id);
         }
     }
     fn prepare_removal(&self, id: Uuid) -> Result<()> {
@@ -1693,9 +1816,7 @@ impl Controller {
             }
         }
         #[cfg(test)]
-        if let Some(hook) = self.shared.removal_hook.lock().unwrap().clone() {
-            hook("apply", id);
-        }
+        self.removal_stage("apply", id);
         {
             let db = self.shared.db.lock().unwrap();
             ensure!(
@@ -2001,7 +2122,7 @@ impl Controller {
                 return Ok(Reply::RemovalRecorded { id });
             }
         }
-        self.queue_removal(id, &device, vaults, None, None)?;
+        self.queue_removal(id, &device, vaults, None, None, None)?;
         self.prepare_removal(id)?;
         let _guard = self.shared.transfer_lock.lock().unwrap();
         self.apply_removal(id)?;
@@ -2120,9 +2241,7 @@ impl Controller {
         }
         let removals = self.shared.db.lock().unwrap().removals.clone();
         #[cfg(test)]
-        if let Some(hook) = self.shared.removal_hook.lock().unwrap().clone() {
-            hook("push", Uuid::nil());
-        }
+        self.removal_stage("push", Uuid::nil());
         for removal in removals {
             self.prepare_removal(removal.id)?;
             {
@@ -2540,6 +2659,7 @@ mod tests {
             delivered: BTreeMap::new(),
             undo: None,
             relayed: BTreeMap::new(),
+            part_of: None,
         }
     }
     fn existing_vault(own: &str, vault: &str) -> Result<ExistingVault> {
@@ -3147,7 +3267,7 @@ mod tests {
             let third = third.clone();
             let removed = removed.clone();
             std::thread::spawn(move || {
-                third.queue_removal(id, &removed, BTreeSet::new(), None, None)
+                third.queue_removal(id, &removed, BTreeSet::new(), None, None, None)
             })
         };
         at_barrier.recv_timeout(Duration::from_secs(10))?;
@@ -3402,7 +3522,7 @@ mod tests {
         drop(db);
         // A removal decided after the readmission is a new decision: it
         // removes the current epoch and stays open.
-        third.queue_removal(Uuid::new_v4(), &removed, BTreeSet::new(), None, None)?;
+        third.queue_removal(Uuid::new_v4(), &removed, BTreeSet::new(), None, None, None)?;
         let db = third.shared.db.lock().unwrap();
         let newest = db.removals.last().unwrap();
         assert!(
@@ -3567,7 +3687,7 @@ mod tests {
             epoch(1, "AAAA"),
             "the received epoch was not persisted"
         );
-        third.queue_removal(Uuid::new_v4(), &removed, BTreeSet::new(), None, None)?;
+        third.queue_removal(Uuid::new_v4(), &removed, BTreeSet::new(), None, None, None)?;
         let db = third.shared.db.lock().unwrap();
         let newest = db.removals.last().unwrap();
         assert!(newest.epoch.as_ref().is_some_and(|e| *e > epoch(1, "AAAA")));
@@ -3681,7 +3801,7 @@ mod tests {
         // Alice removes Bob; Carol readmits him concurrently. Both mint
         // counter 1, and Carol's device sorts after Alice's (empty here).
         let id = Uuid::new_v4();
-        alice.queue_removal(id, &bob, BTreeSet::new(), None, None)?;
+        alice.queue_removal(id, &bob, BTreeSet::new(), None, None, None)?;
         let mut db = alice.shared.db.lock().unwrap();
         let mine = db
             .removals
@@ -3803,7 +3923,7 @@ mod tests {
             assert!(next_epoch(&db, &removed).is_err());
         }
         assert!(third
-            .queue_removal(Uuid::new_v4(), &removed, BTreeSet::new(), None, None)
+            .queue_removal(Uuid::new_v4(), &removed, BTreeSet::new(), None, None, None)
             .is_err());
         assert!(third.shared.db.lock().unwrap().removals.is_empty());
         third.shutdown();
@@ -4117,7 +4237,7 @@ mod tests {
             );
         }
         // An open removal decided here still fits.
-        third.queue_removal(Uuid::new_v4(), &removed, BTreeSet::new(), None, None)?;
+        third.queue_removal(Uuid::new_v4(), &removed, BTreeSet::new(), None, None, None)?;
         assert_eq!(
             third.shared.db.lock().unwrap().removals.len(),
             MAX_TOMBSTONES + 1
@@ -4666,6 +4786,457 @@ mod tests {
         db.transfers.push(received(d, "v2", &bob, true)?);
         assert!(removal_from_owner(&db, c, &v1));
         assert!(!removal_from_owner(&db, c, &both));
+        drop(db);
+        removed.shutdown();
+        Ok(())
+    }
+
+    /// Loopback Syncthing REST double for one computer's removal: inventory,
+    /// folder reads and folder PATCHes, which it counts (#3194).
+    #[cfg(target_os = "linux")]
+    fn removal_rest(state: Arc<Mutex<serde_json::Value>>) -> Result<std::net::SocketAddr> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let _ = removal_rest_reply(&mut stream, &state);
+            }
+        });
+        Ok(address)
+    }
+    #[cfg(target_os = "linux")]
+    fn removal_rest_reply(
+        stream: &mut std::net::TcpStream,
+        state: &Mutex<serde_json::Value>,
+    ) -> Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header)?;
+            if header.trim().is_empty() {
+                break;
+            }
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse()?;
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let path = parts.next().unwrap_or_default();
+        let mut state = state.lock().unwrap();
+        let folder = path.strip_prefix("/rest/config/folders/").and_then(|id| {
+            state["folders"]
+                .as_array()
+                .and_then(|all| all.iter().position(|f| f["id"] == id))
+        });
+        let reply = match (method, path, folder) {
+            ("GET", "/rest/system/status", _) => Some(json!({"myID": state["me"].clone()})),
+            ("GET", "/rest/system/version", _) => Some(json!({"version":"v2.1.6"})),
+            ("GET", "/rest/config", _) => Some(
+                json!({"folders": state["folders"].clone(), "devices": state["devices"].clone()}),
+            ),
+            ("GET", _, Some(index)) => Some(state["folders"][index].clone()),
+            ("PATCH", _, Some(index)) => {
+                let changes: serde_json::Value = serde_json::from_slice(&body)?;
+                for (key, value) in changes.as_object().context("patch object")? {
+                    state["folders"][index][key] = value.clone();
+                }
+                let id = state["folders"][index]["id"].clone();
+                state["patches"].as_array_mut().unwrap().push(id);
+                Some(serde_json::Value::Null)
+            }
+            _ => None,
+        };
+        let (status, body) = match reply {
+            Some(serde_json::Value::Null) => ("200 OK", String::new()),
+            Some(value) => ("200 OK", value.to_string()),
+            None => ("404 Not Found", String::new()),
+        };
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        Ok(())
+    }
+
+    /// The receiver of #3194: `me` received V1 through C and V2 through D,
+    /// behind a REST double with both folders. Every removal is of `bob`.
+    #[cfg(target_os = "linux")]
+    struct TwoRelays {
+        rest: Arc<Mutex<serde_json::Value>>,
+        configs: Vec<PathBuf>,
+        state: PathBuf,
+        c: Uuid,
+        d: Uuid,
+        v1: PathBuf,
+        v2: PathBuf,
+        bob: String,
+    }
+    #[cfg(target_os = "linux")]
+    impl TwoRelays {
+        fn new(base: &Path, me: &str) -> Result<(Self, Controller)> {
+            let bob = ["BBBBBBB"; 8].join("-");
+            let carol = ["CCCCCCC"; 8].join("-");
+            let dave = ["DDDDDDD"; 8].join("-");
+            let home = base.join("syncthing");
+            private::directory(&home)?;
+            let (v1, v2) = (base.join("v1"), base.join("v2"));
+            for (dir, name) in [(&v1, "v1"), (&v2, "v2")] {
+                std::fs::create_dir(dir)?;
+                std::fs::write(dir.join("keep.md"), format!("kept in {name}"))?;
+            }
+            let folder = |id: &str, path: &Path, relay: &str| {
+                let members: BTreeSet<&str> = BTreeSet::from([me, relay, &bob]);
+                let members: Vec<_> = members.iter().map(|m| json!({"deviceID": m})).collect();
+                json!({"id": id, "label": id, "path": path, "type": "sendreceive",
+                    "paused": false, "devices": members})
+            };
+            let rest = Arc::new(Mutex::new(json!({
+                "me": me,
+                "folders": [folder("v1", &v1, &carol), folder("v2", &v2, &dave)],
+                "devices": [
+                    {"deviceID": me, "addresses": ["dynamic"]},
+                    {"deviceID": carol, "addresses": ["tcp://127.0.0.1:22001"]},
+                    {"deviceID": dave, "addresses": ["tcp://127.0.0.1:22002"]},
+                ],
+                "patches": [],
+            })));
+            let address = removal_rest(rest.clone())?;
+            let config = home.join("config.xml");
+            private::write(&config, format!(r#"<configuration><gui tls="false"><address>{address}</address><apikey>fixture-key</apikey></gui></configuration>"#).as_bytes())?;
+            private::write(&home.join("cert.pem"), b"fixture certificate")?;
+            let configs = vec![config.canonicalize()?];
+            let mut via_c = pairing(&carol, wire::public(&wire::random()?)?)?;
+            via_c.allowed = vec!["v1".into()];
+            let mut via_d = pairing(&dave, wire::public(&wire::random()?)?)?;
+            via_d.allowed = vec!["v2".into()];
+            let (c, d) = (via_c.peer.id, via_d.peer.id);
+            let state = base.join("b");
+            let removed = Controller::open(state.clone(), configs.clone())?;
+            {
+                let mut db = removed.shared.db.lock().unwrap();
+                db.peers.insert(c, via_c);
+                db.peers.insert(d, via_d);
+                // It received V1 from C and V2 from D: each relay owns one.
+                db.transfers.push(received(c, "v1", me, false)?);
+                db.transfers.push(received(d, "v2", me, false)?);
+                db.attached.push(inspect_existing(&configs, &v1)?);
+                db.attached.push(inspect_existing(&configs, &v2)?);
+                assert!(removal_from_owner(&db, c, &BTreeSet::from(["v1".into()])));
+                assert!(removal_from_owner(&db, d, &BTreeSet::from(["v2".into()])));
+                removed.save(&db)?;
+            }
+            let fixture = Self {
+                rest,
+                configs,
+                state,
+                c,
+                d,
+                v1,
+                v2,
+                bob,
+            };
+            let removed = fixture.reopen(removed)?;
+            Ok((fixture, removed))
+        }
+        /// Restart: the old controller and its worker are gone first.
+        fn reopen(&self, old: Controller) -> Result<Controller> {
+            let worker = Arc::downgrade(&old.shared);
+            old.shutdown();
+            drop(old);
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while worker.strong_count() != 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(worker.strong_count(), 0, "worker did not terminate");
+            Controller::open(self.state.clone(), self.configs.clone())
+        }
+        fn paused(&self, vault: &str) -> bool {
+            self.rest.lock().unwrap()["folders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["id"] == vault && f["paused"] == true)
+        }
+        fn has_member(&self, vault: &str, device: &str) -> bool {
+            self.rest.lock().unwrap()["folders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["id"] == vault)
+                .flat_map(|f| f["devices"].as_array().unwrap())
+                .any(|member| member["deviceID"] == device)
+        }
+        fn patches(&self) -> usize {
+            self.rest.lock().unwrap()["patches"]
+                .as_array()
+                .unwrap()
+                .len()
+        }
+        /// One relay's delivery of its own vault, under the decision's ID.
+        fn deliver(
+            &self,
+            receiver: &Controller,
+            id: Uuid,
+            scope: Uuid,
+            vault: &str,
+            superseded: bool,
+        ) -> Result<()> {
+            let reply = receiver.receive_removal(
+                scope,
+                id,
+                self.bob.clone(),
+                BTreeSet::from([vault.to_string()]),
+                None,
+                Version {
+                    superseded,
+                    ..Version::default()
+                },
+            )?;
+            ensure!(
+                matches!(reply, Reply::RemovalRecorded { id: recorded } if recorded == id),
+                "delivery of {vault} was not recorded"
+            );
+            Ok(())
+        }
+        /// Both folders paused once, nothing left to do, files kept.
+        fn assert_removed(&self, removed: &Controller) -> Result<()> {
+            assert!(self.paused("v1") && self.paused("v2"), "a part was lost");
+            assert_eq!(self.patches(), 2, "each folder is paused exactly once");
+            let db = removed.shared.db.lock().unwrap();
+            let covered: Vec<_> = db.removals.iter().flat_map(|r| &r.vaults).collect();
+            assert_eq!(covered.len(), 2, "each vault has one record");
+            assert!(db
+                .removals
+                .iter()
+                .all(|r| r.local_applied && !r.superseded()));
+            assert_eq!(pending(&db), 0);
+            assert!(db.local_removed, "both pairings ended with their vaults");
+            drop(db);
+            for (dir, name) in [(&self.v1, "v1"), (&self.v2, "v2")] {
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("keep.md"))?,
+                    format!("kept in {name}"),
+                    "removed copy was modified"
+                );
+            }
+            Ok(())
+        }
+        /// Suspends the first handler that reaches `stage`.
+        fn suspend(
+            receiver: &Controller,
+            at: &'static str,
+        ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (suspended, waiting) = std::sync::mpsc::channel::<()>();
+            let (resume, released) = std::sync::mpsc::channel::<()>();
+            let released = Mutex::new(released);
+            let held = AtomicBool::new(false);
+            *receiver.shared.removal_hook.lock().unwrap() = Some(Arc::new(move |stage, _| {
+                if stage == at && !held.swap(true, Ordering::SeqCst) {
+                    suspended.send(()).unwrap();
+                    released.lock().unwrap().recv().unwrap();
+                }
+            }));
+            (waiting, resume)
+        }
+    }
+
+    /// #3194: A removes B from V1 and V2. B received V1 through C and V2
+    /// through D, so each relay delivers only its own vault, under the same
+    /// removal ID. Both parts apply in either order, across a restart between
+    /// them, and a replay of either changes nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3194_one_removal_in_parts_through_two_relays_applies_every_part() -> Result<()> {
+        for c_first in [true, false] {
+            let root = tempfile::tempdir()?;
+            let bob = ["BBBBBBB"; 8].join("-");
+            let (b, removed) = TwoRelays::new(&root.path().canonicalize()?, &bob)?;
+            let id = Uuid::new_v4();
+            let mut parts = [(b.c, "v1"), (b.d, "v2")];
+            if !c_first {
+                parts.reverse();
+            }
+            let [first, second] = parts;
+            b.deliver(&removed, id, first.0, first.1, false)?;
+            assert!(b.paused(first.1) && !b.paused(second.1));
+            let removed = b.reopen(removed)?;
+            b.deliver(&removed, id, second.0, second.1, false)?;
+            assert!(
+                b.paused(second.1),
+                "the second part was acknowledged without pausing its folder (c_first={c_first})"
+            );
+            b.assert_removed(&removed)?;
+            let removed = b.reopen(removed)?;
+            b.deliver(&removed, id, first.0, first.1, false)?;
+            b.deliver(&removed, id, second.0, second.1, false)?;
+            b.assert_removed(&removed)?;
+            removed.shutdown();
+        }
+        Ok(())
+    }
+
+    /// #3194: the two parts interleave. C's handler is suspended before it
+    /// saves its record, or before it applies it, while D delivers the other
+    /// part. Neither relay is acknowledged before its own folder is paused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3194_interleaved_parts_are_acknowledged_only_once_applied() -> Result<()> {
+        for stage in ["queue", "apply"] {
+            let root = tempfile::tempdir()?;
+            let bob = ["BBBBBBB"; 8].join("-");
+            let (b, removed) = TwoRelays::new(&root.path().canonicalize()?, &bob)?;
+            let b = Arc::new(b);
+            let id = Uuid::new_v4();
+            let (waiting, resume) = TwoRelays::suspend(&removed, stage);
+            let relay = |scope: Uuid, vault: &'static str| {
+                let (b, removed) = (b.clone(), removed.clone());
+                std::thread::spawn(move || -> Result<bool> {
+                    b.deliver(&removed, id, scope, vault, false)?;
+                    Ok(b.paused(vault))
+                })
+            };
+            let via_c = relay(b.c, "v1");
+            waiting.recv_timeout(Duration::from_secs(10))?;
+            let via_d = relay(b.d, "v2");
+            // Give D every chance to overtake; it may also wait for C.
+            let overtake = std::time::Instant::now() + Duration::from_secs(1);
+            while !via_d.is_finished() && std::time::Instant::now() < overtake {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            resume.send(())?;
+            assert!(via_c.join().unwrap()?, "C's part was lost at {stage}");
+            assert!(via_d.join().unwrap()?, "D's part was lost at {stage}");
+            *removed.shared.removal_hook.lock().unwrap() = None;
+            b.assert_removed(&removed)?;
+            removed.shutdown();
+        }
+        Ok(())
+    }
+
+    /// #3194: a receiver that shared both vaults onward to B relays each part
+    /// as its own delivery. An acknowledgement of the first part that is still
+    /// on its way when the second part arrives does not end the second one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3194_late_acknowledgement_of_one_part_keeps_the_other_deliverable() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (r, relay) = TwoRelays::new(&root.path().canonicalize()?, &["EEEEEEE"; 8].join("-"))?;
+        let mut onward = pairing(&r.bob, wire::public(&wire::random()?)?)?;
+        onward.allowed = vec!["v1".into(), "v2".into()];
+        let b = onward.peer.id;
+        {
+            let mut db = relay.shared.db.lock().unwrap();
+            db.peers.insert(b, onward);
+            for vault in db.attached.clone() {
+                db.share_grants
+                    .push(transfer::ShareGrant::new(b, &vault, &r.bob));
+            }
+            relay.save(&db)?;
+        }
+        let served = || requests(&relay.shared.db.lock().unwrap(), b);
+        let id = Uuid::new_v4();
+        r.deliver(&relay, id, r.c, "v1", false)?;
+        let first = served();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].vaults, BTreeSet::from(["v1".to_string()]));
+        // B holds its acknowledgement of V1 while D delivers V2 here.
+        r.deliver(&relay, id, r.d, "v2", false)?;
+        acknowledge(&mut relay.shared.db.lock().unwrap(), b, first[0].id, false)?;
+        let rest = served();
+        assert_eq!(rest.len(), 1, "the second part is no longer deliverable");
+        assert_eq!(rest[0].vaults, BTreeSet::from(["v2".to_string()]));
+        acknowledge(&mut relay.shared.db.lock().unwrap(), b, rest[0].id, false)?;
+        assert_eq!(pending(&relay.shared.db.lock().unwrap()), 0);
+        assert!(!r.has_member("v1", &r.bob) && !r.has_member("v2", &r.bob));
+        assert_eq!(r.patches(), 2);
+        relay.shutdown();
+        Ok(())
+    }
+
+    /// #3194: after a readmission each relay closes its own part; neither is
+    /// refused because the other relay's part exists. A part that arrives
+    /// open after another was closed takes no effect.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3194_each_relay_closes_its_own_part() -> Result<()> {
+        for d_delivered_open in [true, false] {
+            let root = tempfile::tempdir()?;
+            let (r, third) =
+                TwoRelays::new(&root.path().canonicalize()?, &["EEEEEEE"; 8].join("-"))?;
+            let id = Uuid::new_v4();
+            r.deliver(&third, id, r.c, "v1", false)?;
+            if d_delivered_open {
+                r.deliver(&third, id, r.d, "v2", false)?;
+            }
+            r.deliver(&third, id, r.c, "v1", true)?;
+            assert_eq!(
+                third
+                    .shared
+                    .db
+                    .lock()
+                    .unwrap()
+                    .removals
+                    .iter()
+                    .any(|part| !part.superseded()),
+                d_delivered_open,
+                "C closes only its own part"
+            );
+            // Late or replayed: V2 keeps the state it had.
+            r.deliver(&third, id, r.d, "v2", false)?;
+            assert_eq!(r.has_member("v2", &r.bob), !d_delivered_open);
+            r.deliver(&third, id, r.d, "v2", true)?;
+            let db = third.shared.db.lock().unwrap();
+            assert_eq!(db.removals.len(), 2);
+            assert!(db.removals.iter().all(Removal::superseded));
+            drop(db);
+            third.shutdown();
+        }
+        Ok(())
+    }
+
+    /// #3194: a delivery that overlaps a recorded part brings only the vaults
+    /// no part covers yet. A replay, and a pairing revoked since, bring none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3194_an_overlapping_delivery_adds_only_the_missing_vaults() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bob = ["BBBBBBB"; 8].join("-");
+        let (b, removed) = TwoRelays::new(&root.path().canonicalize()?, &bob)?;
+        let id = Uuid::new_v4();
+        let both = BTreeSet::from(["v1".to_string(), "v2".to_string()]);
+        let v2 = BTreeSet::from(["v2".to_string()]);
+        let mut db = removed.shared.db.lock().unwrap();
+        // The first delivery keeps its ID and every vault it names.
+        let first = part_for(&db, b.c, id, &bob, &both);
+        assert_eq!((first.id, first.part_of), (id, None));
+        assert_eq!(first.vaults, both);
+        let mut known = removal(id, &bob);
+        known.vaults = BTreeSet::from(["v1".into()]);
+        db.removals.push(known);
+        let added = part_for(&db, b.d, id, &bob, &both);
+        assert!(added.id != id && added.part_of == Some(id));
+        assert_eq!(added.vaults, v2);
+        // C has no authority over V2, so its delivery is a replay.
+        assert_eq!(part_for(&db, b.c, id, &bob, &both).id, id);
+        let mut second = removal(added.id, &bob);
+        second.vaults = added.vaults;
+        second.part_of = added.part_of;
+        db.removals.push(second);
+        let replay = part_for(&db, b.d, id, &bob, &v2);
+        assert_eq!((replay.id, replay.part_of), (added.id, Some(id)));
+        db.removals.pop();
+        let revoked = db.peers.remove(&b.d).context("D is paired")?;
+        db.revoked_peers.insert(b.d, revoked);
+        assert_eq!(part_for(&db, b.d, id, &bob, &v2).id, id);
         drop(db);
         removed.shutdown();
         Ok(())
