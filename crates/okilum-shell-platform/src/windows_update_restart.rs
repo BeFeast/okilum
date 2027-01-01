@@ -29,10 +29,9 @@ pub const ATTEMPT_ARGUMENT: &str = "--update-restart-attempt";
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// While Update.exe may still be retrying and about to relaunch Okilum with
 /// `--update-restart-attempt`, an ordinary launch of the old version leaves the
-/// record for that relaunch. Past this grace window, Update.exe did not
-/// relaunch Okilum (e.g. elevation denied or installer exit) and an ordinary
-/// launch reconciles the pending attempt (#3320).
-const RELAUNCH_GRACE: Duration = Duration::from_secs(60);
+/// record for that relaunch. After this grace window an ordinary launch
+/// reconciles the pending attempt only if the helper has exited (#3320).
+pub(crate) const RELAUNCH_GRACE: Duration = Duration::from_secs(60);
 /// Velopack log lines kept in the diagnostic.
 const EXCERPT_LINES: usize = 12;
 const LINE_CHARS: usize = 400;
@@ -172,7 +171,7 @@ fn sibling(state: &Path, kind: &str) -> PathBuf {
 /// updater publishes it; otherwise it is removed.
 #[must_use]
 pub struct Pending {
-    file: PathBuf,
+    file: tempfile::TempPath,
     record: PathBuf,
     attempt: String,
 }
@@ -204,43 +203,28 @@ pub struct Launch {
     pub install_root: Option<PathBuf>,
 }
 
-/// Returns whether a matching Velopack `Update.exe` process may still be
-/// running (for example waiting up to 10 minutes on an elevated apply).
-/// Fails closed if `Update.exe` is running and its executable path cannot be
-/// queried (common for elevated processes).
-#[cfg(windows)]
-fn update_helper_running(install_root: Option<&Path>, app_id: &str) -> bool {
+/// An elevated helper can hide its executable path. Launch deferral and
+/// failure reporting have different policies for that ambiguity.
+fn helper_matches(root: &Path, exe: Option<&Path>, allow_unknown: bool) -> bool {
+    let Some(exe) = exe.filter(|p| p.is_absolute()) else {
+        return allow_unknown;
+    };
+    okilum_core::vault::plain_path(exe)
+        .as_os_str()
+        .eq_ignore_ascii_case(okilum_core::vault::plain_path(&root.join("Update.exe")).as_os_str())
+}
+
+pub(crate) fn update_helper_running(root: &Path, allow_unknown: bool) -> bool {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let fallback_root = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(|local| PathBuf::from(local).join(app_id));
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
     );
     system.processes().values().any(|process| {
-        if !process.name().eq_ignore_ascii_case("Update.exe") {
-            return false;
-        }
-        let Some(exe) = process.exe() else {
-            return true;
-        };
-        let Some(parent) = exe.parent() else {
-            return true;
-        };
-        let matches = |root: &Path| {
-            parent
-                .to_string_lossy()
-                .eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches(['\\', '/']))
-        };
-        install_root.is_none_or(&matches) || fallback_root.as_deref().is_some_and(matches)
+        process.name().eq_ignore_ascii_case("Update.exe")
+            && helper_matches(root, process.exe(), allow_unknown)
     })
-}
-
-#[cfg(not(windows))]
-fn update_helper_running(_install_root: Option<&Path>, _app_id: &str) -> bool {
-    false
 }
 
 /// Writes the record for `from` → `to` under a temporary name, with a new
@@ -284,7 +268,12 @@ fn prepare_at(
     let length = log
         .and_then(|log| std::fs::metadata(log).ok())
         .map_or(0, |metadata| metadata.len());
-    let file = sibling(state, "tmp");
+    // The link snapshot can still fail before the launch closure runs.
+    // Own the temporary file until finish publishes the attempt.
+    let file = tempfile::Builder::new()
+        .prefix("windows-update-restart.tmp-")
+        .tempfile_in(state)?
+        .into_temp_path();
     std::fs::write(
         &file,
         format!(
@@ -318,10 +307,9 @@ impl Pending {
     /// Once Update.exe runs it applies after this process exits, so a failed
     /// publication only loses the report and never stops the restart.
     pub fn finish<E>(self, launched: Result<(), E>) -> Result<(), E> {
-        if launched.is_ok() && std::fs::rename(&self.file, &self.record).is_ok() {
-            return launched;
+        if launched.is_ok() {
+            let _ = self.file.persist(&self.record);
         }
-        let _ = std::fs::remove_file(&self.file);
         launched
     }
 }
@@ -346,6 +334,12 @@ fn sweep(state: &Path, now: u64) {
     }
 }
 
+fn reporting_helper_running(root: Option<&Path>, probe: impl FnOnce(&Path, bool) -> bool) -> bool {
+    // Elevation can take ten minutes. A manual start after RELAUNCH_GRACE
+    // may open the Reader, but must leave the report for the installer.
+    root.is_some_and(|root| probe(root, true))
+}
+
 /// Reports on a background thread what this process's restart attempt
 /// installed. `log` gets the outcome name and diagnostic. `on_outcome`
 /// receives the user-facing failure message (if any) so the shell can check
@@ -367,7 +361,8 @@ pub fn report_in_background_then(
             } = launch;
             let velopack = local_velopack_log(&app_id);
             let install = install_root.as_deref().map(install_id);
-            let helper_running = || update_helper_running(install_root.as_deref(), &app_id);
+            let helper_running =
+                || reporting_helper_running(install_root.as_deref(), update_helper_running);
             let wait = &mut || std::thread::sleep(FLUSH_WAIT);
             let launch = (attempt.as_deref(), running.as_str(), install.as_deref());
             let message = report_with(
@@ -456,6 +451,26 @@ fn claim(state: &Path, path: &Path) -> Option<Record> {
 /// A clock moved back by more than a minute is not trusted either.
 fn expired(record: &Record, now: u64) -> bool {
     now.saturating_sub(record.armed_at) > LIFETIME.as_secs() || record.armed_at > now + 60
+}
+
+/// A startup probe must leave the report available for the tagged relaunch.
+#[cfg(any(windows, test, feature = "test-support"))]
+pub(crate) fn fresh_attempt(state: &Path, root: &Path) -> Option<Duration> {
+    let current = now();
+    let prefix = format!("{RECORD}-");
+    let install = install_id(root);
+    std::fs::read_dir(state)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let attempt = name.to_str()?.strip_prefix(&prefix)?;
+            record_path(state, attempt)?;
+            let record = parse(&std::fs::read_to_string(entry.path()).ok()?)?;
+            (record.attempt == attempt && !expired(&record, current) && record.install == install)
+                .then(|| Duration::from_secs(current.saturating_sub(record.armed_at)))
+        })
+        .min()
 }
 
 /// Scans published records when this launch did not match a specific attempt id.
@@ -766,22 +781,26 @@ pub fn show(_text: String) {}
 pub fn show(text: String) {
     let _ = std::thread::Builder::new()
         .name("update-message".into())
-        .spawn(move || {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
-            };
-            let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-            let title: Vec<u16> = "Okilum Updates".encode_utf16().chain(Some(0)).collect();
-            // SAFETY: both NUL-terminated buffers outlive the synchronous call.
-            unsafe {
-                MessageBoxW(
-                    std::ptr::null_mut(),
-                    text.as_ptr(),
-                    title.as_ptr(),
-                    MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
-                );
-            }
-        });
+        .spawn(move || show_blocking(&text));
+}
+
+// The caller decides how long to wait for the message thread.
+#[cfg(windows)]
+pub(crate) fn show_blocking(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
+    };
+    let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let title: Vec<u16> = "Okilum Updates".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: both NUL-terminated buffers outlive the synchronous call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+    }
 }
 
 #[cfg(test)]

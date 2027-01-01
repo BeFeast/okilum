@@ -938,12 +938,18 @@ fn native_after_save(cx: &mut TestAppContext, windows: bool) {
     owner.queue.restart();
     assert!(owner.opened.borrow().is_empty());
     let carried = extract_reopen(&args);
-    assert!(carried.iter().all(|r| r.nonce.is_empty()));
-    assert_eq!(carried.len(), usize::from(windows));
+    assert!(
+        carried.is_empty(),
+        "the saved batch must not also travel in argv"
+    );
     let got = receive_in_new_version(state, carried);
+    assert!(got.iter().all(|r| r.nonce.is_empty()));
     assert_eq!(got.len(), 1, "acknowledged link missing from relaunch");
     assert_eq!(got[0].link.as_deref(), Some(A));
 }
 
 #[path = "native_tests.rs"]
 mod native_tests;
+
+#[path = "windows_unpack_tests.rs"]
+mod windows_unpack_tests;

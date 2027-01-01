@@ -3,34 +3,40 @@
 //! open intents. Canonical path selection remains in reader_open.
 use super::*;
 pub(crate) use okilum_shell_platform::reader_instance::{
-    drop_window_flight_handle, hold_for_window, hold_serve, parse_reopen, pass_window_flight,
-    pending_flag, pending_window_target, take_in_flight, with_in_flight, Instance, LaunchIntent,
-    PendingFlag, PendingGuard, Queue, Request, StartupReservation,
+    drop_window_flight_handle, hold_for_window, hold_restore, native_restart, parse_reopen,
+    pass_window_flight, pending_flag, pending_window_target, take_in_flight, with_in_flight,
+    Instance, LaunchIntent, PendingFlag, PendingGuard, Queue, Request, StartupReservation,
 };
 
-/// Parse only to choose the same IPC profile as the later normal launch. Fast
+/// During apply, queue launches before the SDK can touch the install. Fast
 /// Velopack hooks and non-Reader commands still reach the SDK, without auto-apply.
-#[cfg(windows)]
-pub(crate) fn reserve_windows_launch() -> Option<StartupReservation> {
-    let Ok(reader_open::Command::Launch(opts)) =
-        reader_open::parse_args(std::env::args_os().skip(1), Opts::default())
-    else {
+#[cfg(any(windows, test))]
+pub(crate) fn reserve_windows_launch(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    base: Opts,
+) -> Option<StartupReservation> {
+    let Ok(reader_open::Command::Launch(opts)) = reader_open::parse_args(args, base) else {
         return None;
     };
     if opts.brain_endpoint.is_some() || opts.managed_workspace {
         return None;
     }
-    let result = (|| {
-        let directory = opts
-            .session_directory
-            .map(Ok)
-            .unwrap_or_else(reader_history::state_directory)?;
-        StartupReservation::reserve(directory)
-    })();
-    match result {
-        Ok(reservation) => Some(reservation),
+    match StartupReservation::windows(
+        opts.session_directory.clone(),
+        opts.update_restart_attempt.as_deref(),
+        intent(&opts),
+        opts.reopen,
+        opts.no_history,
+    ) {
+        Ok(Some(reservation)) => Some(reservation),
+        Ok(None) => std::process::exit(0),
         Err(error) => {
-            diagnostic_error!("Cannot reserve Reader startup; auto-apply disabled: {error:#}");
+            diagnostic_error!("Cannot reserve or forward Reader startup: {error:#}");
+            if okilum_shell_platform::reader_instance::show_update_notice(&error) {
+                std::process::exit(1);
+            }
+            // Ordinary startup can still open or explain the failure, with
+            // Velopack auto-apply disabled because no profile was reserved.
             None
         }
     }
@@ -45,45 +51,38 @@ pub(crate) fn connect_reserved(
     opts: &Opts,
     reservation: Option<StartupReservation>,
 ) -> anyhow::Result<Instance> {
-    let directory = opts
-        .session_directory
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(reader_history::state_directory)?;
     okilum_shell_platform::reader_instance::connect_reopening(
-        directory,
-        LaunchIntent {
-            vault: opts.vault.clone(),
-            open_path: opts.open_path.clone(),
-            note: opts.note.clone(),
-            index_dir: opts.index_dir.clone(),
-            query: opts.query.clone(),
-            use_html: opts.use_html,
-            copy_source: opts.copy_source,
-            jump: opts.jump,
-            link: opts.link.clone(),
-            single_file: opts.single_file,
-            new_draft: opts.new_draft,
-            #[cfg(target_os = "linux")]
-            update_refused: updater::appimage::refused_code(),
-            #[cfg(not(target_os = "linux"))]
-            update_refused: None,
-            #[cfg(target_os = "linux")]
-            update_rolled_back: updater::appimage::rolled_back_at_launch(),
-            #[cfg(not(target_os = "linux"))]
-            update_rolled_back: false,
-            #[cfg(target_os = "linux")]
-            update_rolled_back_stage: updater::appimage::rolled_back_stage(),
-            #[cfg(not(target_os = "linux"))]
-            update_rolled_back_stage: None,
-            #[cfg(target_os = "linux")]
-            update_restored_manually: updater::appimage::rolled_back_manually(),
-            #[cfg(not(target_os = "linux"))]
-            update_restored_manually: false,
-        },
+        StartupReservation::profile(opts.session_directory.clone())?,
+        intent(opts),
         reservation,
         opts.reopen.clone(),
     )
+}
+
+#[cfg_attr(target_os = "linux", allow(clippy::needless_update))]
+fn intent(opts: &Opts) -> LaunchIntent {
+    LaunchIntent {
+        vault: opts.vault.clone(),
+        open_path: opts.open_path.clone(),
+        note: opts.note.clone(),
+        index_dir: opts.index_dir.clone(),
+        query: opts.query.clone(),
+        use_html: opts.use_html,
+        copy_source: opts.copy_source,
+        jump: opts.jump,
+        link: opts.link.clone(),
+        single_file: opts.single_file,
+        new_draft: opts.new_draft,
+        #[cfg(target_os = "linux")]
+        update_refused: updater::appimage::refused_code(),
+        #[cfg(target_os = "linux")]
+        update_rolled_back: updater::appimage::rolled_back_at_launch(),
+        #[cfg(target_os = "linux")]
+        update_rolled_back_stage: updater::appimage::rolled_back_stage(),
+        #[cfg(target_os = "linux")]
+        update_restored_manually: updater::appimage::rolled_back_manually(),
+        ..Default::default()
+    }
 }
 
 pub(crate) fn open(request: Request, cx: &mut App) {

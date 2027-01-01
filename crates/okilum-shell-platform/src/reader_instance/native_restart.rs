@@ -1,6 +1,6 @@
 //! Native installers own the next launch. Take the same snapshot as AppImage,
 //! but never truncate a batch to fit the Windows command line.
-use super::{begin_update_restart, quit::LIMIT, Request, UpdateRestartHandoff};
+use super::{begin_update_restart, Request, UpdateRestartHandoff};
 use gpui::App;
 use okilum_shell_kit::{reader_history, reader_open_windows::clear_restart_windows};
 use std::{
@@ -13,28 +13,72 @@ use std::{
 // Older versions ignore this sibling of update-restart-windows.json.
 const FILE: &str = "update-restart-requests.json";
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Saved {
     no_history: bool,
     requests: Vec<Request>,
 }
 
-fn save(directory: &Path, requests: Vec<Request>) -> anyhow::Result<()> {
+fn save(directory: &Path, requests: Vec<Request>, replace: bool) -> anyhow::Result<bool> {
     let no_history = reader_history::recording_disabled();
     if requests.is_empty() && !no_history {
-        return Ok(());
+        return Ok(false);
     }
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(
-        &mut file,
+    write_snapshot(
+        directory,
         &Saved {
             no_history,
             requests,
         },
+        replace,
     )?;
+    Ok(true)
+}
+
+fn write_snapshot(directory: &Path, saved: &Saved, replace: bool) -> anyhow::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut file, saved)?;
     file.as_file().sync_all()?;
-    file.persist_noclobber(directory.join(FILE))?;
+    if replace {
+        file.persist(directory.join(FILE))?;
+    } else {
+        file.persist_noclobber(directory.join(FILE))?;
+    }
     Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
+fn claimed_path(directory: &Path) -> PathBuf {
+    directory.join(format!("{FILE}.claimed-{}", uuid::Uuid::new_v4()))
+}
+
+/// Called under the instance lock. Only quarantine a batch we could read
+/// and prove malformed. A busy or otherwise unreadable file may be valid.
+#[cfg(any(windows, test, feature = "test-support"))]
+pub(super) fn append(
+    directory: &Path,
+    requests: Vec<Request>,
+    no_history: bool,
+) -> anyhow::Result<()> {
+    let path = directory.join(FILE);
+    let mut saved: Saved = match fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(saved) => saved,
+            Err(error) => {
+                fs::rename(&path, claimed_path(directory))?;
+                diagnostic_error!("Set aside malformed update requests: {error}");
+                Saved::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+        Err(e) => return Err(e.into()),
+    };
+    saved.no_history |= no_history || reader_history::recording_disabled();
+    for mut request in requests {
+        request.nonce.clear();
+        saved.requests.push(request);
+    }
+    write_snapshot(directory, &saved, true)
 }
 
 fn clear(directory: &Path) {
@@ -45,16 +89,25 @@ fn clear(directory: &Path) {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 pub(super) fn take(directory: &Path) -> anyhow::Result<Vec<Request>> {
     let path = directory.join(FILE);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
+    // Claim before reading. An unreadable entry stays available for diagnosis
+    // under a unique name without blocking persist_noclobber on every retry.
+    let claimed = claimed_path(directory);
+    match fs::rename(&path, &claimed) {
+        Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(error) => return Err(error.into()),
-    };
-    // First: a file that cannot be read would refuse every later `save`.
-    fs::remove_file(path)?;
+    }
+    anyhow::ensure!(
+        fs::symlink_metadata(&claimed)?.is_file(),
+        "Invalid update request file"
+    );
+    let bytes = fs::read(&claimed)?;
+    if let Err(error) = fs::remove_file(&claimed) {
+        diagnostic_error!("Cannot remove claimed update requests: {error}");
+    }
     let saved: Saved = serde_json::from_slice(&bytes)?;
     if saved.no_history {
         reader_history::disable_recording();
@@ -62,7 +115,7 @@ pub(super) fn take(directory: &Path) -> anyhow::Result<Vec<Request>> {
     Ok(saved.requests)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 pub(super) fn resume(directory: &Path, reopen: &mut Vec<Request>) -> bool {
     match take(directory) {
         Ok(mut requests) => {
@@ -78,14 +131,6 @@ pub(super) fn resume(directory: &Path, reopen: &mut Vec<Request>) -> bool {
     }
 }
 
-// One separator, two surrounding quotes and at most two UTF-16 units per
-// encoded byte (including doubled backslashes before quotes). LIMIT leaves
-// room for the helper's own options and paths. CreateProcess failure still
-// returns the entire batch to the running owner.
-fn quoted_bound(arg: &std::ffi::OsStr) -> usize {
-    3 + 2 * arg.len()
-}
-
 pub fn velopack(
     cx: &mut App,
     directory: &Path,
@@ -97,25 +142,10 @@ pub fn velopack(
     if reader_history::recording_disabled() {
         args.push("--no-history".into());
     }
-    let mut saved = false;
-    if !requests.is_empty() {
-        let extra = [
-            OsString::from("--reopen"),
-            serde_json::to_string(&requests)?.into(),
-        ];
-        if args
-            .iter()
-            .chain(&extra)
-            .map(|arg| quoted_bound(arg))
-            .sum::<usize>()
-            <= LIMIT
-        {
-            args.extend(extra);
-        } else {
-            save(directory, requests)?;
-            saved = true;
-        }
-    }
+    // Even a single link must survive an Update.exe that started but
+    // never relaunched us (#3320). Only the next lock owner consumes it.
+    // Passing the same batch in --reopen would deliver it twice.
+    let saved = !requests.is_empty() && save(directory, requests, false)?;
     arm(args).inspect_err(|_| {
         if saved {
             clear(directory);
@@ -125,10 +155,91 @@ pub fn velopack(
     Ok(())
 }
 
+// macOS delivers URL events to the app itself. The IPC listener never sees
+// these, and a quit can run before the foreground task gets another turn.
+type UrlReceiver = async_channel::Receiver<Vec<String>>;
+#[derive(Clone)]
+struct Events {
+    receiver: UrlReceiver,
+    dispatch: fn(Vec<String>, &mut App),
+}
+impl gpui::Global for Events {}
+
+fn link_request(link: String) -> Request {
+    Request {
+        link: Some(link),
+        ..Default::default()
+    }
+}
+
+fn is_link(url: &str) -> bool {
+    crate::open_request::has_scheme(url, "okilum:")
+}
+
+pub fn receive_events(receiver: UrlReceiver, cx: &mut App, dispatch: fn(Vec<String>, &mut App)) {
+    cx.set_global(Events {
+        receiver: receiver.clone(),
+        dispatch,
+    });
+    cx.spawn(async move |cx| {
+        while let Ok(urls) = receiver.recv().await {
+            cx.update(|cx| {
+                if !cfg!(any(target_os = "macos", test, feature = "test-support")) {
+                    return dispatch(urls, cx);
+                }
+                for url in urls {
+                    if !is_link(&url) {
+                        dispatch(vec![url], cx);
+                        continue;
+                    }
+                    let deferred = SPARKLE.with_borrow_mut(|pending| {
+                        if let Some(pending) = pending {
+                            pending.handoff.queued.push(link_request(url.clone()));
+                            return true;
+                        }
+                        false
+                    });
+                    if !deferred {
+                        // Keep an asynchronous open or consent prompt in the
+                        // same in-flight list as a link delivered through IPC.
+                        let flight = super::quit::native_flight(link_request(url.clone()), cx);
+                        super::with_in_flight(flight, cx, |cx| dispatch(vec![url], cx));
+                    }
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+struct Sparkle {
+    directory: PathBuf,
+    handoff: UpdateRestartHandoff,
+    events: Option<Events>,
+    saved_count: usize,
+    written: bool,
+}
+
+impl Sparkle {
+    fn drain(&mut self, mut cx: Option<&mut App>) {
+        let Some(events) = &self.events else { return };
+        while let Ok(urls) = events.receiver.try_recv() {
+            for url in urls {
+                if is_link(&url) {
+                    self.handoff.queued.push(link_request(url));
+                } else if let Some(cx) = cx.as_deref_mut() {
+                    let dispatch = events.dispatch;
+                    cx.defer(move |cx| dispatch(vec![url], cx));
+                }
+            }
+        }
+    }
+}
+
 thread_local! {
     // AppKit may refuse synchronously inside the continuation or later,
     // after Sparkle returned success. Both callbacks run on the main thread.
-    static SPARKLE: RefCell<Option<(PathBuf, UpdateRestartHandoff)>> = const { RefCell::new(None) };
+    static SPARKLE: RefCell<Option<Sparkle>> = const { RefCell::new(None) };
 }
 
 pub fn sparkle(
@@ -136,30 +247,51 @@ pub fn sparkle(
     directory: &Path,
     arm: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let handoff = begin_update_restart(cx);
-    save(directory, handoff.native_requests()?)?;
-    SPARKLE.set(Some((directory.to_owned(), handoff)));
+    let mut pending = Sparkle {
+        directory: directory.to_owned(),
+        handoff: begin_update_restart(cx),
+        events: cx.try_global::<Events>().cloned(),
+        saved_count: 0,
+        written: false,
+    };
+    pending.drain(Some(cx));
+    pending.saved_count = pending.handoff.queued.len();
+    pending.written = save(directory, pending.handoff.native_requests()?, false)?;
+    SPARKLE.set(Some(pending));
     arm().inspect_err(|_| cancel_sparkle())
 }
 
 /// An empty retry notification (10) can precede successful termination.
 /// Only an error, cancellation or refused quit returns the batch to GPUI.
-pub fn sparkle_report(kind: i32, terminating: bool) {
-    if matches!(kind, 2 | 7 | 16) && !terminating {
+pub fn sparkle_report(kind: i32, reason: &str, terminating: bool) {
+    let failed_retry = kind == 10 && !reason.is_empty();
+    if !terminating && (matches!(kind, 2 | 7 | 16) || failed_retry) {
         cancel_sparkle();
     }
 }
 
 pub fn cancel_sparkle() {
-    if let Some((directory, handoff)) = SPARKLE.take() {
-        clear(&directory);
-        clear_restart_windows(&directory);
-        drop(handoff);
+    if let Some(pending) = SPARKLE.take() {
+        if pending.written {
+            clear(&pending.directory);
+        }
+        clear_restart_windows(&pending.directory);
+        // Dropping the handoff puts queued URLs back behind any active prompts.
     }
 }
 
 pub fn finish_sparkle() {
-    if let Some((_, handoff)) = SPARKLE.take() {
-        handoff.commit();
+    if let Some(mut pending) = SPARKLE.take() {
+        pending.drain(None);
+        if pending.handoff.queued.len() != pending.saved_count {
+            let result = pending
+                .handoff
+                .native_requests()
+                .and_then(|requests| save(&pending.directory, requests, pending.written));
+            if let Err(error) = result {
+                diagnostic_error!("Cannot add late update links: {error:#}");
+            }
+        }
+        pending.handoff.commit();
     }
 }

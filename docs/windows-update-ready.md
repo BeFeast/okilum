@@ -124,12 +124,48 @@ calls that go through GPUI) calls ShellExecuteW without a directory. A handler
 that is newly started that way can inherit `current`. Changing that needs a
 `gpui-pre-windows` patch, which needs Oleg's approval.
 
+### Launches during unpacking (#4586)
+
+After the old Reader exits, Update.exe may spend several seconds unpacking
+before it replaces `current`. It can stop any copy started from that folder
+during this interval. An ordinary launch checks for a fresh restart record
+whose installation identity matches its own and a running update helper.
+Both are required. When Windows hides the executable path, the process name
+alone counts only for the first 60 seconds after the attempt. After that,
+only this installation's Update.exe can defer launches. Failure reporting
+still treats an unreadable Update.exe path as a running helper, so a manual
+start leaves the record for an elevated installer that is still working.
+Outside an update, a failed reservation disables auto-apply and lets normal
+startup continue.
+
+- A plain activation leaves the saved links alone. After five seconds it
+  shows that Okilum is updating. A standalone `--query` or `--index-dir`
+  asks the user to retry the command after the update.
+- A launch with a target briefly holds the profile lock while appending to
+  `update-restart-requests.json` by atomic replacement. It never publishes
+  an endpoint or opens a Reader window. Concurrent launches append in lock
+  order. A malformed batch moves to a unique `.claimed-<uuid>` sibling before
+  a fresh queue is written. If the queue is busy or the write fails, a system
+  message asks the user to open the link again after the update.
+- A session-local named mutex allows one update-in-progress or retry dialog
+  at a time. Other launches skip the dialog. The launch exits on dismissal
+  or after ten seconds, so an unattended dialog cannot keep `current` in use.
+- A tagged relaunch waiting for the profile holds a separate OS lock.
+  Later senders wait for its endpoint instead of taking the profile ahead
+  of it. A crash releases the lock automatically.
+- If the new Reader already owns the profile, it receives the request by
+  IPC. The existing ten-second IPC deadline bounds contention per request.
+- The tagged relaunch and Velopack hooks skip the helper check. Only the
+  Reader that owns the profile consumes the batch and asks for link consent.
+  When the helper exits without relaunching, the next ordinary start takes
+  the same batch even during the reporting grace period.
+
 ### Reporting a failed install
 
 Each Restart now creates a random alphanumeric attempt id. The record is kept
 in the Reader state directory of the session that chose Restart now, as
-`windows-update-restart-<id>` (plain text, version 3): from-version,
-to-version, the arming process id, the attempt id, the time, and the length of
+`windows-update-restart-<id>` (plain text, version 4). It contains both versions,
+the arming process id, the attempt id, the installation identity, the time and the length of
 Velopack's log at that moment. The id goes first into Velopack's restart
 arguments as `--update-restart-attempt <id>`. The Reader command line parser
 extracts it with the same rules that consume restore operands, so a restored
