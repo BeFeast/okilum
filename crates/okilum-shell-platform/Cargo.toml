@@ -40,6 +40,7 @@ okilum-safe-write = { path = "../okilum-safe-write" }
 okilum-shell-editor = { path = "../okilum-shell-editor" }
 okilum-shell-feedback = { path = "../okilum-shell-feedback" }
 okilum-shell-kit = { path = "../okilum-shell-kit" }
+okilum-sync-controller = { path = "../okilum-sync-controller" }
 okilum-t3 = { path = "../okilum-t3" }
 okilum-text-platform = { path = "../okilum-text-platform" }
 okilum-write-authority = { path = "../okilum-write-authority" }
@@ -105,7 +106,7 @@ libc = "0.2"
 okilum-draft-shortcut = { path = "../okilum-draft-shortcut" }
 objc2 = "=0.6.4"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSAttributedString", "NSFont", "NSFontDescriptor", "NSParagraphStyle", "NSTextList"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSString", "NSFileManager", "NSURL", "NSError", "NSProcessInfo", "NSBundle", "NSRange", "NSValue", "NSGeometry", "objc2-core-foundation"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSAttributedString", "NSData", "NSDictionary", "NSString", "NSFileManager", "NSURL", "NSError", "NSProcessInfo", "NSBundle", "NSRange", "NSValue", "NSGeometry", "objc2-core-foundation"] }
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
