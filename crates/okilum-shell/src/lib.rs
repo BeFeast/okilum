@@ -604,15 +604,9 @@ struct Reader {
     reminder_prefs: reader_reminder_settings::Preferences,
     #[cfg(any(unix, windows))]
     reminder_prefs_error: Option<String>,
-    /// Daily notes preference per vault root, read on demand (#3182).
+    /// Daily notes preferences, template choices and Settings errors (#3182).
     #[cfg(any(unix, windows))]
-    daily_notes: Option<(PathBuf, Result<reader_daily_notes::Prefs, String>)>,
-    /// Why the last daily notes choice in Settings was not applied.
-    #[cfg(any(unix, windows))]
-    daily_notes_error: Option<String>,
-    /// Templates offered for daily notes, read with the preference.
-    #[cfg(any(unix, windows))]
-    daily_templates: reader_daily_notes::Templates,
+    daily_notes: okilum_shell_kit::reader_daily_notes::State,
     /// The first-press daily notes dialog, while it is open.
     #[cfg(any(unix, windows))]
     daily_setup: Option<Entity<reader_daily_notes::Setup>>,

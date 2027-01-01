@@ -195,11 +195,7 @@ impl Reader {
             #[cfg(any(unix, windows))]
             reminder_prefs_error: None,
             #[cfg(any(unix, windows))]
-            daily_notes: None,
-            #[cfg(any(unix, windows))]
-            daily_notes_error: None,
-            #[cfg(any(unix, windows))]
-            daily_templates: Default::default(),
+            daily_notes: Default::default(),
             #[cfg(any(unix, windows))]
             daily_setup: None,
             #[cfg(any(unix, windows))]
