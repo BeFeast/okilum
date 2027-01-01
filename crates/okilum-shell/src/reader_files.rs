@@ -4,12 +4,11 @@ use crate::platform::labels::Os;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use okilum_shell_platform::heic;
+use okilum_shell_platform::reader_file_metadata::PreviewMetadata;
 mod json_associations;
 mod live;
 #[path = "reader_single_folder_watch.rs"]
 mod single_folder_watch;
-#[cfg(all(feature = "reader-test-support", not(test)))]
-pub use single_folder_watch::{read_selected_source, Selection};
 #[cfg(all(test, target_os = "macos"))]
 mod sips_reference;
 
@@ -222,14 +221,11 @@ pub(crate) struct FilePreview {
 }
 impl FilePreview {
     pub fn load(root: &Path, rel: &str) -> anyhow::Result<Self> {
-        let path = checked_path(root, rel)?;
-        let meta = std::fs::metadata(&path)?;
-        anyhow::ensure!(meta.is_file(), "Choose a file to preview");
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let PreviewMetadata {
+            path,
+            details,
+            image,
+        } = PreviewMetadata::load(root, rel)?;
         Ok(Self {
             #[cfg(any(
                 target_os = "macos",
@@ -256,10 +252,8 @@ impl FilePreview {
             html_source: false,
             rel: rel.into(),
             path,
-            details: live::metadata_label(&ext, &meta),
-            image: ["svg", "png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&ext.as_str())
-                || (cfg!(any(target_os = "macos", target_os = "linux", windows))
-                    && ["heic", "heif"].contains(&ext.as_str())),
+            details,
+            image,
         })
     }
 }

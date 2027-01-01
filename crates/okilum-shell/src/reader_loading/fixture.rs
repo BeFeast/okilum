@@ -805,15 +805,16 @@ impl ReaderMut<'_> {
 /// One shallow listing request's identity (`QuickFolderRefresh`).
 pub struct QuickFolderRequest(QuickFolderRefresh);
 
-pub use crate::reader_files::{read_selected_source, Selection};
+pub use okilum_shell_kit::reader_file_selection::Selection;
+pub use okilum_shell_platform::reader_file_watch::read_selected_source;
 
 impl ReaderMut<'_> {
     pub fn folder_selection(&self) -> Selection {
-        Selection::capture(self.0)
+        self.0.folder_selection()
     }
 
     pub fn selection_is_current(&self, selected: &Selection) -> bool {
-        selected.is_current(self.0)
+        self.0.folder_selection_is_current(selected)
     }
 
     pub fn publish_single_folder_document(

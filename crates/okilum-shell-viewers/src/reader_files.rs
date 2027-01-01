@@ -1,6 +1,5 @@
 //! Pure file-action, deep-link copy, preview error, HEIC image source, and
 //! file metadata helpers below the okilum app crate (epic #3241).
-use chrono::{DateTime, FixedOffset, Local};
 use gpui::{App, ImageCacheError, ImageSource, Window};
 use okilum_core::Vault;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -26,9 +25,7 @@ pub const TERMINAL_LABEL: &str = "Open in terminal";
 
 pub const UNREADABLE_IMAGE: &str = "This image couldn’t be read.";
 
-pub fn checked_path(root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
-    okilum_shell_text::reader_document::checked_path(root, rel)
-}
+pub use okilum_shell_platform::reader_file_metadata::{checked_path, details, metadata_label};
 
 pub(crate) fn run(action: FileAction, root: &Path, rel: &str, window: &mut Window, cx: &mut App) {
     if matches!(action, FileAction::Open) {
@@ -147,46 +144,6 @@ pub fn preview_error_text(error: &anyhow::Error) -> String {
     .into()
 }
 
-pub fn metadata_label(extension: &str, metadata: &std::fs::Metadata) -> String {
-    let modified = metadata
-        .modified()
-        .ok()
-        .map(|t| DateTime::<Local>::from(t).fixed_offset());
-    details(
-        extension,
-        metadata.len(),
-        modified,
-        Local::now().fixed_offset(),
-    )
-}
-
-pub fn details(
-    extension: &str,
-    bytes: u64,
-    modified: Option<DateTime<FixedOffset>>,
-    now: DateTime<FixedOffset>,
-) -> String {
-    let size = match bytes {
-        b if b >= 1_000_000_000 => format!("{:.1} GB", b as f64 / 1e9),
-        b if b >= 1_000_000 => format!("{:.1} MB", b as f64 / 1e6),
-        b if b >= 1_000 => format!("{:.1} KB", b as f64 / 1e3),
-        1 => "1 byte".into(),
-        b => format!("{b} bytes"),
-    };
-    let mut label = format!("{} · {size}", extension.to_uppercase());
-    if let Some(modified) = modified {
-        let days = (now.date_naive() - modified.date_naive()).num_days();
-        let date = match days {
-            0 => format!("today {}", modified.format("%H:%M")),
-            1 => format!("yesterday {}", modified.format("%H:%M")),
-            _ => modified.format("%-d %b %Y %H:%M").to_string(),
-        };
-        label.push_str(" · ");
-        label.push_str(&date);
-    }
-    label
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,20 +199,5 @@ mod tests {
         }
         #[cfg(not(windows))]
         assert_eq!(copied, path.to_string_lossy());
-    }
-
-    #[test]
-    fn metadata_uses_human_size_and_local_calendar_days() {
-        let now = DateTime::parse_from_rfc3339("2026-10-08T09:41:00+03:00").unwrap();
-        assert_eq!(
-            details("png", 1_200_000, Some(now), now),
-            "PNG · 1.2 MB · today 09:41"
-        );
-        let yesterday = DateTime::parse_from_rfc3339("2026-10-07T23:59:00+03:00").unwrap();
-        assert_eq!(
-            details("svg", 1200, Some(yesterday), now),
-            "SVG · 1.2 KB · yesterday 23:59"
-        );
-        assert_eq!(details("pdf", 12, None, now), "PDF · 12 bytes");
     }
 }

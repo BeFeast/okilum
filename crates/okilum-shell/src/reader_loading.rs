@@ -1,7 +1,6 @@
 //! Progressive Reader preparation. Workers own data, never GPUI entities.
 use super::*;
 use anyhow::{bail, Context as _, Result};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) use reader_cache::validate_external_cache;
 
@@ -12,9 +11,13 @@ const MAX_MEMORY_SEARCH_BYTES: usize = 128 * 1024 * 1024;
 const HISTORY_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 use loading_ui::{warm_phase_needs_progress, warm_publish_needs_progress};
 use okilum_shell_kit::load_failure::{Action, LoadFailure, LOCATION_UNAVAILABLE};
+pub use okilum_shell_platform::reader_folder_listing::Cancellation;
+use okilum_shell_platform::reader_folder_listing::{
+    list_folder, merge_folder_refresh, quick_folder, quick_vault,
+};
 use okilum_shell_platform::startup_vault;
 use okilum_shell_text::reader_loading_ui as loading_ui;
-use okilum_shell_viewers::reader_folder_listing::{preparation_warning, quick_vault};
+use okilum_shell_viewers::reader_folder_listing::preparation_warning;
 
 /// Fixture entry points of `tests/reader.rs` (`reader_loading`) (epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
@@ -28,20 +31,6 @@ pub(super) struct SessionRecord {
     pub(super) cache: Option<PathBuf>,
     pub(super) cache_lease: Option<Arc<reader_cache::Lease>>,
     pub(super) diagnostics: Option<reader_diagnostics::Trace>,
-}
-
-#[derive(Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
-impl Cancellation {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-    pub fn check(&self) -> Result<()> {
-        if self.0.load(Ordering::Acquire) {
-            bail!("Opening cancelled");
-        }
-        Ok(())
-    }
 }
 
 pub(crate) struct Loading {
@@ -4032,89 +4021,6 @@ impl Reader {
     }
 }
 
-/// A directory is enumerated only after publication or an explicit expansion.
-/// No recursive scanner, source reads, index, or cache participates.
-fn quick_folder(
-    root: &Path,
-    folder: &str,
-    previous: &[okilum_core::vault::VaultEntry],
-    cancel: &Cancellation,
-) -> Result<Vault> {
-    let (mut entries, warnings) = list_folder(root, folder, cancel)?;
-    entries.extend(
-        previous
-            .iter()
-            .filter(|entry| Path::new(&entry.path).parent() != Some(Path::new(folder)))
-            .cloned(),
-    );
-    let mut vault = quick_vault(root, entries);
-    vault.inventory_complete = warnings.is_empty();
-    vault.unreadable = warnings;
-    Ok(vault)
-}
-
-fn list_folder(
-    root: &Path,
-    folder: &str,
-    cancel: &Cancellation,
-) -> Result<(
-    Vec<okilum_core::vault::VaultEntry>,
-    Vec<okilum_core::vault::UnreadableEntry>,
-)> {
-    use okilum_core::vault::{EntryKind, VaultEntry};
-    anyhow::ensure!(
-        Path::new(folder)
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_))),
-        "Invalid quick viewer folder path"
-    );
-    let requested = root.join(folder);
-    let directory = requested.canonicalize()?;
-    if directory != requested || !directory.starts_with(root) {
-        bail!("Folder is outside the quick viewer root or redirects through a symlink");
-    }
-    let mut entries = Vec::new();
-    let mut warnings = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
-        cancel.check()?;
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        // Match the Reader inventory policy: do not follow symlink entries.
-        if kind.is_symlink() {
-            continue;
-        }
-        let entry_path = entry.path();
-        let Some(path) = entry_path.strip_prefix(root)?.to_str() else {
-            warnings.push(okilum_core::vault::UnreadableEntry {
-                path: entry_path,
-                operation: "list siblings",
-                error: "Filename is not valid UTF-8".into(),
-            });
-            continue;
-        };
-        let path = okilum_core::vault::note_path(Path::new(path));
-        if okilum_core::vault::service_path(Path::new(&path)) {
-            continue;
-        }
-        let kind = if kind.is_dir() {
-            EntryKind::Directory
-        } else if kind.is_file()
-            && entry
-                .path()
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("md"))
-        {
-            EntryKind::Markdown
-        } else if kind.is_file() {
-            EntryKind::Attachment
-        } else {
-            continue;
-        };
-        entries.push(VaultEntry { path, kind });
-    }
-    Ok((entries, warnings))
-}
-
 /// A shallow listing may finish after a newer refresh or after its parent was
 /// removed. Keep per-folder request identity as well as the Reader lifecycle.
 struct QuickFolderRefresh {
@@ -4484,41 +4390,8 @@ impl Reader {
                 }
                 errors.retain(|(folder, _)| *folder != refresh.folder);
                 self.quick_folder_errors = errors;
-                let mut entries: Vec<_> = self
-                    .vault
-                    .entries
-                    .iter()
-                    .filter(|entry| {
-                        Path::new(&entry.path).parent() != Some(Path::new(&refresh.folder))
-                    })
-                    .cloned()
-                    .collect();
-                entries.extend(vault.entries);
-                // A removed parent must also discard already-browsed descendants.
-                let directories: std::collections::BTreeSet<_> = entries
-                    .iter()
-                    .filter(|entry| entry.kind == okilum_core::vault::EntryKind::Directory)
-                    .map(|entry| Path::new(&entry.path).to_owned())
-                    .collect();
-                entries.retain(|entry| {
-                    Path::new(&entry.path)
-                        .ancestors()
-                        .skip(1)
-                        .take_while(|parent| !parent.as_os_str().is_empty())
-                        .all(|parent| directories.contains(parent))
-                });
-                let mut updated = quick_vault(&refresh.root, entries);
-                updated.unreadable = self
-                    .vault
-                    .unreadable
-                    .iter()
-                    .filter(|warning| {
-                        warning.path.parent() != Some(refresh.root.join(&refresh.folder).as_path())
-                    })
-                    .cloned()
-                    .collect();
-                updated.unreadable.extend(vault.unreadable);
-                updated.inventory_complete = updated.unreadable.is_empty();
+                let updated =
+                    merge_folder_refresh(&self.vault, &refresh.root, &refresh.folder, vault);
                 self.publish_quick_folder(updated, cx);
             }
             Err(error) => {
