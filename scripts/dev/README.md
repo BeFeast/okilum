@@ -292,21 +292,34 @@ One run:
    the payload signature, size and sha256, and the signed provenance (source,
    build, version, sha256). Stops if the managed AppImage already holds that
    build or a newer one (the `.appimage-build` record, or the same bytes).
-2. **Offer:** if the managed Okilum is open, show a top-right GTK4 layer-shell
-   card with «Отложить» and «Поставить». The card leaves keyboard focus where it is.
-   «Отложить» records the build number under `~/.local/state/okilum-deliver`
-   and suppresses that offer while Okilum stays open. A newer build can be
-   offered on the next check. If Okilum closes while the card is open, the
-   card closes and installation starts. A failed prompt leaves Okilum running.
+2. **Offer:** if the managed Okilum is open and the screen is unlocked, show a
+   top-right GTK4 layer-shell card with a live 15-second countdown, «Отменить»,
+   and «Поставить сейчас». The card leaves keyboard focus where it is. Without a
+   click, installation starts automatically when the 15-second countdown ends.
+   «Отменить» defers that build for 1 hour (`OKILUM_DELIVER_DEFER_SECONDS`,
+   default `3600`, capped at `mtime + defer_seconds`) under
+   `~/.local/state/okilum-deliver` — including while the screen is locked — until
+   the hour expires or Okilum closes. A newer build can still be offered on the
+   next check. If the screen is locked (Hyprland `ext-session-lock` via
+   `hyprctl -j monitors`, systemd-logind `LockedHint`, or a running Wayland
+   locker), installation starts immediately with no prompt window and no
+   countdown. If Okilum closes while the card is open, the card closes and
+   installation starts. If the prompt fails to spawn, crashes, has no Wayland
+   compositor, or misses its parent-side deadlines (10 s to show, countdown + 15 s
+   to complete), delivery terminates any hung overlay, logs the concrete reason,
+   and installs immediately.
 3. **Download** and verify the payload in `~/.cache/okilum-deliver/<build>`
-   before quitting Okilum. After an accepted update fails, the same card
-   offers «Отложить» or «Повторить». Diagnostic details go to the delivery log.
-4. **Quit:** after «Поставить», display the installation status, resolve the
-   managed windows again and pin their uid, executable and start time by
-   pidfd. SIGTERM runs Okilum's normal Quit path, which saves editors and clears
-   the launch marker. If a window stays open after 30 s, delivery stops and
-   leaves it running. If Okilum was already closed, the script skips the prompt
-   and installs without reopening it.
+   before quitting Okilum. After an update fails, the same card offers
+   «Отменить» or «Повторить» with a bounded 60 s timeout so a neglected error
+   card never holds `run.lock` indefinitely. Diagnostic details go to the
+   delivery log.
+4. **Quit:** after the countdown expires, «Поставить сейчас» is clicked, when
+   the screen is locked, or after a prompt failure/timeout fallback, resolve the
+   managed windows again and pin their uid, executable and start time by pidfd.
+   SIGTERM runs Okilum's normal Quit path, which saves editors and clears the
+   launch marker. If a window stays open after 30 s, delivery stops and leaves
+   it running. If Okilum was already closed, the script skips the prompt and
+   installs without reopening it.
 5. **Install** with the updater's transaction: Okilum's install and update
    locks (an update the app has staged or is applying is never overwritten).
    Under both locks the installed build is checked again: the script never
