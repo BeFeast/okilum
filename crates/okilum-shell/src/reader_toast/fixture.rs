@@ -11,7 +11,7 @@ impl ReaderView<'_> {
         self.reader.pane.file_preview.is_some()
     }
     pub fn recovery_toast(&self) -> bool {
-        self.reader.recovery_toast.is_some()
+        self.reader.toasts.has_recovery_toast()
     }
     pub fn link_notice_ref(&self) -> Option<&Notice> {
         self.reader.link_notice.as_ref()
