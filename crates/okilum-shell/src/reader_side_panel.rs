@@ -9,18 +9,27 @@
 //! checked on each Reader render and redraws the right panel, in the frame
 //! after, when it changes.
 use super::*;
+use okilum_shell_kit::reader_side_panel::{
+    apply_content_status, panel_body, panel_wrapper, should_clear_file_outline,
+    should_hold_outline_section, update_outline_section, HarWatchState, PanelBody, PanelSide,
+    PanelWrapper,
+};
+
+pub(super) use okilum_shell_kit::reader_side_panel::cache_panels;
+#[cfg(any(test, feature = "reader-test-support"))]
+pub(crate) use okilum_shell_kit::reader_side_panel::set_cache_in_tests;
 
 pub(crate) struct SidePanel {
     reader: WeakEntity<Reader>,
-    left: bool,
+    side: PanelSide,
     _reader: Subscription,
     pub(super) file_outline: Option<Entity<reader_right_panel::file_outline::View>>,
     _outline: Option<Subscription>,
     /// The open HAR view, observed by the right panel for its Overview
     /// (#2932), and what the panel last showed of it: the panel redraws only
     /// when that changes, not on every list scroll or Find keystroke.
-    har: Option<(EntityId, Subscription)>,
-    har_key: Option<reader_har::overview::Key>,
+    _har: Option<Subscription>,
+    har_watch: HarWatchState<EntityId, reader_har::overview::Key>,
 }
 
 impl SidePanel {
@@ -30,35 +39,38 @@ impl SidePanel {
     /// could never redraw it and the panel would stay frozen.
     pub(crate) fn pair(cx: &mut Context<Reader>) -> [Option<Entity<Self>>; 2] {
         let reader = cx.entity();
-        [true, false].map(|left| Some(cx.new(|cx| Self::new(&reader, left, cx))))
+        PanelSide::PAIR.map(|side| Some(cx.new(|cx| Self::new(&reader, side, cx))))
     }
 
-    fn new(reader: &Entity<Reader>, left: bool, cx: &mut Context<Self>) -> Self {
-        let file_outline =
-            (!left).then(|| cx.new(|_| reader_right_panel::file_outline::View::default()));
+    fn new(reader: &Entity<Reader>, side: PanelSide, cx: &mut Context<Self>) -> Self {
+        let file_outline = side
+            .is_right()
+            .then(|| cx.new(|_| reader_right_panel::file_outline::View::default()));
         let outline_observer = file_outline
             .as_ref()
             .map(|outline| cx.observe(outline, |_, _, cx| cx.notify()));
         Self {
             reader: reader.downgrade(),
-            left,
+            side,
             _reader: cx.observe(reader, |this, reader, cx| {
-                let clear = reader.read(cx).pane.file_preview.is_none()
-                    || !reader.read(cx).panels.backlinks;
+                let clear = should_clear_file_outline(
+                    reader.read(cx).pane.file_preview.is_some(),
+                    reader.read(cx).panels.backlinks,
+                );
                 if clear {
                     if let Some(outline) = &this.file_outline {
                         outline.update(cx, |outline, cx| outline.clear(cx));
                     }
                 }
-                if !this.left {
+                if this.side.is_right() {
                     this.watch_har(&reader, cx);
                 }
                 cx.notify();
             }),
             file_outline,
             _outline: outline_observer,
-            har: None,
-            har_key: None,
+            _har: None,
+            har_watch: HarWatchState::default(),
         }
     }
 
@@ -70,19 +82,19 @@ impl SidePanel {
             .file_preview
             .as_ref()
             .and_then(|preview| preview.har.clone());
-        if self.har.as_ref().map(|(id, _)| *id) == har.as_ref().map(Entity::entity_id) {
+        if !self
+            .har_watch
+            .sync_target(har.as_ref().map(Entity::entity_id))
+        {
             return;
         }
-        self.har_key = None;
-        self.har = har.map(|har| {
-            let observer = cx.observe(&har, |this, har, cx| {
+        self._har = har.map(|har| {
+            cx.observe(&har, |this, har, cx| {
                 let key = reader_har::overview::key(har.read(cx), cx);
-                if this.har_key.as_ref() != Some(&key) {
-                    this.har_key = Some(key);
+                if this.har_watch.observe_key(key) {
                     cx.notify();
                 }
-            });
-            (har.entity_id(), observer)
+            })
         });
     }
 }
@@ -95,30 +107,34 @@ thread_local! {
 
 impl Render for SidePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let left = self.left;
+        let side = self.side;
         let file_outline = self.file_outline.clone();
         #[cfg(test)]
         RENDERS.with(|renders| {
             let mut counts = renders.get();
-            counts[usize::from(!left)] += 1;
+            counts[side.index()] += 1;
             renders.set(counts);
         });
         let body = self
             .reader
             .update(cx, |reader, cx| {
-                if left {
-                    reader.render_sidebar(window, cx)
-                } else if let Some(outline) = file_outline.filter(|_| {
-                    reader.pane.file_preview.is_some()
-                        && reader.visible_right_dock_panel()
-                            != reader_layout::DockPanelId::NoteHistory
-                }) {
-                    reader_right_panel::render_file(reader, outline, cx)
-                } else {
-                    if let Some(outline) = &self.file_outline {
-                        reader_right_panel::file_outline::bind(outline, reader, cx);
+                match panel_body(
+                    side,
+                    reader.pane.file_preview.is_some(),
+                    file_outline.is_some(),
+                    reader.visible_right_dock_panel(),
+                ) {
+                    PanelBody::Sidebar => reader.render_sidebar(window, cx),
+                    PanelBody::FileOutline => {
+                        let outline = file_outline.expect("file outline checked by panel_body");
+                        reader_right_panel::render_file(reader, outline, cx)
                     }
-                    reader.render_right_panel(cx)
+                    PanelBody::RightPanel => {
+                        if let Some(outline) = &self.file_outline {
+                            reader_right_panel::file_outline::bind(outline, reader, cx);
+                        }
+                        reader.render_right_panel(cx)
+                    }
                 }
             })
             .unwrap_or_else(|_| div().into_any_element());
@@ -126,37 +142,11 @@ impl Render for SidePanel {
     }
 }
 
-// Tests draw the panels uncached unless they ask for the cache
-// (`tests::CachedPanels`): gpui records `debug_selector` bounds only for
-// subtrees it draws, not for a cached one it reuses, so a test looking up a
-// panel row after a reused frame would find nothing, and an `is_none()`
-// check would pass for the wrong reason.
-#[cfg(any(test, feature = "reader-test-support"))]
-thread_local! {
-    static CACHE_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(any(test, feature = "reader-test-support"))]
-pub(super) fn cache_panels() -> bool {
-    CACHE_IN_TESTS.with(std::cell::Cell::get)
-}
-
-/// Draws the panels through the cache in tests (`tests::CachedPanels`, and
-/// the reader-test-support harnesses).
-#[cfg(any(test, feature = "reader-test-support"))]
-pub(crate) fn set_cache_in_tests(cached: bool) {
-    CACHE_IN_TESTS.with(|cache| cache.set(cached));
-}
-
-#[cfg(not(any(test, feature = "reader-test-support")))]
-pub(super) fn cache_panels() -> bool {
-    true
-}
-
 impl Reader {
     /// The panel's cached view (made with the Reader, see [`SidePanel::pair`]).
     pub(super) fn side_panel(&self, left: bool, window: &Window, cx: &App) -> AnyElement {
-        let Some(panel) = &self.side_panels[usize::from(!left)] else {
+        let side = PanelSide::from_left(left);
+        let Some(panel) = &self.side_panels[side.index()] else {
             return div().into_any_element();
         };
         let view = AnyView::from(panel.clone());
@@ -167,46 +157,45 @@ impl Reader {
         } else {
             view.into_any_element()
         };
-        if !left {
-            div()
+        match panel_wrapper(side, self.shows_notes_sidebar()) {
+            PanelWrapper::RightWithOutlineViewport => div()
                 .size_full()
                 .relative()
                 .child(panel)
                 .child(reader_right_panel::file_outline::View::track_viewport(
                     move |cx| weak_panel.upgrade()?.read(cx).file_outline.clone(),
                 ))
-                .into_any_element()
-        } else if self.shows_notes_sidebar() {
-            v_flex()
+                .into_any_element(),
+            PanelWrapper::LeftWithOpenDrafts => v_flex()
                 .size_full()
                 .child(self.open_drafts_panel(window, cx))
                 .child(div().flex_1().min_h_0().w_full().child(panel))
-                .into_any_element()
-        } else {
-            panel
+                .into_any_element(),
+            PanelWrapper::Plain => panel,
         }
     }
 
     /// Called on every Reader render: the outline marks the section at the
     /// top of the note, which moves without a Reader notify while scrolling.
     pub(super) fn sync_outline_section(&mut self, cx: &mut Context<Self>) {
-        if let Some(editing) = &self.pane.editing {
-            if self.draft_outline.snapshot.is_pending() || editing.top_visible_line(cx).is_none() {
-                // Keep the last highlighted section while the background draft
-                // outline or editor layout is updating instead of flickering
-                // Some(s) -> None -> Some(s) and redrawing the right panel
-                // twice on every keystroke (#2803).
-                return;
-            }
-        }
-        let section = self.current_section(cx);
-        if self.outline_section == section {
+        let (editing, has_top_visible_line) = match &self.pane.editing {
+            Some(editing) => (true, editing.top_visible_line(cx).is_some()),
+            None => (false, false),
+        };
+        if should_hold_outline_section(
+            editing,
+            self.draft_outline.snapshot.is_pending(),
+            has_top_visible_line,
+        ) {
             return;
         }
-        self.outline_section = section;
+        let section = self.current_section(cx);
+        if !update_outline_section(&mut self.outline_section, section) {
+            return;
+        }
         // A notify inside a draw only takes effect at the next draw, and none
         // would be scheduled: after this one, it asks for its own frame.
-        if let Some(panel) = self.side_panels[1].clone() {
+        if let Some(panel) = self.side_panels[PanelSide::Right.index()].clone() {
             cx.defer(move |cx| panel.update(cx, |_, cx| cx.notify()));
         }
     }
@@ -215,7 +204,8 @@ impl Reader {
     /// window anyway; it notifies (and so redraws the cached panels) only when
     /// the document itself changed: a parse landed or failed.
     pub(super) fn content_changed(&mut self, cx: &mut Context<Self>) {
-        let status = (!self.content_is_preparing(cx))
+        let preparing = self.content_is_preparing(cx);
+        let preparation_ok = (!preparing)
             .then(|| {
                 self.pane
                     .content
@@ -224,15 +214,20 @@ impl Reader {
                     .map(|status| status.is_ok())
             })
             .flatten();
-        if status.is_some() {
+        let change = apply_content_status(
+            &mut self.content_status,
+            preparing,
+            preparation_ok,
+            self.pane.navigation.landing.position().is_some(),
+        );
+        if change.clear_loading_indicator {
             self.pane.loading_indicator_for = None;
             self.pane._loading_indicator_task = None;
         }
-        if status == Some(true) && self.pane.navigation.landing.position().is_some() {
+        if change.land_pending {
             self.try_land_pending(cx);
         }
-        if status != self.content_status {
-            self.content_status = status;
+        if change.notify {
             cx.notify();
         }
     }
@@ -242,23 +237,10 @@ impl Reader {
 pub(super) mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+    pub(crate) use okilum_shell_kit::reader_side_panel::CachedPanels;
 
     fn renders() -> [usize; 2] {
         RENDERS.with(|renders| renders.get())
-    }
-
-    /// Panels drawn through the cache, as in the app, for one test.
-    pub(crate) struct CachedPanels;
-    impl CachedPanels {
-        pub(crate) fn on() -> Self {
-            set_cache_in_tests(true);
-            Self
-        }
-    }
-    impl Drop for CachedPanels {
-        fn drop(&mut self) {
-            set_cache_in_tests(false);
-        }
     }
 
     /// #1290: scrolling inside a section redraws neither panel; reaching the
