@@ -1,9 +1,6 @@
 //! Explicit, lazily opened user settings. No vault scans or startup reads.
 use super::*;
-use gpui_component::{
-    color_picker::{ColorPickerEvent, ColorPickerState},
-    WindowExt,
-};
+use gpui_component::WindowExt;
 use okilum_core::log::source_link;
 
 use okilum_shell_kit::settings_caption as caption;
@@ -297,6 +294,8 @@ use okilum_shell_kit::reader_settings::Section;
 use okilum_shell_kit::reader_settings_body_ui as settings_body_ui;
 use okilum_shell_kit::reader_settings_ui as ui;
 use okilum_shell_kit::reader_settings_updates_ui as updates_ui;
+use okilum_shell_kit::reader_template_settings::TemplateFolder;
+use okilum_shell_kit::reader_vault_color_settings::VaultColorSettings;
 use okilum_shell_kit::settings_row::{FoundSetting, Reveal};
 use okilum_shell_kit::settings_search;
 struct Settings {
@@ -313,7 +312,7 @@ struct Settings {
     section: Section,
     /// Search over every page (#3107), made on the first render.
     search: Option<(Entity<InputState>, Subscription)>,
-    search_selected: usize,
+    search_selection: settings_search::Selection,
     /// The row the last search result opened, highlighted in this window only.
     found: FoundSetting,
     theme_picker: Entity<theme_picker::ThemePicker>,
@@ -326,32 +325,13 @@ struct Settings {
     focus: FocusHandle,
     _reader_changes: Option<Subscription>,
     _features: Subscription,
-    #[cfg(any(unix, windows))]
-    template_root: Option<PathBuf>,
-    #[cfg(any(unix, windows))]
-    template_folder: String,
-    #[cfg(any(unix, windows))]
-    template_error: Option<String>,
-    #[cfg(any(unix, windows))]
-    template_pending: bool,
-    /// The templates folder is not in the vault yet (#1355).
-    #[cfg(any(unix, windows))]
-    template_missing: bool,
-    #[cfg(any(unix, windows))]
-    template_epoch: u64,
+    templates: TemplateFolder,
     /// The custom editor command line for log source links (#1165), made
     /// on first render because an input needs the window.
     editor_command: Option<(Entity<InputState>, Subscription)>,
     /// The build path of a new source-link mapping (#1165).
     map_from: Option<Entity<InputState>>,
-    /// The typed custom vault colour (#1399), made on first render.
-    vault_color_input: Option<(Entity<InputState>, Subscription)>,
-    /// The text the last Apply rejected as not a `#RRGGBB` colour.
-    vault_color_rejected: Option<SharedString>,
-    vault_color_picker: Option<(Entity<ColorPickerState>, Subscription)>,
-    /// The saved value the draft was opened against; presets and other windows
-    /// reset the draft rather than leaving a picker for a different accent.
-    vault_color_saved: Option<Option<brand::VaultColor>>,
+    vault_color: Option<Entity<VaultColorSettings>>,
     /// The upload token being typed (#1073), made on the first render of
     /// Editor. Never prefilled: a saved token stays in the OS credential store.
     upload_token: Option<Entity<InputState>>,
@@ -411,15 +391,13 @@ impl Settings {
         if let Some((input, _)) = &self.search {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
-        self.search_selected = 0;
+        self.search_selection.reset();
         cx.notify();
     }
 
     fn move_found(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = settings_search::find(&self.query(cx)).len();
-        if count > 0 {
-            self.search_selected = (self.search_selected.min(count - 1) as isize + delta)
-                .rem_euclid(count as isize) as usize;
+        let query = self.query(cx);
+        if self.search_selection.move_by(&query, delta) {
             self.found.reveal.request();
             cx.notify();
         }
@@ -434,19 +412,8 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (mut section, mut label) = (entry.section, entry.label);
-        if section == Section::Agents
-            && label == "T3"
-            && !reader_features::enabled(reader_features::Feature::Agents, cx)
-        {
-            section = Section::Features;
-            label = reader_features::Feature::Agents.label();
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if section == Section::Sync && !reader_features::enabled(reader_features::Feature::Sync, cx)
-        {
-            section = Section::Features;
-        }
+        let (section, label) =
+            settings_search::entry_target(entry, |feature| reader_features::enabled(feature, cx));
         self.clear_search(window, cx);
         self.select_section(section, cx);
         self.found.label = Some(label);
@@ -529,7 +496,7 @@ impl Settings {
             t3: None,
             section: Section::remembered(cx),
             search: None,
-            search_selected: 0,
+            search_selection: settings_search::Selection::default(),
             found: FoundSetting {
                 label: None,
                 reveal: Reveal::new(content_scroll),
@@ -550,24 +517,10 @@ impl Settings {
             _reader_changes: observer,
             editor_command: None,
             map_from: None,
-            vault_color_input: None,
-            vault_color_rejected: None,
-            vault_color_picker: None,
-            vault_color_saved: None,
+            vault_color: None,
             upload_token: None,
             upload_token_error: None,
-            #[cfg(any(unix, windows))]
-            template_root: None,
-            #[cfg(any(unix, windows))]
-            template_folder: reader_templates::DEFAULT_FOLDER.into(),
-            #[cfg(any(unix, windows))]
-            template_error: None,
-            #[cfg(any(unix, windows))]
-            template_pending: false,
-            #[cfg(any(unix, windows))]
-            template_missing: false,
-            #[cfg(any(unix, windows))]
-            template_epoch: 0,
+            templates: TemplateFolder::default(),
         }
     }
     // The harness renders the production control tree, with in-memory actions.
@@ -616,20 +569,18 @@ impl Settings {
         self.vaults = None;
         self._vaults_changes = None;
         // Another vault: the field starts from that vault's own colour.
-        self.vault_color_input = None;
-        self.vault_color_picker = None;
-        self.vault_color_saved = None;
-        self.vault_color_rejected = None;
+        self.vault_color = None;
         cx.notify();
     }
     fn vault(&self, cx: &App) -> Option<Entity<Reader>> {
-        self.reader
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .filter(|reader| {
-                let state = reader.read(cx);
-                !state.read_only && !state.vault_root.as_os_str().is_empty()
-            })
+        Self::editable_vault(self.reader.as_ref(), cx)
+    }
+
+    fn editable_vault(reader: Option<&WeakEntity<Reader>>, cx: &App) -> Option<Entity<Reader>> {
+        reader.and_then(WeakEntity::upgrade).filter(|reader| {
+            let state = reader.read(cx);
+            !state.read_only && !state.vault_root.as_os_str().is_empty()
+        })
     }
     #[cfg(any(unix, windows))]
     fn refresh_template_folder(&mut self, cx: &mut Context<Self>) {
@@ -637,29 +588,15 @@ impl Settings {
             let reader = reader.read(cx);
             (reader.vault_root.clone(), reader.session_directory.clone())
         });
-        let root = current.as_ref().map(|(root, _)| root.clone());
-        if self.template_root == root {
-            return;
-        }
-        self.template_root = root.clone();
-        self.template_epoch += 1;
-        self.template_folder = root
-            .as_deref()
-            .map(okilum_core::note_templates::default_folder)
-            .unwrap_or(reader_templates::DEFAULT_FOLDER)
-            .into();
-        self.template_error = None;
-        self.template_pending = false;
-        self.template_missing = false;
-        let Some((root, state)) = current else {
+        let Some(epoch) = self.templates.change_vault(
+            current.as_ref().map(|(root, _)| root.as_path()),
+            current.as_ref().is_some_and(|(_, state)| state.is_some()),
+        ) else {
             return;
         };
-        let Some(state) = state else {
-            self.template_error = Some("No preference storage is available.".into());
+        let Some((root, Some(state))) = current else {
             return;
         };
-        let epoch = self.template_epoch;
-        self.template_pending = true;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -669,22 +606,9 @@ impl Settings {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.template_epoch != epoch {
-                    return;
+                if this.templates.finish_load(epoch, result) {
+                    cx.notify();
                 }
-                this.template_pending = false;
-                match result {
-                    Ok((missing, folder)) => {
-                        this.template_missing = missing;
-                        this.template_folder = folder;
-                    }
-                    Err(error) => {
-                        // The error says what is wrong; no second message.
-                        this.template_missing = false;
-                        this.template_error = Some(format!("{error:#}"));
-                    }
-                }
-                cx.notify();
             });
         })
         .detach();
@@ -698,8 +622,7 @@ impl Settings {
         let Some(state) = reader.read(cx).session_directory.clone() else {
             return;
         };
-        let epoch = self.template_epoch;
-        self.template_pending = true;
+        let epoch = self.templates.begin_pick();
         cx.notify();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -714,8 +637,7 @@ impl Settings {
             };
             let Some(chosen) = chosen else {
                 let _ = this.update(cx, |this, cx| {
-                    if this.template_epoch == epoch {
-                        this.template_pending = false;
+                    if this.templates.cancel_pick(epoch) {
                         cx.notify();
                     }
                 });
@@ -723,7 +645,7 @@ impl Settings {
             };
             let valid = this
                 .update(cx, |this, cx| {
-                    this.template_epoch == epoch
+                    this.templates.is_current(epoch)
                         && this
                             .vault(cx)
                             .is_some_and(|reader| reader.read(cx).vault_root == root)
@@ -737,20 +659,9 @@ impl Settings {
                 .spawn(async move { reader_templates::save(&root, &state, &chosen) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.template_epoch != epoch {
-                    return;
+                if this.templates.finish_save(epoch, result) {
+                    cx.notify();
                 }
-                this.template_pending = false;
-                match result {
-                    Ok(folder) => {
-                        // Chosen in the picker, so it is there.
-                        this.template_missing = false;
-                        this.template_folder = folder;
-                        this.template_error = None;
-                    }
-                    Err(error) => this.template_error = Some(format!("{error:#}")),
-                }
-                cx.notify();
             });
         })
         .detach();
@@ -759,81 +670,6 @@ impl Settings {
     fn log_editor_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let input = self.editor_command.as_ref().map(|(input, _)| input.clone());
         ui::log_editor_controls(input, cx)
-    }
-
-    /// #2202: the library picker and precise hex input edit one draft. Only
-    /// Apply/Enter changes the saved accent; Cancel restores the saved value.
-    fn custom_vault_color_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let saved = self
-            .vault(cx)
-            .and_then(|reader| reader_ui_state::vault_color(&reader.read(cx).vault_root, cx));
-        let picker = self.vault_color_picker.as_ref().map(|(picker, _)| picker);
-        let input = self
-            .vault_color_input
-            .as_ref()
-            .map(|(input, _)| input.clone());
-        let apply = cx.entity().downgrade();
-        let cancel = cx.entity().downgrade();
-        ui::custom_vault_color_row(
-            saved,
-            self.vault_color_rejected.is_some(),
-            picker,
-            input,
-            Rc::new(move |cx| {
-                let _ = apply.update(cx, |this, cx| this.apply_custom_vault_color(cx));
-            }),
-            Rc::new(move |window, cx| {
-                let _ = cancel.update(cx, |this, cx| this.reset_custom_vault_color(window, cx));
-            }),
-            cx,
-        )
-    }
-
-    fn reset_custom_vault_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let saved = self
-            .vault(cx)
-            .and_then(|reader| reader_ui_state::vault_color(&reader.read(cx).vault_root, cx));
-        let text = saved
-            .filter(|color| matches!(color, brand::VaultColor::Custom(_)))
-            .map(|color| color.key().to_uppercase())
-            .unwrap_or_default();
-        let color = saved
-            .map(|color| match color {
-                brand::VaultColor::Custom([r, g, b]) => {
-                    rgb(u32::from_be_bytes([0, r, g, b])).into()
-                }
-                preset => preset.color(cx),
-            })
-            .unwrap_or_else(|| brand::palette(cx).accent);
-        if let Some((input, _)) = &self.vault_color_input {
-            input.update(cx, |input, cx| input.set_value(text, window, cx));
-        }
-        if let Some((picker, _)) = &self.vault_color_picker {
-            picker.update(cx, |picker, cx| {
-                picker.set_open(false, cx);
-                picker.set_value(color, window, cx);
-            });
-        }
-        self.vault_color_saved = Some(saved);
-        self.vault_color_rejected = None;
-        cx.notify();
-    }
-
-    fn apply_custom_vault_color(&mut self, cx: &mut Context<Self>) {
-        let (Some(reader), Some((input, _))) = (self.vault(cx), self.vault_color_input.as_ref())
-        else {
-            return;
-        };
-        let root = reader.read(cx).vault_root.clone();
-        let text = input.read(cx).value();
-        match brand::VaultColor::from_hex(&text) {
-            Some(color) => {
-                self.vault_color_rejected = None;
-                reader_ui_state::set_vault_color(&root, Some(color), cx);
-            }
-            None => self.vault_color_rejected = Some(text),
-        }
-        cx.notify();
     }
 
     /// Build paths of this vault's logs that open in a local checkout (#1165).
@@ -978,10 +814,10 @@ impl Settings {
             .is_some_and(|reader| reader.read(cx).session_directory.is_some());
         ui::template_controls(
             ui::TemplateControlsProps {
-                template_folder: self.template_folder.clone(),
-                template_pending: self.template_pending,
-                template_missing: self.template_missing,
-                template_error: self.template_error.clone(),
+                template_folder: self.templates.folder().to_owned(),
+                template_pending: self.templates.pending(),
+                template_missing: self.templates.missing(),
+                template_error: self.templates.error().map(str::to_owned),
                 has_storage,
                 on_choose_folder: Rc::new({
                     let owner = cx.entity().downgrade();
@@ -1029,7 +865,11 @@ impl Settings {
                     is_default,
                     current_actions,
                     stignore_row,
-                    custom_color: self.custom_vault_color_row(cx),
+                    custom_color: self
+                        .vault_color
+                        .clone()
+                        .expect("vault colour controls are initialized before the body")
+                        .into_any_element(),
                     templates: self.template_controls(cx),
                     attachments: self
                         .attachments
@@ -1241,14 +1081,12 @@ impl Render for Settings {
                 cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
                     match event {
                         InputEvent::Change => {
-                            this.search_selected = 0;
+                            this.search_selection.reset();
                             this.content_scroll.set_offset(point(px(0.), px(0.)));
                             cx.notify();
                         }
                         InputEvent::PressEnter { .. } => {
-                            let found = settings_search::find(&this.query(cx));
-                            let selected = this.search_selected.min(found.len().saturating_sub(1));
-                            if let Some(entry) = found.get(selected) {
+                            if let Some(entry) = this.search_selection.entry(&this.query(cx)) {
                                 this.open_found(entry, window, cx);
                             }
                         }
@@ -1296,86 +1134,15 @@ impl Render for Settings {
             });
             self.editor_command = Some((input, subscription));
         }
-        if self.vault_color_picker.is_none() {
-            let picker = cx.new(|cx| ColorPickerState::new(window, cx));
-            let subscription = cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
-                let ColorPickerEvent::Change(Some(color)) = event else {
-                    return;
-                };
-                // Accents are opaque RGB. The reusable picker also supports alpha,
-                // which does not change the accent's existing #RRGGBB contract.
-                let rgb = color.to_rgb();
-                let text = format!(
-                    "#{:02X}{:02X}{:02X}",
-                    (rgb.r * 255.).round() as u8,
-                    (rgb.g * 255.).round() as u8,
-                    (rgb.b * 255.).round() as u8
-                );
-                if let Some((input, _)) = &this.vault_color_input {
-                    input.update(cx, |input, cx| input.set_value(text, window, cx));
-                }
-                this.vault_color_rejected = None;
-                cx.notify();
+        let vault_color = self.vault_color.get_or_insert_with(|| {
+            let reader = self.reader.clone();
+            let root = Rc::new(move |cx: &App| {
+                Self::editable_vault(reader.as_ref(), cx)
+                    .map(|reader| reader.read(cx).vault_root.clone())
             });
-            self.vault_color_picker = Some((picker, subscription));
-        }
-        if self.vault_color_input.is_none() {
-            let current = self
-                .vault(cx)
-                .and_then(|reader| reader_ui_state::vault_color(&reader.read(cx).vault_root, cx))
-                .filter(|color| matches!(color, brand::VaultColor::Custom(_)))
-                .map(|color| color.key().to_uppercase())
-                .unwrap_or_default();
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("#RRGGBB")
-                    .default_value(current)
-            });
-            let subscription = cx.subscribe_in(
-                &input,
-                window,
-                |this, input, event: &InputEvent, window, cx| {
-                    match event {
-                        InputEvent::PressEnter { .. } => this.apply_custom_vault_color(cx),
-                        // Editing the rejected text clears the complaint; nothing
-                        // is applied while typing. Enter also reports a change
-                        // without editing, so compare the text itself.
-                        InputEvent::Change => {
-                            let text = input.read(cx).value();
-                            if this
-                                .vault_color_rejected
-                                .as_ref()
-                                .is_some_and(|rejected| *rejected != text)
-                            {
-                                this.vault_color_rejected = None;
-                            }
-                            if let Some(brand::VaultColor::Custom([r, g, b])) =
-                                brand::VaultColor::from_hex(&text)
-                            {
-                                if let Some((picker, _)) = &this.vault_color_picker {
-                                    picker.update(cx, |picker, cx| {
-                                        picker.set_value(
-                                            rgb(u32::from_be_bytes([0, r, g, b])),
-                                            window,
-                                            cx,
-                                        )
-                                    });
-                                }
-                            }
-                            cx.notify();
-                        }
-                        _ => {}
-                    }
-                },
-            );
-            self.vault_color_input = Some((input, subscription));
-        }
-        let saved = self
-            .vault(cx)
-            .and_then(|reader| reader_ui_state::vault_color(&reader.read(cx).vault_root, cx));
-        if self.vault_color_saved != Some(saved) {
-            self.reset_custom_vault_color(window, cx);
-        }
+            cx.new(|cx| VaultColorSettings::new(root, window, cx))
+        });
+        vault_color.update(cx, |colors, cx| colors.sync_saved(window, cx));
         if self.map_from.is_none() {
             self.map_from =
                 Some(cx.new(|cx| {
@@ -1445,7 +1212,7 @@ impl Render for Settings {
             let owner = cx.entity().downgrade();
             settings_search::results(
                 &query,
-                self.search_selected,
+                self.search_selection.index(),
                 &self.found.reveal,
                 Rc::new(move |entry, window, cx| {
                     let _ = owner.update(cx, |this, cx| this.open_found(entry, window, cx));

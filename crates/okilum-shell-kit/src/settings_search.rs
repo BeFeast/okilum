@@ -1,6 +1,6 @@
 //! Search over every Settings page (#3107): one entry per setting, so a query
 //! finds the page and the row without opening pages first.
-use crate::{prelude::*, reader_settings::Section, settings_row::Reveal};
+use crate::{prelude::*, reader_features::Feature, reader_settings::Section, settings_row::Reveal};
 use gpui_component::{Icon, IconName};
 
 pub struct Entry {
@@ -110,6 +110,50 @@ pub fn find(query: &str) -> Vec<&'static Entry> {
     found
 }
 
+#[derive(Default)]
+pub struct Selection(usize);
+
+impl Selection {
+    pub fn reset(&mut self) {
+        self.0 = 0;
+    }
+
+    pub fn index(&self) -> usize {
+        self.0
+    }
+
+    pub fn move_by(&mut self, query: &str, delta: isize) -> bool {
+        let count = find(query).len();
+        if count == 0 {
+            return false;
+        }
+        self.0 = (self.0.min(count - 1) as isize + delta).rem_euclid(count as isize) as usize;
+        true
+    }
+
+    pub fn entry(&self, query: &str) -> Option<&'static Entry> {
+        let found = find(query);
+        found
+            .get(self.0.min(found.len().saturating_sub(1)))
+            .copied()
+    }
+}
+
+/// Opening a result for a disabled module lands on its switch.
+pub fn entry_target(
+    entry: &Entry,
+    mut enabled: impl FnMut(Feature) -> bool,
+) -> (Section, &'static str) {
+    if entry.section == Section::Agents && entry.label == "T3" && !enabled(Feature::Agents) {
+        return (Section::Features, Feature::Agents.label());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if entry.section == Section::Sync && !enabled(Feature::Sync) {
+        return (Section::Features, entry.label);
+    }
+    (entry.section, entry.label)
+}
+
 pub type OpenEntry = Rc<dyn Fn(&'static Entry, &mut Window, &mut App)>;
 
 pub fn results(
@@ -194,6 +238,49 @@ mod tests {
         assert_eq!(labels("text size")[0], "Text size", "names come first");
         assert!(labels("zebra").is_empty());
         assert!(labels("  ").is_empty());
+    }
+
+    #[test]
+    fn reader_settings_search_selection_wraps_and_clamps() {
+        let mut selection = Selection::default();
+        let query = "logs";
+        let results = find(query);
+        assert!(results.len() > 1);
+        assert!(selection.move_by(query, -1));
+        assert_eq!(
+            selection.entry(query).unwrap().label,
+            results.last().unwrap().label
+        );
+        assert_eq!(
+            selection.entry("fences").unwrap().label,
+            "Close code fences"
+        );
+        assert!(selection.move_by(query, 1));
+        assert_eq!(selection.index(), 0);
+        assert!(!selection.move_by("zebra", 1));
+        assert!(selection.entry("zebra").is_none());
+        assert!(selection.move_by(query, 1));
+        selection.reset();
+        assert_eq!(selection.index(), 0);
+    }
+
+    #[test]
+    fn reader_settings_search_routes_only_disabled_module_entries_to_the_switch() {
+        let t3 = find("T3")
+            .into_iter()
+            .find(|entry| entry.label == "T3")
+            .unwrap();
+        assert_eq!(entry_target(t3, |_| false), (Section::Features, "Agents"));
+        assert_eq!(entry_target(t3, |_| true), (Section::Agents, "T3"));
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let sync = find("Sync")
+                .into_iter()
+                .find(|entry| entry.section == Section::Sync)
+                .unwrap();
+            assert_eq!(entry_target(sync, |_| false), (Section::Features, "Sync"));
+            assert_eq!(entry_target(sync, |_| true), (Section::Sync, "Sync"));
+        }
     }
 
     #[test]

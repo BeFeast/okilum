@@ -5,7 +5,7 @@ use super::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 pub(super) use okilum_shell_text::reader_templates::configured_folder;
 use okilum_shell_text::reader_templates::list;
-pub use okilum_shell_text::reader_templates::{load, save, DEFAULT_FOLDER};
+pub use okilum_shell_text::reader_templates::{load, save};
 
 impl Reader {
     pub(super) fn new_from_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
