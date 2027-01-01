@@ -26,16 +26,7 @@ pub enum SideItem {
     Rename(Entity<InputState>, usize, bool),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum TreeKey {
-    Down,
-    Up,
-    Right,
-    Left,
-    Open,
-    ExpandSubtree,
-    CollapseSubtree,
-}
+pub use okilum_shell_kit::reader_sidebar::tree_model::TreeKey;
 
 /// #774: the vault accent line height.
 pub const VAULT_ACCENT_LINE: f32 = 2.;
