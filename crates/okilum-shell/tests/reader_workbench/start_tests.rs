@@ -5,7 +5,8 @@ use okilum_core::vault::warm::Snapshot;
 use okilum_shell::reader_loading_fixture::{
     load_source_bank, prepare_first, prepare_rest_with_early_now, Cancellation, Event, Opts,
 };
-use okilum_shell::reader_workbench_fixture::WorkbenchReader;
+use okilum_shell::reader_workbench_fixture::{reader_sidebar, WorkbenchReader};
+use okilum_shell_kit::reader_actions::ToggleNotes;
 use okilum_shell_text::now_workbench_ui::{self as ui, Refresh};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -572,4 +573,49 @@ fn timed_start(start: &Start, cache: &Path, early: bool) -> Vec<(String, f64)> {
         steps.push((format!("  {name}"), taken));
     }
     steps
+}
+
+#[gpui::test]
+fn empty_start_keeps_the_areas_return_when_all_files_is_restored(cx: &mut TestAppContext) {
+    let start = Start::new();
+    let descriptor = start.root.join(".okilum/vault.json");
+    std::fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/lifecycle-vault/.okilum/vault.json"),
+        descriptor,
+    )
+    .unwrap();
+    start.note("App", 1);
+    let opts = start.opts();
+    let path = reader_sidebar::State::path(opts.session_directory.as_ref().unwrap(), &start.root);
+    let mut saved = reader_sidebar::State::default();
+    saved.choose_all_files(true);
+    saved.save(&path).unwrap();
+
+    // Hold inventory after the first publication has read the descriptor.
+    let (release, hold) = async_channel::bounded(1);
+    let (_reader, visual) = WorkbenchReader::load(
+        cx,
+        Opts {
+            preparation_hold: Some(hold),
+            ..opts
+        },
+    );
+    visual.run_until_parked();
+    visual.dispatch_action(ToggleNotes);
+    visual.run_until_parked();
+    let areas = visual
+        .debug_bounds("tree-areas")
+        .expect("Areas must be available before inventory publication");
+    visual.simulate_click(areas.center(), Modifiers::default());
+    let all_files = visual
+        .debug_bounds("areas-all-files")
+        .expect("All files must be selectable before inventory publication");
+    visual.simulate_click(all_files.center(), Modifiers::default());
+
+    release.try_send(()).unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("tree-areas").is_some());
+    assert!(reader_sidebar::State::load(&path).all_files());
 }

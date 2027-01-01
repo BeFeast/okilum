@@ -42,7 +42,7 @@ impl Reader {
             && !self.vault.inventory_scanned
             && self.vault.entries.is_empty()
             && self.selected_file().is_empty()
-            && !self.shows_areas()
+            && !self.has_areas()
     }
 
     /// Kept with the sidebar state, so the next start shows them at once.
