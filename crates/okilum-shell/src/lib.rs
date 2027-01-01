@@ -268,9 +268,7 @@ use okilum_core::{Backlink, Searcher, Vault, VaultWatcher};
 // Former app modules, now in okilum-shell-kit (#3233); `crate::brand::…`
 // paths keep working through these imports.
 use okilum_shell_kit::appearance::{appearance_settings_path, AppearancePreference};
-use okilum_shell_kit::{
-    brand, count_label, reader_history, reader_projects_help, reader_recent_vaults, reader_sidebar,
-};
+use okilum_shell_kit::{brand, count_label, reader_history, reader_recent_vaults, reader_sidebar};
 // Former app modules, now in okilum-shell-platform (#3234).
 use okilum_shell_platform::after_first_frame;
 #[cfg(windows)]
