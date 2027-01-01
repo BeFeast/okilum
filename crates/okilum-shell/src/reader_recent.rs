@@ -3,9 +3,12 @@ use super::*;
 
 pub(super) mod gallery;
 
-use okilum_shell_kit::recent_gallery_ui;
-pub(super) use okilum_shell_platform::reader_recent::RecentDocument;
-use okilum_shell_platform::reader_recent::{self as recent, External, SwitcherState};
+pub(super) use okilum_shell_kit::reader_recent::RecentDocument;
+use okilum_shell_kit::{
+    reader_recent::{self as recent, SwitcherState},
+    recent_gallery_ui,
+};
+use okilum_shell_platform::reader_recent::{load_external, External};
 
 const HOLD_DELAY: Duration = Duration::from_millis(200);
 
@@ -333,7 +336,7 @@ impl Reader {
 
     pub(super) fn recent_gallery_entries(&self) -> Vec<reader_title_nav::Entry> {
         let vault_only = self.recent_switcher.gallery_vault_only;
-        self.recent_switcher.external.gallery_entries(
+        self.recent_switcher.external.files.gallery_entries(
             &self.vault_root,
             &self.pane.current_rel,
             self.single_file,
@@ -366,7 +369,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         if let Some(file) = discarded {
-            self.recent_switcher.external.discard(file);
+            self.recent_switcher.external.files.discard(file);
         }
         if self.recent_switcher.gallery_open {
             self.load_recent_external(cx);
@@ -390,7 +393,7 @@ impl Reader {
             self.recent_switcher.external_generation.wrapping_add(1);
         let generation = self.recent_switcher.external_generation;
         let read = cx.background_executor().spawn(async move {
-            recent::load_external(&session, single_file, &current_vault_root, current)
+            load_external(&session, single_file, &current_vault_root, current)
         });
         cx.spawn(async move |this, cx| {
             let external = read.await;
@@ -653,7 +656,7 @@ impl Reader {
 
     fn recent_document(&self, cx: &App) -> Option<RecentDocument> {
         let path = &self.pane.current_rel;
-        if self.pane.built_in_document || !recent::is_recent_document(path) {
+        if !recent::is_recent_document(path, self.pane.built_in_document) {
             return None;
         }
         let draft_name = self
@@ -661,11 +664,11 @@ impl Reader {
             .as_deref()
             .map(reader_untitled::default_label);
         let title = if let Some(name) = &draft_name {
-            self.source_text(cx)
-                .as_deref()
-                .or(self.pane.note_canonical_source.as_deref())
-                .and_then(reader_untitled::label)
-                .unwrap_or_else(|| name.clone())
+            recent::recent_draft_title(
+                name,
+                self.source_text(cx).as_deref(),
+                self.pane.note_canonical_source.as_deref(),
+            )
         } else {
             self.note_label(path)
         };

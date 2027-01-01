@@ -14,33 +14,6 @@ fn notes(paths: &[&str]) -> Vec<okilum_core::vault::Note> {
 }
 
 #[test]
-fn frozen_mru_wraps_both_ways_and_commits_once() {
-    let mut s = Switcher::default();
-    for path in ["B.md", "A.md", "B.md", "C.md"] {
-        s.remember(path);
-    }
-    s.begin_history("C.md");
-    s.step(1);
-    assert_eq!(s.selected(), "B.md");
-    s.step(1);
-    assert_eq!(s.selected(), "A.md");
-    s.step(1);
-    assert_eq!(s.selected(), "C.md");
-    s.step(-1);
-    assert_eq!(s.take().unwrap(), "A.md");
-    assert!(s.take().is_none());
-}
-
-#[test]
-fn cancellation_never_navigates() {
-    let mut s = Switcher::default();
-    s.begin(&["A.md", "B.md"], "A.md");
-    s.step(1);
-    s.cancel();
-    assert!(s.take().is_none());
-}
-
-#[test]
 fn gallery_never_commits_through_mru_control_release() {
     let mut switcher = Switcher::with_gallery();
     assert!(switcher.open());

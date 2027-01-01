@@ -74,6 +74,7 @@ pub mod reader_panel_resize;
 pub mod reader_perf_probe;
 pub mod reader_projects_help;
 pub mod reader_reading_controls;
+pub mod reader_recent;
 pub mod reader_recent_clear;
 pub mod reader_recent_order;
 pub mod reader_recent_selection;
