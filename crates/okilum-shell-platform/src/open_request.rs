@@ -28,6 +28,39 @@ pub fn file_url_path(value: &str) -> Result<PathBuf> {
         .map_err(|_| anyhow::anyhow!("The file-open URL is not a local path"))
 }
 
+/// Prefix the Finder Service puts on its folder URL so the shared open queue
+/// can tell «Open in Okilum as Vault» from an ordinary folder open (#3098).
+/// No OS route delivers this scheme; at most it opens a folder as a vault,
+/// which the user can always do.
+pub const VAULT_URL_PREFIX: &str = "okilum-open-as-vault+";
+
+/// Prefix the Finder Service puts on its file URL so the shared open queue
+/// can tell «Open in Okilum as Single File» from an ordinary file open (#3264).
+pub const SINGLE_FILE_URL_PREFIX: &str = "okilum-open-as-single-file+";
+
+/// The target named by an OS URL event or a Finder Service.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UrlTarget<'a> {
+    Link(&'a str),
+    Vault(PathBuf),
+    SingleFile(PathBuf),
+    Path(PathBuf),
+}
+
+impl<'a> UrlTarget<'a> {
+    pub fn parse(url: &'a str) -> Result<Self> {
+        if has_scheme(url, "okilum:") {
+            Ok(Self::Link(url))
+        } else if let Some(url) = url.strip_prefix(VAULT_URL_PREFIX) {
+            Ok(Self::Vault(file_url_path(url)?))
+        } else if let Some(url) = url.strip_prefix(SINGLE_FILE_URL_PREFIX) {
+            Ok(Self::SingleFile(file_url_path(url)?))
+        } else {
+            Ok(Self::Path(file_url_path(url)?))
+        }
+    }
+}
+
 /// Vaults the user already has: open vault windows and full vaults in the
 /// reading history (quick-viewer folders are not vaults). Opening one of these
 /// folders opens the vault again instead of a folder view (#3098).
@@ -69,5 +102,32 @@ pub fn open_error_text(error: &anyhow::Error) -> String {
             "This file or folder couldn’t be opened.".into()
         }
         _ => error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_target_preserves_finder_modes_and_rejects_nonlocal_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a note.md");
+        let file = url::Url::from_file_path(&path).unwrap();
+        assert_eq!(
+            UrlTarget::parse(file.as_str()).unwrap(),
+            UrlTarget::Path(path.clone())
+        );
+        assert_eq!(
+            UrlTarget::parse(&format!("{VAULT_URL_PREFIX}{file}")).unwrap(),
+            UrlTarget::Vault(path.clone())
+        );
+        assert_eq!(
+            UrlTarget::parse(&format!("{SINGLE_FILE_URL_PREFIX}{file}")).unwrap(),
+            UrlTarget::SingleFile(path)
+        );
+        let link = "OKILUM://dashboard";
+        assert_eq!(UrlTarget::parse(link).unwrap(), UrlTarget::Link(link));
+        assert!(UrlTarget::parse("file://remote/note.md").is_err());
     }
 }

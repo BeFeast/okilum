@@ -3,9 +3,9 @@
 //! open intents. Canonical path selection remains in reader_open.
 use super::*;
 pub(crate) use okilum_shell_platform::reader_instance::{
-    drop_window_flight_handle, hold_for_window, hold_restore, native_restart, parse_reopen,
-    pass_window_flight, pending_flag, pending_window_target, take_in_flight, with_in_flight,
-    Instance, LaunchIntent, PendingFlag, PendingGuard, Queue, Request, StartupReservation,
+    drop_window_flight_handle, hold_for_window, hold_restore, native_restart, pass_window_flight,
+    pending_flag, pending_window_target, take_in_flight, with_in_flight, Instance, LaunchIntent,
+    PendingFlag, PendingGuard, Queue, Request, StartupReservation,
 };
 
 /// During apply, queue launches before the SDK can touch the install. Fast
