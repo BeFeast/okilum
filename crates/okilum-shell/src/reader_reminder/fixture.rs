@@ -8,8 +8,7 @@ use std::cell::RefCell;
 
 #[cfg(any(unix, windows))]
 pub use super::selection::test_hooks::{Harness, Hooks};
-pub use okilum_shell_text::reader_reminder_dates::{date_at, date_at_caret, MAX_DATE_BYTES};
-pub use okilum_shell_text::reader_reminder_menu::date_label;
+pub use okilum_shell_kit::reader_reminder::{date_at, date_at_caret, date_label, MAX_DATE_BYTES};
 pub use okilum_shell_text::reader_reminder_settings::DEFAULT_NOTE as NOTE;
 
 #[cfg(any(unix, windows))]
@@ -375,7 +374,7 @@ impl ReminderReader {
 
     pub fn receipt(&self, visual: &VisualTestContext) -> Option<Arc<Receipt>> {
         self.entity
-            .read_with(visual, |v, _| v.reminder_undo.clone())
+            .read_with(visual, |v, _| v.reminder_undo.receipt().cloned())
     }
 
     pub fn undo_reminder(

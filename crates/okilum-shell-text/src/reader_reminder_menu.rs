@@ -1,21 +1,7 @@
 //! Pure reminder date formatting and source-editor context menu entries
 //! extracted from `okilum-shell::reader_reminder` (epic #3241).
 
-/// `Sun, 1 Nov 2026`: the resolved date, so the user sees what a year-less
-/// selection became before choosing it.
-pub fn date_label(date: time::Date) -> String {
-    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    format!(
-        "{}, {} {} {}",
-        DAYS[date.weekday().number_days_from_monday() as usize],
-        date.day(),
-        MONTHS[date.month() as usize - 1],
-        date.year()
-    )
-}
+pub use okilum_shell_kit::reader_reminder::date_label;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {

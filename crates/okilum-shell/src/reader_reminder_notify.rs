@@ -8,42 +8,13 @@
 //! reads the already-published task index: no second vault scan or watcher.
 use super::*;
 use gpui_component::{notification::Notification, WindowExt as _};
-use okilum_core::reminder_schedule::{self as schedule, Ledger, Policy};
+use okilum_core::reminder_schedule as schedule;
+use okilum_shell_kit::reader_reminder_notify::{self as notifier, Plan};
 use std::collections::HashMap;
 
 /// Identifies a vault's reminder notification to gpui-component, which owns the
 /// delivery: a repeat for the same vault replaces the earlier one.
 struct ReminderNotice;
-/// A sleeping machine or a changed clock must not leave a stale long timer.
-const MAX_WAIT: Duration = Duration::from_secs(15 * 60);
-const MIN_WAIT: Duration = Duration::from_secs(1);
-const RETRY: Duration = Duration::from_secs(5 * 60);
-
-#[derive(Default)]
-pub(super) struct Notifier {
-    /// `None` until read from disk. Replaced only after a successful write.
-    ledger: Option<Ledger>,
-    busy: bool,
-    /// An evaluation was requested while a read or write was in flight.
-    again: bool,
-    /// The watched note changed: re-import silently on the next evaluation.
-    rebaseline: bool,
-    generation: u64,
-    /// Sorted overdue reminder IDs dismissed in the non-modal banner for this vault.
-    dismissed_missed: Option<Vec<String>>,
-}
-
-impl Notifier {
-    /// The watched note changed: the next evaluation re-imports silently.
-    pub(super) fn note_changed(&mut self) {
-        self.rebaseline = true;
-        self.dismissed_missed = None;
-    }
-
-    pub(super) fn reset_banner(&mut self) {
-        self.dismissed_missed = None;
-    }
-}
 
 /// Vault root to the window that delivers its notifications.
 #[derive(Default)]
@@ -100,8 +71,7 @@ impl Reader {
         if self.single_file || self.incremental_initializing {
             return;
         }
-        if self.reminder_notifier.busy {
-            self.reminder_notifier.again = true;
+        if self.reminder_notifier.defer_if_busy() {
             return;
         }
         // Without a published index an empty note would be indistinguishable
@@ -115,43 +85,37 @@ impl Reader {
             return;
         }
         let path = ledger_path(&state, &self.vault_root);
-        let Some(ledger) = self.reminder_notifier.ledger.clone() else {
-            self.reminder_notifier.busy = true;
-            let loaded = cx.background_executor().spawn({
-                let path = path.clone();
-                async move { load(&path) }
-            });
-            cx.spawn(async move |this, cx| {
-                let ledger = loaded.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.reminder_notifier.busy = false;
-                    this.reminder_notifier.again = false;
-                    this.reminder_notifier.ledger = Some(ledger);
-                    this.reminder_tick(cx);
-                });
-            })
-            .detach();
-            return;
-        };
-        let reminders = schedule::reminders(&index.note_tasks(&self.reminder_prefs.note));
-        let policy = Policy {
-            notify_at: self.reminder_prefs.notify_at,
-            ..Policy::default()
-        };
         let now = local_now();
-        let mut next = ledger.clone();
-        if std::mem::take(&mut self.reminder_notifier.rebaseline) {
-            next.rebaseline();
-        }
-        let notice = schedule::evaluate(&reminders, &mut next, now, &policy);
-        let wake = schedule::next_wake(&reminders, &next, now, &policy);
-        if next == ledger {
-            self.arm_reminder_wake(wake, now, cx);
-            return;
-        }
+        let (next, notice, wake) = match self.reminder_notifier.plan(
+            &index,
+            &self.reminder_prefs.note,
+            self.reminder_prefs.notify_at,
+            now,
+        ) {
+            Plan::LoadLedger => {
+                let loaded = cx.background_executor().spawn(async move { load(&path) });
+                cx.spawn(async move |this, cx| {
+                    let ledger = loaded.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.reminder_notifier.finish_load(ledger);
+                        this.reminder_tick(cx);
+                    });
+                })
+                .detach();
+                return;
+            }
+            Plan::Wake(wake) => {
+                self.arm_reminder_wake(wake, now, cx);
+                return;
+            }
+            Plan::Save {
+                ledger,
+                notice,
+                wake,
+            } => (ledger, notice, wake),
+        };
         // The ledger is made durable before anything is shown: a notification
         // that cannot be recorded would repeat after every restart.
-        self.reminder_notifier.busy = true;
         let json = next.to_json();
         let written = cx
             .background_executor()
@@ -167,10 +131,9 @@ impl Reader {
         cx.spawn(async move |this, cx| {
             let result = written.await;
             let _ = this.update(cx, |this, cx| {
-                this.reminder_notifier.busy = false;
                 match result {
                     Ok(()) => {
-                        this.reminder_notifier.ledger = Some(next);
+                        this.reminder_notifier.finish_save(Some(next));
                         if let Some((key, title, body)) = notification {
                             this.deliver(key, title, body, cx);
                         }
@@ -180,15 +143,16 @@ impl Reader {
                             this.announce_missed_reminders(missed, cx);
                         }
                         this.arm_reminder_wake(wake, now, cx);
-                        if std::mem::take(&mut this.reminder_notifier.again) {
+                        if this.reminder_notifier.take_again() {
                             this.reminder_tick(cx);
                         }
                     }
                     Err(error) => {
+                        this.reminder_notifier.finish_save(None);
                         diagnostic_error!(
                             "Reminder ledger not saved, nothing was shown: {error:#}"
                         );
-                        this.arm_reminder_wake(Some(now + time::Duration::minutes(5)), now, cx);
+                        this.arm_reminder_wake(None, now, cx);
                     }
                 }
             });
@@ -251,13 +215,7 @@ impl Reader {
         let Some(index) = self.tasks_index.as_ref() else {
             return Vec::new();
         };
-        let today = local_now().date();
-        let mut overdue: Vec<_> = schedule::reminders(&index.note_tasks(&self.reminder_prefs.note))
-            .into_iter()
-            .filter(|reminder| reminder.due < today)
-            .collect();
-        overdue.sort_by(|a, b| a.due.cmp(&b.due).then_with(|| a.id.cmp(&b.id)));
-        overdue
+        notifier::overdue_reminders(index, &self.reminder_prefs.note, local_now().date())
     }
 
     /// Non-modal "Missed reminders" banner surfaced on launch / vault open when
@@ -271,13 +229,7 @@ impl Reader {
             return None;
         }
         let overdue = self.overdue_reminders();
-        if overdue.is_empty() {
-            return None;
-        }
-        let ids: Vec<String> = overdue.iter().map(|r| r.id.clone()).collect();
-        if self.reminder_notifier.dismissed_missed.as_ref() == Some(&ids) {
-            return None;
-        }
+        let ids = self.reminder_notifier.banner_ids(&overdue)?;
         let show = cx.weak_entity();
         let dismiss = cx.weak_entity();
         Some(okilum_shell_text::reader_reminder_notify_ui::missed_banner(
@@ -287,7 +239,7 @@ impl Reader {
             }),
             Rc::new(move |cx| {
                 let _ = dismiss.update(cx, |this, cx| {
-                    this.reminder_notifier.dismissed_missed = Some(ids.clone());
+                    this.reminder_notifier.dismiss_banner(ids.clone());
                     cx.notify();
                 });
             }),
@@ -337,18 +289,11 @@ impl Reader {
         now: time::PrimitiveDateTime,
         cx: &mut Context<Self>,
     ) {
-        self.reminder_notifier.generation += 1;
-        let generation = self.reminder_notifier.generation;
-        let delay = match wake {
-            Some(wake) => Duration::try_from(wake - now).unwrap_or(MIN_WAIT),
-            // Nothing pending here; a non-owner re-checks in case it must take over.
-            None => RETRY,
-        }
-        .clamp(MIN_WAIT, MAX_WAIT);
+        let (generation, delay) = self.reminder_notifier.arm_wake(wake, now);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {
-                if this.reminder_notifier.generation == generation {
+                if this.reminder_notifier.wake_is_current(generation) {
                     this.reminder_tick(cx);
                 }
             });
@@ -362,13 +307,5 @@ impl Reader {
 impl Reader {
     pub(super) fn reminders_lens(&self) -> Option<Arc<str>> {
         None
-    }
-}
-
-#[cfg(any(test, feature = "reader-test-support"))]
-impl Notifier {
-    #[cfg_attr(test, allow(dead_code))]
-    pub(super) fn ledger(&self) -> Option<Ledger> {
-        self.ledger.clone()
     }
 }

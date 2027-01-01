@@ -90,6 +90,8 @@ pub mod reader_recent_order;
 pub mod reader_recent_selection;
 pub mod reader_recent_vaults;
 pub mod reader_recovery_rows;
+pub mod reader_reminder;
+pub mod reader_reminder_notify;
 pub mod reader_right_panel;
 pub mod reader_service_storage;
 pub mod reader_settings;

@@ -14,7 +14,7 @@ pub fn set_notification_time(now: Option<time::PrimitiveDateTime>) {
 
 impl ReaderView<'_> {
     pub fn reminder_ledger(&self) -> Option<Ledger> {
-        self.reader.reminder_notifier.ledger()
+        self.reader.reminder_notifier.ledger().cloned()
     }
     pub fn reminders_lens(&self) -> Option<Arc<str>> {
         self.reader.reminders_lens()

@@ -3,7 +3,9 @@ use super::*;
 use okilum_shell_editor::projection::SourceStamp;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(super) use okilum_shell_text::reader_reminder_dates::{date_at, date_at_caret};
+#[cfg(any(test, feature = "reader-test-support"))]
+use okilum_core::reminder_task;
+use okilum_shell_kit::reader_reminder::{self as reminder, date_at, date_at_caret};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Owner {
@@ -114,9 +116,7 @@ impl Request {
         let (selection, date) = if state.selected_range().is_empty() {
             date_at_caret(&source.text, state.cursor(), today())?
         } else {
-            let selection = state.selected_text().to_string();
-            let date = reminder_dates::parse(&selection, today())?;
-            (selection, date)
+            parse_selection(state.selected_text().to_string(), today())?
         };
         Some(Self {
             owner: Owner::capture(reader),
@@ -176,15 +176,13 @@ impl Request {
     }
 
     pub(super) fn default_sentence_and_heading(&self, reader: &Reader) -> (String, Option<String>) {
-        let found = reminder_context::locate(&self.source, &self.selection);
-        let sentence = found.sentence.unwrap_or_else(|| {
+        reminder::default_sentence_and_heading(&self.source, &self.selection, || {
             if reader.pane.current_title.is_empty() {
                 reader_move::display_name(&self.owner.document)
             } else {
                 reader.pane.current_title.clone()
             }
-        });
-        (sentence, found.heading)
+        })
     }
 
     pub(super) fn preflight(
@@ -203,32 +201,14 @@ impl Request {
                 .attempts
                 .push(current);
         }
-        if !current {
-            reader_toast::error(
-                "Reminder selection changed. Reopen its context menu.",
-                window,
-                cx,
-            );
-            return false;
-        }
-        if reader.archive_state.is_archive() || reader.read_only {
-            reader_toast::error(
-                "This vault is a read-only archive; reminders cannot be added.",
-                window,
-                cx,
-            );
-            return false;
-        }
-        if self.owner.state.is_none() {
-            reader_toast::error("Reminders need Okilum's app storage.", window, cx);
-            return false;
-        }
-        if self.owner.document == self.owner.destination {
-            reader_toast::error(
-                "Choose another reminders note in Settings to keep this source note unchanged.",
-                window,
-                cx,
-            );
+        if let Err(message) = reminder::preflight(
+            current,
+            reader.archive_state.is_archive() || reader.read_only,
+            self.owner.state.is_some(),
+            &self.owner.document,
+            &self.owner.destination,
+        ) {
+            reader_toast::error(message, window, cx);
             return false;
         }
         true
