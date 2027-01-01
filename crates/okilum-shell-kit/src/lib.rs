@@ -68,6 +68,7 @@ pub mod reader_move;
 pub mod reader_navigation;
 pub mod reader_offers_ui;
 pub mod reader_open;
+pub mod reader_open_drafts;
 pub mod reader_open_drafts_ui;
 pub mod reader_open_windows;
 pub mod reader_panel_resize;

@@ -1,17 +1,18 @@
 //! The sidebar's working set. Scratch drafts come from session storage;
 //! edited notes stay listed in their window until dismissed.
 use super::*;
-use std::collections::{HashMap, HashSet};
+use okilum_shell_kit::reader_open_drafts::{
+    edit_label, Item, LiveScratch, OpenDraftsState, Row, VaultNote,
+};
+#[cfg(all(feature = "reader-test-support", not(test)))]
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct OpenDrafts {
     view: Option<Entity<OpenDraftsView>>,
-    scratch: Vec<reader_untitled::Listed>,
+    state: OpenDraftsState<EntityId>,
     scan: Option<Task<()>>,
     notify_task: Option<Task<()>>,
-    live_scratch: Option<LiveScratch>,
-    vault: Vec<VaultNote>,
-    minute: u64,
     /// The open «New draft of type» / «Change type» picker (#3474).
     pub(super) type_picker: Option<Entity<reader_untitled::types::TypePicker>>,
 }
@@ -74,7 +75,7 @@ impl OpenDraftsView {
                     && this.last_key.as_ref().is_some_and(|last| {
                         last.visible == state.shows_notes_sidebar()
                             && last.collapsed == state.sidebar.open_drafts_collapsed
-                            && last.minute == state.open_drafts.minute
+                            && last.minute == state.open_drafts.state.minute()
                             && last.vault_root == state.vault_root
                             && last.theme_mode == cx.theme().mode
                     })
@@ -162,36 +163,9 @@ pub fn rendered_open_drafts(reader: EntityId) -> Vec<RenderedOpenDraftRow> {
         .with(|rendered| rendered.borrow().get(&reader).cloned().unwrap_or_default())
 }
 
-struct LiveScratch {
-    editor: EntityId,
-    file: PathBuf,
-    label: Option<String>,
-    modified: u64,
-}
-
-pub(super) struct VaultNote {
-    path: String,
-    label: String,
-    modified: u64,
-}
-
 pub(crate) struct TrashedListedWindow {
     pub(crate) reader: WeakEntity<Reader>,
     pub(crate) notes: Vec<(usize, VaultNote)>,
-}
-
-#[derive(Clone)]
-enum Item {
-    Scratch(PathBuf),
-    Note(String),
-}
-
-struct Row {
-    item: Item,
-    label: String,
-    suffix: Option<String>,
-    modified: u64,
-    dirty: bool,
 }
 
 impl Reader {
@@ -246,7 +220,7 @@ impl Reader {
         OpenDraftsKey {
             visible,
             collapsed: self.sidebar.open_drafts_collapsed,
-            minute: self.open_drafts.minute,
+            minute: self.open_drafts.state.minute(),
             vault_root: self.vault_root.clone(),
             theme_mode: cx.theme().mode,
             rows: key_rows,
@@ -283,8 +257,7 @@ impl Reader {
         self.open_drafts.scan = Some(cx.spawn(async move |this, cx| {
             let drafts = read.await;
             let _ = this.update(cx, |this, cx| {
-                if this.open_drafts.scratch != drafts {
-                    this.open_drafts.scratch = drafts;
+                if this.open_drafts.state.replace_scratch(drafts) {
                     cx.notify();
                 }
             });
@@ -293,66 +266,42 @@ impl Reader {
 
     pub(super) fn refresh_open_drafts(&mut self, discarded: Option<&Path>, cx: &mut Context<Self>) {
         if let Some(file) = discarded {
-            self.open_drafts.scratch.retain(|entry| entry.file != file);
+            self.open_drafts.state.discard_scratch(file);
             cx.notify();
         }
         self.load_open_drafts(cx);
     }
 
     pub(super) fn has_open_vault_notes(&self) -> bool {
-        !self.open_drafts.vault.is_empty()
+        self.open_drafts.state.has_vault_notes()
     }
 
     pub(super) fn clear_open_vault_notes(&mut self) {
-        self.open_drafts.vault.clear();
+        self.open_drafts.state.clear_vault_notes();
     }
 
     pub(super) fn remap_open_vault_notes(&mut self, remap: impl Fn(&mut String)) {
-        for note in &mut self.open_drafts.vault {
-            remap(&mut note.path);
-        }
-        let mut paths = HashSet::new();
-        self.open_drafts
-            .vault
-            .retain(|note| paths.insert(note.path.clone()));
+        self.open_drafts.state.remap_vault_notes(remap);
     }
 
     pub(super) fn take_open_vault_notes(
         &mut self,
-        mut remove: impl FnMut(&str) -> bool,
+        remove: impl FnMut(&str) -> bool,
     ) -> Vec<(usize, VaultNote)> {
-        let mut taken = Vec::new();
-        let mut kept = Vec::with_capacity(self.open_drafts.vault.len());
-        for (index, note) in self.open_drafts.vault.drain(..).enumerate() {
-            if remove(&note.path) {
-                taken.push((index, note));
-            } else {
-                kept.push(note);
-            }
-        }
-        self.open_drafts.vault = kept;
-        taken
+        self.open_drafts.state.take_vault_notes(remove)
     }
 
     pub(super) fn restore_open_vault_notes(&mut self, notes: Vec<(usize, VaultNote)>) {
-        for (index, note) in notes {
-            if !self.open_drafts.vault.iter().any(|n| n.path == note.path) {
-                let at = index.min(self.open_drafts.vault.len());
-                self.open_drafts.vault.insert(at, note);
-            }
-        }
+        self.open_drafts.state.restore_vault_notes(notes);
     }
 
     pub(super) fn refresh_open_drafts_clock(&mut self, cx: &mut Context<Self>) {
-        let minute = reader_sidebar::now() / 60;
-        if self.open_drafts.minute != minute {
-            self.open_drafts.minute = minute;
-            if !self.open_drafts.scratch.is_empty() {
+        if self.open_drafts.state.update_clock(reader_sidebar::now()) {
+            let has_scratch = self.open_drafts.state.has_scratch();
+            if has_scratch {
                 self.load_open_drafts(cx);
             }
-            if self.panels.notes
-                && (!self.open_drafts.scratch.is_empty() || !self.open_drafts.vault.is_empty())
-            {
+            if self.panels.notes && (has_scratch || self.has_open_vault_notes()) {
                 self.notify_open_drafts(cx);
             }
         }
@@ -385,41 +334,16 @@ impl Reader {
         if path.is_empty() || !path.to_ascii_lowercase().ends_with(".md") {
             return;
         }
-        let mut at = 0;
-        let label = loop {
-            let line = text.rope().chars_at(at).take_while(|&c| c != '\n');
-            if let Some(label) = reader_untitled::label_from_line(line) {
-                break Some(label);
-            }
-            let end = text.line_bounds(at).end;
-            if end == text.len() {
-                break None;
-            }
-            at = end;
-        };
         if self.current_draft().is_some() {
             let Some(editor) = self.source_input().map(|input| input.entity_id()) else {
                 return;
             };
-            let file = self.vault_root.join(path);
-            let modified = reader_sidebar::now();
-            let changed = self
-                .open_drafts
-                .live_scratch
-                .as_ref()
-                .is_none_or(|previous| {
-                    previous.editor != editor
-                        || previous.file != file
-                        || previous.label != label
-                        || previous.modified / 60 != modified / 60
-                });
-            self.open_drafts.live_scratch = Some(LiveScratch {
+            if self.open_drafts.state.record_scratch_edit(LiveScratch {
                 editor,
-                file,
-                label,
-                modified,
-            });
-            if changed {
+                file: self.vault_root.join(path),
+                label: edit_label(text),
+                modified: reader_sidebar::now(),
+            }) {
                 let source = cx.entity_id();
                 let session = self.session_directory.clone();
                 self.schedule_open_drafts_notify(cx);
@@ -434,40 +358,21 @@ impl Reader {
                     }
                 });
             }
-        } else if !self.single_file
-            && (dirty || self.open_drafts.vault.iter().any(|n| n.path == *path))
+        } else if !self.single_file && self.open_drafts.state.should_record_vault_edit(path, dirty)
         {
-            let label = label.unwrap_or_else(|| self.note_label(path));
-            let modified = reader_sidebar::now();
-            if let Some(first) = self
+            let label = edit_label(text).unwrap_or_else(|| self.note_label(path));
+            if self
                 .open_drafts
-                .vault
-                .first_mut()
-                .filter(|note| note.path == *path)
+                .state
+                .record_vault_edit(path, label, reader_sidebar::now())
             {
-                let changed = first.label != label || first.modified / 60 != modified / 60;
-                first.label = label;
-                first.modified = modified;
-                if changed {
-                    self.schedule_open_drafts_notify(cx);
-                }
-                return;
+                self.schedule_open_drafts_notify(cx);
             }
-            self.open_drafts.vault.retain(|note| note.path != *path);
-            self.open_drafts.vault.insert(
-                0,
-                VaultNote {
-                    path: path.clone(),
-                    label,
-                    modified,
-                },
-            );
-            self.schedule_open_drafts_notify(cx);
         }
     }
 
-    fn edited_scratch(&self) -> Option<&LiveScratch> {
-        let draft = self.open_drafts.live_scratch.as_ref()?;
+    fn edited_scratch(&self) -> Option<&LiveScratch<EntityId>> {
+        let draft = self.open_drafts.state.live_scratch()?;
         (self.single_file
             && draft.file.parent() == Some(self.vault_root.as_path())
             && self.surfaces().any(|pane| {
@@ -491,70 +396,26 @@ impl Reader {
     }
 
     fn open_draft_rows(&self, reader_id: EntityId, cx: &App) -> Vec<Row> {
-        let mut rows: Vec<_> = self
-            .open_drafts
-            .vault
-            .iter()
-            .map(|note| Row {
-                item: Item::Note(note.path.clone()),
-                label: note.label.clone(),
-                suffix: None,
-                modified: note.modified,
-                dirty: self.vault_note_is_dirty(&note.path, cx),
-            })
-            .collect();
-        if !self.open_drafts.scratch.is_empty() {
-            let others: Vec<_> = reader_open::readers(cx)
+        let has_scratch = self.open_drafts.state.has_scratch();
+        let others: Vec<_> = if has_scratch {
+            reader_open::readers(cx)
                 .into_iter()
                 .filter(|reader| reader.entity_id() != reader_id)
-                .collect();
-            let live: HashMap<_, _> = others
-                .iter()
-                .map(|reader| reader.read(cx))
-                .filter(|reader| reader.session_directory == self.session_directory)
-                .filter_map(Self::edited_scratch)
-                .chain(self.edited_scratch())
-                .map(|draft| (draft.file.as_path(), draft))
-                .collect();
-            rows.extend(
-                self.open_drafts
-                    .scratch
-                    .iter()
-                    .filter(|draft| !reader_untitled::discard::pending(&draft.file, cx))
-                    .map(|draft| {
-                        let (label, modified) = live.get(draft.file.as_path()).map_or(
-                            (&draft.label, draft.modified),
-                            |live| {
-                                (
-                                    live.label.as_ref().unwrap_or(&draft.default_label),
-                                    live.modified,
-                                )
-                            },
-                        );
-                        Row {
-                            item: Item::Scratch(draft.file.clone()),
-                            label: label.clone(),
-                            suffix: None,
-                            modified,
-                            dirty: true,
-                        }
-                    }),
-            );
-        }
-        // Keep labels distinct even if two buffers start with the same line.
-        let mut used = HashSet::new();
-        for row in &mut rows {
-            if !used.insert(row.label.clone()) {
-                for number in 2.. {
-                    let candidate = format!("{} ({number})", row.label);
-                    if used.insert(candidate.clone()) {
-                        row.suffix = Some(format!("({number})"));
-                        break;
-                    }
-                }
-            }
-        }
-        rows
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let live = others
+            .iter()
+            .map(|reader| reader.read(cx))
+            .filter(|reader| reader.session_directory == self.session_directory)
+            .filter_map(Self::edited_scratch)
+            .chain(has_scratch.then_some(self).and_then(Self::edited_scratch));
+        self.open_drafts.state.rows(
+            live,
+            |file| reader_untitled::discard::pending(file, cx),
+            |path| self.vault_note_is_dirty(path, cx),
+        )
     }
 
     fn vault_note_is_dirty(&self, path: &str, cx: &App) -> bool {
@@ -636,7 +497,7 @@ impl Reader {
     }
 
     pub(super) fn dismiss_open_note(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.open_drafts.vault.retain(|note| note.path != path);
+        self.open_drafts.state.dismiss_vault_note(path);
         cx.notify();
     }
 
