@@ -1,6 +1,9 @@
 //! Durable presentation state. Never stored in the vault or a derived cache.
-//! The Reader side (per-window `Session`, restore and record) is the app's
-//! `reader_ui_state`, which re-exports this module (#3233).
+//! The app's `reader_ui_state` re-exports this module and applies the session
+//! model to live Reader windows (#3233, epic #3241).
+mod session;
+pub use session::*;
+
 use crate::appearance::AppearancePreference;
 use crate::prelude::*;
 use anyhow::Context as _;

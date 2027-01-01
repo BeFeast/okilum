@@ -1,7 +1,5 @@
-//! Reader side of the UI state (#3233, epic #3241): the per-window `Session`,
-//! restoring and recording a Reader's layout, and the registry of open Readers
-//! that quit and update restart record. Persistence lives in
-//! `okilum_shell_kit::reader_ui_state`, re-exported here under the same path.
+//! Applies the kit's UI session model to live Readers (#3233, epic #3241),
+//! and tracks open Readers so quit and update restart can record their layouts.
 use super::*;
 use crate::reader_project_navigation::t3_picker;
 pub(crate) use okilum_shell_kit::reader_ui_state::*;
@@ -45,77 +43,27 @@ fn record_open_readers(cx: &mut App) {
         .unwrap_or_default();
     for reader in readers {
         let _ = reader.update(cx, |reader, cx| {
-            reader.record_ui_state(reader.ui_state.active, cx)
+            reader.record_ui_state(reader.ui_state.was_active(), cx)
         });
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Session {
-    root: PathBuf,
-    pub(crate) workspace: Option<(WorkspaceRestore, u64)>,
-    pub(super) restoring_workspace: bool,
-    pub(super) now_page: bool,
-    last: Option<Layout>,
-    active: bool,
-    tree: Option<Layout>,
-    pub(super) tree_focused: bool,
-    source: Option<[f32; 2]>,
-    pub(super) live_preview: bool,
-    /// This window keeps its chosen editing mode across Markdown file choices.
-    /// Session restoration still uses the existing saved source/LP fields.
-    pub(super) source_mode: bool,
-    /// The note on which the person explicitly chose Read: the Settings
-    /// default that opens notes in Edit (#2817) does not reopen it until
-    /// another note is opened.
-    pub(super) read_chosen: Option<String>,
-    /// The open editor came from that Settings default, not from a choice:
-    /// it owns nothing until the first edit and is never saved as the
-    /// session's editing mode (#2817).
-    pub(super) auto_edit: bool,
-    /// `toggle_source` is opening an automatic editor.
-    pub(super) opening_by_default: bool,
-    /// The automatic editor was refused for a reason the person should see
-    /// (another window edits the note, or it has an unsaved draft).
-    pub(super) default_edit_notice: bool,
-    /// The window's first note was published before its saved state was
-    /// restored; the Settings default still applies to it (#2817).
-    default_edit_pending: bool,
-    source_position_pending: bool,
-    source_reader_position: Option<Position>,
-    pub(crate) source_highlight_pending: bool,
-    reader_position_pending: bool,
-    /// The saved second pane, reopened once the active pane is restored (#3522).
-    pub(crate) split_restore: Option<reader_pane::SplitRestore>,
-    pub(super) dashboard_restore_pending: Option<u64>,
-    pub(crate) ready: bool,
-    pub(crate) interacted: bool,
-}
-
-pub(crate) enum WorkspaceRestore {
-    Folder(PathBuf),
-    Dashboard(String),
-    T3Project { id: String, origin: Option<String> },
-}
+pub(crate) type Session = okilum_shell_kit::reader_ui_state::Session<reader_pane::SplitRestore>;
 
 impl Reader {
     /// Called once for a newly published canonical root, not for reconciliation.
     pub(crate) fn restore_ui_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ui_state.root == self.vault_root || !installed(cx) {
+        if !installed(cx) {
             return;
         }
+        let Some(interacted) = self.ui_state.begin_restore(&self.vault_root) else {
+            return;
+        };
         let weak = cx.entity().downgrade();
         let readers = &mut cx.default_global::<Readers>().readers;
         readers
             .retain(|reader| reader.upgrade().is_some() && reader.entity_id() != weak.entity_id());
         readers.push(weak);
-        let interacted = self.ui_state.interacted;
-        self.ui_state = Session {
-            root: self.vault_root.clone(),
-            ready: true,
-            default_edit_pending: true,
-            ..Default::default()
-        };
         if !self.single_file {
             t3_picker::load_vault_dashboard_name(self, cx);
         }
@@ -177,16 +125,8 @@ impl Reader {
         self.recent_expanded = saved.recent_expanded;
         self.pane.properties_open = saved.properties_open;
         self.pane.show_hidden_properties = saved.hidden_properties;
-        self.ui_state.live_preview = saved.live_preview;
-        if saved.source {
-            self.ui_state.source_reader_position =
-                (saved.note == self.pane.current_rel).then_some(saved.position);
-            self.ui_state.source = Some(if saved.note == self.pane.current_rel {
-                saved.source_scroll
-            } else {
-                [0.; 2]
-            });
-        }
+        self.ui_state
+            .restore_source_layout(&saved, &self.pane.current_rel);
         let restore_workspace = can_restore_workspace && (!explicit || replay);
         saved.tree_focused &= known && restore_workspace;
         self.ui_state.tree = Some(saved.clone());
@@ -224,43 +164,16 @@ impl Reader {
     }
 
     fn queue_workspace_restore(&mut self, saved: &Layout, cx: &mut Context<Self>) {
-        let legacy_now = self.sidebar.legacy_now();
-        self.ui_state.now_page = saved
-            .workspace_view
-            .as_ref()
-            .map_or(legacy_now && saved.project.is_none(), |view| {
-                view.shows_now(legacy_now)
-            });
-        if matches!(
-            saved.workspace_view,
-            Some(WorkspaceView::Files { .. } | WorkspaceView::Now { .. })
-        ) {
+        let Some(target) = self.ui_state.workspace_from_layout(
+            saved,
+            self.sidebar.legacy_now(),
+            reader_features::enabled(reader_features::Feature::Agents, cx),
+        ) else {
             return;
-        }
-        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
-            return;
-        }
-        let target = match &saved.workspace_view {
-            Some(WorkspaceView::T3Project { id, origin }) => {
-                t3_picker::ensure_t3_picker(self, cx);
-                WorkspaceRestore::T3Project {
-                    id: id.clone(),
-                    origin: origin.clone(),
-                }
-            }
-            Some(WorkspaceView::VaultDashboard { name }) => {
-                WorkspaceRestore::Dashboard(name.clone())
-            }
-            _ => {
-                let Some(folder) = saved.project.as_ref().filter(|path| {
-                    path.components()
-                        .all(|part| matches!(part, std::path::Component::Normal(_)))
-                }) else {
-                    return;
-                };
-                WorkspaceRestore::Folder(self.vault_root.join(folder))
-            }
         };
+        if matches!(target, WorkspaceRestore::T3Project { .. }) {
+            t3_picker::ensure_t3_picker(self, cx);
+        }
         self.ui_state.workspace = Some((target, self.project_navigation.generation));
     }
 
@@ -292,18 +205,15 @@ impl Reader {
                     })
                     .await;
             let _ = this.update(cx, |reader, cx| {
-                if reader.vault_root != root
-                    || reader.ui_state.dashboard_restore_pending != Some(generation)
+                if reader.vault_root == root
+                    && reader.ui_state.complete_dashboard_restore(
+                        generation,
+                        reader.project_navigation.generation,
+                        name,
+                    )
                 {
-                    return;
+                    cx.notify();
                 }
-                reader.ui_state.dashboard_restore_pending = None;
-                if reader.project_navigation.generation == generation && !reader.ui_state.interacted
-                {
-                    reader.ui_state.workspace =
-                        name.map(|name| (WorkspaceRestore::Dashboard(name), generation));
-                }
-                cx.notify();
             });
         })
         .detach();
@@ -313,30 +223,18 @@ impl Reader {
     /// Cancel before dispatching a newer user intent, not after its async I/O.
     /// Advancing the project generation makes the old validation callback inert.
     pub(crate) fn cancel_workspace_restore(&mut self) {
-        let dashboard = self.ui_state.dashboard_restore_pending.take().is_some();
-        let saved = self.ui_state.workspace.take().is_some();
-        if dashboard || saved || self.ui_state.restoring_workspace {
-            self.ui_state.restoring_workspace = false;
-            self.project_navigation.generation = self.project_navigation.generation.wrapping_add(1);
-        }
+        self.ui_state
+            .cancel_workspace_restore(&mut self.project_navigation.generation);
     }
 
     pub(crate) fn restore_workspace_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ui_state.dashboard_restore_pending.is_some()
-            || self.ui_state.tree.is_some()
-            || self.restoring_source()
-        {
-            return;
-        }
-        let Some((target, generation)) = self.ui_state.workspace.take() else {
+        let Some((target, generation)) = self.ui_state.take_workspace_restore(
+            self.pane.editing.is_some(),
+            self.project_navigation.generation,
+            reader_features::enabled(reader_features::Feature::Agents, cx),
+        ) else {
             return;
         };
-        if generation != self.project_navigation.generation
-            || self.ui_state.interacted
-            || !reader_features::enabled(reader_features::Feature::Agents, cx)
-        {
-            return;
-        }
         match target {
             WorkspaceRestore::Folder(folder) => {
                 self.ui_state.restoring_workspace = true;
@@ -371,11 +269,7 @@ impl Reader {
         self.tree.restore_expanded(saved.folders, saved.tree_cursor);
         self.tree_revealed = self.selected_file().to_owned();
         self.inbox_ready_root = Some(self.vault_root.clone());
-        let offset = if saved.tree_scroll.is_finite() {
-            saved.tree_scroll.min(0.)
-        } else {
-            0.
-        };
+        let offset = tree_scroll_offset(saved.tree_scroll);
         let mut scroll = self.tree_scroll.0.borrow_mut();
         // sync_tree may have queued a reveal before the saved layout arrived.
         // That request runs during layout and would overwrite this offset.
@@ -399,8 +293,7 @@ impl Reader {
         }
         // A saved editor restores itself below; otherwise the Settings
         // default may open the window's first note in Edit (#2817).
-        if std::mem::take(&mut self.ui_state.default_edit_pending) && self.ui_state.source.is_none()
-        {
+        if self.ui_state.take_default_edit() {
             self.open_note_by_default(false, window, cx);
         }
         let Some(offset) = self.ui_state.source.take() else {
@@ -446,34 +339,23 @@ impl Reader {
     /// the top, not at the last session's scroll (#1049). False when the
     /// window is not restoring an editor.
     pub(crate) fn retarget_restored_editor(&mut self) -> bool {
-        if self.ui_state.source.is_none() {
-            return false;
-        }
-        self.ui_state.source = Some([0.; 2]);
-        self.ui_state.source_reader_position = None;
-        true
+        self.ui_state.retarget_restored_editor()
     }
 
     pub(crate) fn restoring_source(&self) -> bool {
-        self.ui_state.source.is_some()
-            || self.ui_state.source_position_pending
-            || (self.pane.editing.is_some() && self.ui_state.source_highlight_pending)
+        self.ui_state.restoring_source(self.pane.editing.is_some())
     }
 
     pub(crate) fn restoring_reader(&self) -> bool {
-        self.ui_state.reader_position_pending && self.pane.navigation.landing.position().is_some()
+        self.ui_state
+            .restoring_reader(self.pane.navigation.landing.position().is_some())
     }
 
     pub(crate) fn record_ui_state(&mut self, active: bool, cx: &mut Context<Self>) {
-        if self.pane.navigation.landing.position().is_none() {
-            self.ui_state.reader_position_pending = false;
-        }
-        if self.ui_state.dashboard_restore_pending.is_some()
-            || self.ui_state.workspace.is_some()
-            || self.ui_state.restoring_workspace
-            || !self.ui_state.ready
-            || self.ui_state.root != self.vault_root
-        {
+        if !self.ui_state.can_record(
+            &self.vault_root,
+            self.pane.navigation.landing.position().is_some(),
+        ) {
             return;
         }
         // A background sibling must not replace the active window's viewport
@@ -570,8 +452,7 @@ impl Reader {
             // An automatic Edit is the Settings default, not this session's
             // choice: relaunch applies the setting again, never as a choice
             // that would carry to text, data or code files (#2817).
-            source: (self.pane.editing.is_some() && !self.ui_state.auto_edit)
-                || self.ui_state.source.is_some(),
+            source: self.ui_state.source_to_save(self.pane.editing.is_some()),
             live_preview: if self.pane.editing.is_some() {
                 self.source_live_preview()
             } else {
@@ -580,15 +461,14 @@ impl Reader {
             source_scroll: offset,
             split: self.recorded_split(cx),
         };
-        if self.ui_state.last.as_ref() != Some(&saved) || (active && !self.ui_state.active) {
-            self.ui_state.last = Some(saved.clone());
+        if self.ui_state.remember_layout(&saved, active) {
             record(&self.vault_root, saved, active && !self.scratch_storage, cx);
         }
         self.set_ui_active(active, cx);
     }
 
     fn set_ui_active(&mut self, active: bool, cx: &mut Context<Self>) {
-        self.ui_state.active = active;
+        self.ui_state.set_active(active);
         let id = cx.entity_id();
         let root = self.vault_root.clone();
         let roots = &mut cx.default_global::<Readers>().active_roots;
@@ -600,11 +480,6 @@ impl Reader {
     }
 }
 
-impl Session {
-    pub(crate) fn was_active(&self) -> bool {
-        self.active
-    }
-}
 pub(crate) fn capture_next_frame(reader: WeakEntity<Reader>, window: &Window) {
     window.on_next_frame(move |window, cx| {
         let _ = reader.update(cx, |reader, cx| {
