@@ -62,6 +62,8 @@ pub mod reader_history;
 pub mod reader_inbox_action_buttons_ui;
 pub mod reader_inbox_actions_ui;
 pub mod reader_layout;
+#[cfg(any(unix, windows))]
+pub mod reader_move;
 pub mod reader_navigation;
 pub mod reader_offers_ui;
 pub mod reader_open_drafts_ui;
