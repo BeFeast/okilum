@@ -29,6 +29,16 @@ provenance checks (requires `ffprobe`, provided by FFmpeg). Native playback and 
 This repository has no pipeline publishing `docs/help` to the public site.
 `okilum.app` is a separate static-assets project at `~/src/okilum-site`, deployed
 with `python3 build.py` and `wrangler deploy` as Cloudflare Worker `okilum-site`;
-it does not currently serve this Help page. The owner already published this
-same tutorial at <https://html.me.uk/t/okilum-sync-tutorial/index.html>.
-Its `okilum-sync-tutorial.mp4` matches the bundled SHA-256.
+it does not currently serve this Help page. The separate [hosted tutorial](https://html.me.uk/t/okilum-sync-tutorial/index.html)
+has its page source in `web/sync-tutorial/index.html`. Publish that page alongside
+the existing `okilum-sync-tutorial.mp4`, which matches the bundled SHA-256.
+
+The hosted source includes Windows pairing steps. For
+[#3535](https://git.oklabs.uk/BeFeast/okilum/issues/3535), add the Windows player
+and English WebVTT track to that section only after the recording from
+[#3534](https://git.oklabs.uk/BeFeast/okilum/issues/3534) is available. Use a clip
+of at most 45 seconds, show the signed beta build number in the captions, and
+verify that no personal data is visible. Publish the clip and captions beside
+the hosted page and post the page link and clip SHA-256 in
+[#2490](https://git.oklabs.uk/BeFeast/okilum/issues/2490). The offline bundle
+keeps the Linux video and its existing assets only.
