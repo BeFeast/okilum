@@ -759,7 +759,7 @@ impl Reader {
                 }
                 drop(pending.guard);
                 drop(pending.destination_guard);
-                for path in &mut self.pane.navigation.history {
+                for path in self.pane.navigation.history.paths_mut() {
                     *path = okilum_core::link_rewrite::moved_path(path, &pending.from, &pending.to);
                 }
                 self.remap_move_sidebar(&pending.from, &pending.to, cx);

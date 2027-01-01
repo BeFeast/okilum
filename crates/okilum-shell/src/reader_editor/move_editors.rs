@@ -312,7 +312,7 @@ impl Reader {
             self.swap_panes();
         }
         let frozen = std::mem::replace(&mut self.move_applying, false);
-        for path in &mut self.pane.navigation.history {
+        for path in self.pane.navigation.history.paths_mut() {
             *path = to(path);
         }
         let note = to(&self.pane.current_rel);

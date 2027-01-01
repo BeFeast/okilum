@@ -534,7 +534,7 @@ macro_rules! reader_fields {
             &self.0.pane.find_input
         }
         pub fn navigation_history(&self) -> &Vec<String> {
-            &self.0.pane.navigation.history
+            self.0.pane.navigation.history.paths()
         }
         pub fn outline(&self) -> &Vec<okilum_core::document_links::HeadingEntry> {
             &self.0.pane.outline

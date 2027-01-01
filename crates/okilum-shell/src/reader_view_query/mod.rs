@@ -33,7 +33,7 @@ impl Reader {
     /// Preparing the same note again leaves its area or topic page in place.
     pub(super) fn home_page_stays(&self, source: Option<&Arc<str>>) -> bool {
         let active = self.pane.query_navigation.active.borrow();
-        self.pane.navigation.pending_landing.is_none()
+        self.pane.navigation.landing.position().is_none()
             && self.pane.note_canonical_source.as_ref() == source
             && active
                 .as_ref()
@@ -81,7 +81,7 @@ pub(super) fn watch_scrolling(cx: &mut Context<Reader>) -> impl IntoElement {
                         if okilum_shell_text::reader_view_query_eval::should_cancel_pending_landing(
                             left_over,
                             reader.pane.query_navigation.note_shown(),
-                            reader.pane.navigation.pending_landing.is_some(),
+                            reader.pane.navigation.landing.position().is_some(),
                             backdrop_open,
                             reader.pane.document_bounds.get(),
                             event.position,

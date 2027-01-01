@@ -200,7 +200,7 @@ macro_rules! read_accessors {
                 &self.reader.pane.note_source
             }
             pub fn navigation_history(&self) -> &[String] {
-                &self.reader.pane.navigation.history
+                self.reader.pane.navigation.history.paths()
             }
             /// The editor's input, while Source or Live Preview is open.
             pub fn editing_input(&self) -> Option<Entity<EditorState>> {
@@ -289,7 +289,7 @@ macro_rules! read_accessors {
                 self.reader.pane.document_bounds.get()
             }
             pub fn has_pending_landing(&self) -> bool {
-                self.reader.pane.navigation.pending_landing.is_some()
+                self.reader.pane.navigation.landing.position().is_some()
             }
             pub fn live_preview_accepted(&self) -> bool {
                 self.reader

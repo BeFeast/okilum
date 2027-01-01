@@ -386,12 +386,19 @@ impl PaneReader {
 
     pub fn history(&self, visual: &mut VisualTestContext) -> Vec<String> {
         self.entity
-            .read_with(visual, |r, _| r.pane.navigation.history.clone())
+            .read_with(visual, |r, _| r.pane.navigation.history.paths().to_vec())
     }
 
     pub fn other_history(&self, visual: &mut VisualTestContext) -> Vec<String> {
         self.entity.read_with(visual, |r, _| {
-            r.split.as_ref().unwrap().other.navigation.history.clone()
+            r.split
+                .as_ref()
+                .unwrap()
+                .other
+                .navigation
+                .history
+                .paths()
+                .to_vec()
         })
     }
 
@@ -561,7 +568,7 @@ impl PaneReader {
     ) {
         self.entity.update(visual, |r, cx| {
             r.scroll_to_position(start, cx);
-            r.pane.navigation.pending_landing = Some(marker.into());
+            r.pane.navigation.landing.set(marker.into());
             if reopen {
                 r.pane.reopen_as_new_pane();
             } else {
@@ -572,7 +579,7 @@ impl PaneReader {
 
     pub fn take_pending_landing_item(&self, visual: &mut VisualTestContext) -> Option<usize> {
         self.entity.update(visual, |r, _| {
-            r.pane.navigation.pending_landing.take().map(|p| p.item)
+            r.pane.navigation.landing.finish().map(|p| p.item)
         })
     }
 

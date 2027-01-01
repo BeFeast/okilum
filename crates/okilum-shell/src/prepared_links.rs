@@ -170,7 +170,8 @@ impl Reader {
                     || this.pane.current_rel != source
                     || this.pane.deleted_note.is_some() != retained
                     || this.pane.editing.is_some()
-                    || history.is_some_and(|i| this.pane.navigation.history.get(i) != Some(&rel))
+                    || history
+                        .is_some_and(|i| this.pane.navigation.history.paths().get(i) != Some(&rel))
                 {
                     return;
                 }
@@ -213,7 +214,7 @@ impl Reader {
                 .pane
                 .navigation
                 .history_nav
-                .map(|index| self.pane.navigation.history_positions[index])
+                .and_then(|index| self.pane.navigation.history.position(index))
                 .or_else(|| {
                     // Plain file-list/Quick Open returns restore the last reading
                     // place. Explicit search, heading, line and task landings win.
@@ -223,11 +224,7 @@ impl Reader {
                     if rel == self.pane.current_rel {
                         return Some(self.pane.place(cx));
                     }
-                    self.pane
-                        .navigation
-                        .places
-                        .get(&(self.vault_root.clone(), rel.to_owned()))
-                        .copied()
+                    self.pane.navigation.history.place(&self.vault_root, rel)
                 }),
         };
         let vault = self.vault.clone();

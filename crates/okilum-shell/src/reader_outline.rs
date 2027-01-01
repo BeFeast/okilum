@@ -179,12 +179,12 @@ impl Reader {
         let root = self.vault_root.clone();
         let rel = self.pane.current_rel.clone();
         self.cancel_pending_landing();
-        let request = self.pane.navigation.landing_generation;
+        let request = self.pane.navigation.landing.generation();
         input.read(cx).focus_handle(cx).focus(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = line;
             let _ = this.update_in_own_window(cx, |this, window, cx| {
-                if this.pane.navigation.landing_generation != request
+                if this.pane.navigation.landing.generation() != request
                     || this.vault_root != root
                     || this.pane.current_rel != rel
                     || this
@@ -220,7 +220,7 @@ impl Reader {
                 let reader = cx.weak_entity();
                 window.on_next_frame(move |window, cx| {
                     let _ = reader.update(cx, |reader, cx| {
-                        if reader.pane.navigation.landing_generation != request
+                        if reader.pane.navigation.landing.generation() != request
                             || reader.vault_root != root
                             || reader.pane.current_rel != rel
                             || reader

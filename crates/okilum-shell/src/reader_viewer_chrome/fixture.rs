@@ -529,7 +529,7 @@ impl ReaderMut<'_, '_> {
         self.reader.note_label(path)
     }
     pub fn last_history_entry(&self) -> &str {
-        self.reader.pane.navigation.history.last().unwrap()
+        self.reader.pane.navigation.history.paths().last().unwrap()
     }
     pub fn preview_image(&self) -> bool {
         self.reader.pane.file_preview.as_ref().unwrap().image

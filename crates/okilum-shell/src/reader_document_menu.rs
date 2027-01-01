@@ -306,7 +306,7 @@ impl Reader {
                 "reader-history-back",
                 IconName::ArrowLeft,
                 reader_shortcuts::hint("Back", &HistoryBack, cx),
-                self.pane.navigation.history_ix == 0,
+                self.pane.navigation.history.index() == 0,
                 false,
                 cx.listener(|this, _, window, cx| this.history_move(-1, window, cx)),
                 cx,
@@ -315,7 +315,8 @@ impl Reader {
                 "reader-history-forward",
                 IconName::ArrowRight,
                 reader_shortcuts::hint("Forward", &HistoryForward, cx),
-                self.pane.navigation.history_ix + 1 >= self.pane.navigation.history.len(),
+                self.pane.navigation.history.index() + 1
+                    >= self.pane.navigation.history.paths().len(),
                 false,
                 cx.listener(|this, _, window, cx| this.history_move(1, window, cx)),
                 cx,
@@ -694,19 +695,11 @@ impl Reader {
         }
         let place = self.retained_document_position(cx);
         let navigation = &mut self.pane.navigation;
-        if let Some(position) = navigation.history_positions.get_mut(navigation.history_ix) {
-            *position = place;
-        }
-        if let Some(index) = self.pane.navigation.history_nav {
-            self.pane.navigation.history_ix = index;
-        } else if self
-            .pane
-            .navigation
-            .history
-            .get(self.pane.navigation.history_ix)
-            .is_none_or(|entry| !entry.is_empty())
-        {
-            self.pane.navigation.push_history(String::new());
+        navigation.history.save_position(place);
+        if let Some(index) = navigation.history_nav {
+            navigation.history.select(index);
+        } else {
+            navigation.history.record_visit("", false);
         }
         self.close_quick_open(window, cx);
         self.clear_hover(cx);

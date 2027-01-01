@@ -25,7 +25,7 @@ impl Reader {
             .flat_map(|pane| {
                 std::iter::once(pane.current_rel.clone())
                     .chain(pane.file_preview.iter().map(|preview| preview.rel.clone()))
-                    .chain(pane.navigation.history.iter().cloned())
+                    .chain(pane.navigation.history.paths().iter().cloned())
             })
             .chain(self.sidebar.recent.iter().map(|(path, _)| path.clone()))
             .chain(self.sidebar.pinned.iter().cloned())
@@ -109,7 +109,7 @@ impl Reader {
         let active = self.pane.id();
         let mut followed = false;
         let targets = self.for_each_pane(cx, |reader, _| {
-            for path in &mut reader.pane.navigation.history {
+            for path in reader.pane.navigation.history.paths_mut() {
                 plan.remap(path);
             }
             let from = reader.selected_file();

@@ -210,23 +210,11 @@ impl Reader {
             self.queue_split_restore(saved.split.clone());
         }
         if known && saved.note == self.pane.current_rel {
-            let visits: Vec<_> = saved
-                .history
-                .iter()
-                .filter(|visit| valid_note(&visit.note))
-                .cloned()
-                .collect();
-            if visits.len() == saved.history.len()
-                && visits
-                    .get(saved.history_index)
-                    .is_some_and(|visit| visit.note == self.pane.current_rel)
-            {
-                self.pane.navigation.history =
-                    visits.iter().map(|visit| visit.note.clone()).collect();
-                self.pane.navigation.history_positions =
-                    visits.iter().map(|visit| visit.position).collect();
-                self.pane.navigation.history_ix = saved.history_index;
-            }
+            self.pane.navigation.history.restore_visits(
+                &saved.history,
+                saved.history_index,
+                &self.pane.current_rel,
+            );
             if !saved.note.is_empty() && !saved.source {
                 self.cancel_pending_landing();
                 self.ui_state.reader_position_pending = !self.restore_place(saved.position, cx);
@@ -473,11 +461,11 @@ impl Reader {
     }
 
     pub(crate) fn restoring_reader(&self) -> bool {
-        self.ui_state.reader_position_pending && self.pane.navigation.pending_landing.is_some()
+        self.ui_state.reader_position_pending && self.pane.navigation.landing.position().is_some()
     }
 
     pub(crate) fn record_ui_state(&mut self, active: bool, cx: &mut Context<Self>) {
-        if self.pane.navigation.pending_landing.is_none() {
+        if self.pane.navigation.landing.position().is_none() {
             self.ui_state.reader_position_pending = false;
         }
         if self.ui_state.dashboard_restore_pending.is_some()
@@ -511,22 +499,7 @@ impl Reader {
             .ui_state
             .source_reader_position
             .unwrap_or_else(|| self.retained_document_position(cx));
-        let history = self
-            .pane
-            .navigation
-            .history
-            .iter()
-            .enumerate()
-            .map(|(index, note)| Visit {
-                note: note.clone(),
-                position: if index == self.pane.navigation.history_ix {
-                    position
-                } else {
-                    let saved = self.pane.navigation.history_positions.get(index);
-                    saved.copied().unwrap_or_default()
-                },
-            })
-            .collect();
+        let history = self.pane.navigation.history.visits(position);
         let offset = self
             .source_scroll_offset(cx)
             .map(|p| [p.x.into(), p.y.into()])
@@ -592,7 +565,7 @@ impl Reader {
             hidden_properties: self.pane.show_hidden_properties,
             note: self.selected_file().to_owned(),
             history,
-            history_index: self.pane.navigation.history_ix,
+            history_index: self.pane.navigation.history.index(),
             position,
             // An automatic Edit is the Settings default, not this session's
             // choice: relaunch applies the setting again, never as a choice

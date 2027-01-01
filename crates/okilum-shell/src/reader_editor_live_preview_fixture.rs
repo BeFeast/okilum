@@ -423,7 +423,7 @@ impl ReaderView<'_> {
     }
 
     pub fn has_pending_landing(&self) -> bool {
-        self.reader.pane.navigation.pending_landing.is_some()
+        self.reader.pane.navigation.landing.position().is_some()
     }
 
     pub fn content_scroll_top_item_ix(&self, cx: &App) -> usize {

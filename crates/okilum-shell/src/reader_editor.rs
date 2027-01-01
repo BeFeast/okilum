@@ -954,7 +954,8 @@ impl Reader {
                 let top = self
                     .pane
                     .navigation
-                    .pending_landing
+                    .landing
+                    .position()
                     .unwrap_or_else(|| self.pane.place(cx))
                     .item;
                 Some((
