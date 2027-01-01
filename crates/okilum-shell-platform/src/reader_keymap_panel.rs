@@ -5,8 +5,9 @@ use crate::reader_keymap::{
 };
 use gpui::{
     div, list, px, AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, ListAlignment, ListState, Modifiers,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, WindowId,
+    FontWeight, InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState,
+    Modifiers, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    WindowId,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -411,6 +412,51 @@ impl KeyboardSettings {
     }
 }
 
+fn same_row(a: &Row, b: &Row) -> bool {
+    a.action == b.action && a.context == b.context && a.args == b.args
+}
+
+/// Replace `old` rows with `new` ones, keeping the row at the top of the
+/// viewport in place even when rows are added or removed above it.
+fn update_list(list: &ListState, old: &[Row], new: &[Row]) {
+    let top = list.logical_scroll_top();
+    let prefix = old
+        .iter()
+        .zip(new)
+        .take_while(|(a, b)| same_row(a, b))
+        .count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| same_row(a, b))
+        .count();
+    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+    if prefix < old_end || prefix < new_end {
+        list.splice(prefix..old_end, new_end - prefix);
+        if top.item_ix > 0 || top.offset_in_item > px(0.) {
+            // If the top row is gone, continue from the next remaining one.
+            let anchor = (top.item_ix..old.len()).find_map(|index| {
+                let item_ix = new.iter().position(|row| same_row(row, &old[index]))?;
+                Some(ListOffset {
+                    item_ix,
+                    offset_in_item: if index == top.item_ix {
+                        top.offset_in_item
+                    } else {
+                        px(0.)
+                    },
+                })
+            });
+            list.scroll_to(anchor.unwrap_or(ListOffset {
+                item_ix: new.len(),
+                offset_in_item: px(0.),
+            }));
+        }
+    }
+    // Chips may wrap differently now, so every row height is stale.
+    list.remeasure_items(0..new.len());
+}
+
 pub fn matches_query(row: &Row, query: &str) -> bool {
     let text = format!(
         "{} {} {} {}",
@@ -438,16 +484,25 @@ impl Render for KeyboardSettings {
         let query = self.search.read(cx).value().to_string().to_lowercase();
         let keymap = cx.global::<Keymap>();
         let generation = keymap.generation;
-        self.visible = keymap
+        let visible = keymap
             .rows
             .iter()
             .filter(|row| matches_query(row, query.trim()))
             .cloned()
             .collect();
+        let previous = std::mem::replace(&mut self.visible, visible);
         let next_key = (query, generation);
         if self.list_key.as_ref() != Some(&next_key) {
+            let same_query = self
+                .list_key
+                .as_ref()
+                .is_some_and(|(query, _)| *query == next_key.0);
+            if same_query {
+                update_list(&self.list, &previous, &self.visible);
+            } else {
+                self.list.reset(self.visible.len());
+            }
             self.list_key = Some(next_key);
-            self.list.reset(self.visible.len());
         }
         let error = keymap.error.clone().or_else(|| self.error.clone());
         let path = keymap.path.clone();
@@ -609,7 +664,7 @@ impl Render for KeyboardSettings {
 mod tests {
     use super::*;
     use crate::reader_keymap::{install_at, Hooks};
-    use gpui::{size, Action as _, ScrollHandle, TestAppContext};
+    use gpui::{point, size, Action as _, ScrollDelta, ScrollEvent, ScrollHandle, TestAppContext};
     use gpui_component::Root;
     use okilum_shell_kit::{
         reader_settings::Section,
@@ -774,5 +829,145 @@ mod tests {
             chips[0],
             chips[3]
         );
+    }
+
+    #[gpui::test]
+    fn shortcuts_4626_keymap_changes_keep_the_scroll_position(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("keymap.json");
+        cx.update(|cx| {
+            okilum_shell_kit::test_support::init(cx);
+            install_at(
+                Some(path),
+                Hooks {
+                    action_label: |name| name.to_owned(),
+                    update_menus: |_| {},
+                },
+                cx,
+            );
+        });
+        let mut panel = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let keyboard =
+                cx.new(|cx| KeyboardSettings::new(Rc::new(|_| None), None, |_| {}, window, cx));
+            panel = Some(keyboard.clone());
+            let host = cx.new(|_| SettingsHost {
+                keyboard,
+                scroll: ScrollHandle::new(),
+            });
+            Root::new(host, window, cx)
+        });
+        let panel = panel.expect("KeyboardSettings created");
+        visual.simulate_resize(size(px(780.), px(1000.)));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        let position = visual
+            .debug_bounds("keymap-row-1")
+            .expect("second row drawn")
+            .center();
+        for _ in 0..6 {
+            visual.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-150.))),
+                ..Default::default()
+            });
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        // The row at the top of the viewport and how far it is scrolled.
+        let top = |visual: &mut gpui::VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            panel.read_with(visual, |panel, _| {
+                let top = panel.list.logical_scroll_top();
+                let row = panel.visible[top.item_ix].clone();
+                (top.item_ix, top.offset_in_item, row)
+            })
+        };
+        let (index, offset, row) = top(visual);
+        assert!(index > 3, "the wheel must scroll the list: {index}");
+
+        // Record a binding for a row that is on screen.
+        let edited = panel.read_with(visual, |panel, _| {
+            panel.visible[index..]
+                .iter()
+                .find(|row| row.args.is_none())
+                .expect("row without arguments")
+                .clone()
+        });
+        let keys = |cx: &App| {
+            cx.global::<Keymap>()
+                .rows
+                .iter()
+                .find(|row| same_row(row, &edited))
+                .map(|row| row.keys.clone())
+                .expect("edited row")
+        };
+        let generation = visual.update(|_, cx| cx.global::<Keymap>().generation);
+        panel.update_in(visual, |panel, window, cx| {
+            panel.record(edited.clone(), window, cx);
+        });
+        visual.simulate_keystrokes("ctrl-alt-shift-f9");
+        visual.run_until_parked();
+        panel.update_in(visual, |panel, window, cx| panel.confirm(window, cx));
+        let (after, after_offset, after_row) = top(visual);
+        assert!(visual.update(|_, cx| cx.global::<Keymap>().generation) > generation);
+        assert!(visual
+            .update(|_, cx| keys(cx))
+            .iter()
+            .any(|key| key.contains("f9")));
+        assert_eq!((after, after_offset), (index, offset), "after recording");
+        assert!(same_row(&after_row, &row));
+
+        // Reset it again.
+        panel.update_in(visual, |panel, window, cx| {
+            panel.reset_row(edited.clone(), window, cx);
+        });
+        let (after, after_offset, after_row) = top(visual);
+        assert!(!visual
+            .update(|_, cx| keys(cx))
+            .iter()
+            .any(|key| key.contains("f9")));
+        assert_eq!((after, after_offset), (index, offset), "after reset");
+        assert!(same_row(&after_row, &row));
+
+        // A binding in another context adds a row above the viewport.
+        let scope = context("ReadMode").unwrap().unwrap();
+        let above = panel.read_with(visual, |panel, _| {
+            panel.visible[..index]
+                .iter()
+                .find(|row| {
+                    row.args.is_none()
+                        && !panel
+                            .visible
+                            .iter()
+                            .any(|other| other.action == row.action && other.context == scope)
+                })
+                .expect("row without a ReadMode binding")
+                .clone()
+        });
+        let mut document = Document::default();
+        put(
+            &mut document,
+            Override {
+                context: scope,
+                key: "ctrl-alt-shift-f8".into(),
+                action: Some(above.action),
+                args: None,
+            },
+        );
+        visual.update(|_, cx| adopt(Ok(Some(serde_json::to_vec(&document).unwrap())), cx));
+        let (after, after_offset, after_row) = top(visual);
+        assert_eq!((after, after_offset), (index + 1, offset), "after insert");
+        assert!(same_row(&after_row, &row));
+
+        // A new search still starts at the top.
+        panel.update_in(visual, |panel, window, cx| {
+            panel
+                .search
+                .update(cx, |input, cx| input.set_value("e", window, cx));
+        });
+        let (after, after_offset, _) = top(visual);
+        assert_eq!((after, after_offset), (0, px(0.)), "after search");
     }
 }
