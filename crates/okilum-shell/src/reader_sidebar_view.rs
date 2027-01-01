@@ -7,6 +7,7 @@ pub(super) use okilum_shell_text::reader_sidebar_actions::{
     VAULT_ACCENT_LINE,
 };
 pub(super) use reader_sidebar::tree_chrome::TREE_ROW_HEIGHT;
+use reader_sidebar::tree_model::{self, FolderActivation, RowClick, SyncSelection};
 
 pub(super) use okilum_shell_text::reader_sidebar_menu::{
     sidebar_action_box, sidebar_action_tooltip,
@@ -608,23 +609,15 @@ impl Reader {
     }
 
     pub(super) fn sync_tree(&mut self) {
-        if !self
-            .tree_source
-            .as_ref()
-            .is_some_and(|source| Arc::ptr_eq(source, &self.vault))
-        {
-            let same_root = self
-                .tree_source
-                .as_ref()
-                .is_some_and(|source| source.root == self.vault.root);
-            let listing = self.tree_listing.take().and_then(|(source, listing)| {
-                std::ptr::eq(source.as_ptr(), Arc::as_ptr(&self.vault)).then_some(*listing)
-            });
-            self.tree
-                .refresh_from_vault(&self.vault_root, &self.vault, listing);
+        if let Some(same_root) = tree_model::refresh_inventory(
+            &mut self.tree,
+            &mut self.tree_source,
+            &mut self.tree_listing,
+            &self.vault_root,
+            &self.vault,
+        ) {
             self.tree_sticky.clear();
             self.tree_earlier_roots.clear();
-            self.tree_source = Some(self.vault.clone());
             // Reconciliation must not re-center a tree the user already scrolled.
             if !same_root || self.tree.cursor.is_none() {
                 self.tree_revealed.clear();
@@ -638,37 +631,28 @@ impl Reader {
             self.backlinks_list.remeasure();
         }
         self.tree.set_titles(self.backlink_titles.clone());
-        let selected = self.selected_file().to_owned();
+        let opened = self.selected_file().to_owned();
         #[cfg(any(unix, windows))]
-        let selected = self
-            .creation
-            .as_ref()
-            .map_or(selected, |create| create.folder.clone());
-        #[cfg(any(unix, windows))]
-        let selected = self
-            .renaming
-            .as_ref()
-            .map_or(selected, |rename| rename.path.clone());
-        if self.tree_revealed != selected {
-            // Another note is open: the index row's explicit entry is over.
-            if self
-                .tree_index_entry
-                .as_ref()
-                .is_some_and(|entry| *entry == self.tree_revealed && entry != self.selected_file())
-            {
-                self.tree_index_entry = None;
-            }
-            // An inline rename edits the row itself, whatever stands for it.
-            let note = selected == self.selected_file();
-            #[cfg(any(unix, windows))]
-            let note = note && self.renaming.is_none();
-            if note {
-                self.follow_open_note_in_tree(&selected);
-                return;
-            }
-            self.tree_revealed = selected.clone();
-            if let Some(ix) = self.tree.reveal(&selected) {
-                self.scroll_tree_to(ix);
+        let (creating_in, renaming) = (
+            self.creation.as_ref().map(|create| create.folder.as_str()),
+            self.renaming.as_ref().map(|rename| rename.path.as_str()),
+        );
+        #[cfg(not(any(unix, windows)))]
+        let (creating_in, renaming) = (None, None);
+        match tree_model::sync_selection(
+            &opened,
+            creating_in,
+            renaming,
+            &self.tree_revealed,
+            &mut self.tree_index_entry,
+        ) {
+            SyncSelection::Unchanged => {}
+            SyncSelection::FollowOpenNote => self.follow_open_note_in_tree(&opened),
+            SyncSelection::Reveal(path) => {
+                self.tree_revealed = path.to_owned();
+                if let Some(ix) = self.tree.reveal(path) {
+                    self.scroll_tree_to(ix);
+                }
             }
         }
     }
@@ -677,11 +661,7 @@ impl Reader {
     /// that folder's index note and was not opened from its own row. The
     /// root and a project's own folder have no row; their index stays itself.
     pub(super) fn tree_index_folder(&self, note: &str) -> Option<String> {
-        if self.tree_index_entry.as_deref() == Some(note) {
-            return None;
-        }
-        let (folder, _) = note.rsplit_once('/')?;
-        (folder != self.tree.scope() && self.tree.is_index_note(note)).then(|| folder.to_owned())
+        tree_model::index_folder(&self.tree, note, self.tree_index_entry.as_deref())
     }
 
     /// The tree row highlighted as the open note (#1512).
@@ -694,13 +674,7 @@ impl Reader {
     /// After revealing `note` (row `ix`), select its folder instead when the
     /// folder stands for it (#1512).
     pub(super) fn select_index_folder(&mut self, note: &str, ix: Option<usize>) -> Option<usize> {
-        match (ix, self.tree_index_folder(note)) {
-            (Some(_), Some(folder)) => {
-                self.tree.cursor = Some(folder);
-                self.tree.cursor_index()
-            }
-            _ => ix,
-        }
+        tree_model::select_index_folder(&mut self.tree, note, self.tree_index_entry.as_deref(), ix)
     }
 
     /// Breadcrumb target (#366): show the tree and select
@@ -716,25 +690,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.project_navigation.active.is_some() {
-            self.leave_vault_project(window, cx);
-        }
-        self.tree.clear_selection();
-        self.resizing_panel = None;
-        self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-        self.sidebar.files_revealed = true;
-        self.panels.open(reader_layout::Panel::Notes);
-        if self.panels.auto_hide_left {
-            self.panels.reveal_panel(reader_layout::DockPanelId::Vault);
-        }
-        if self
-            .sidebar
-            .collapsed
-            .remove(&reader_sidebar::Section::Folders)
-        {
-            self.save_sidebar(cx);
-        }
-        self.sync_tree();
+        self.prepare_tree_reveal(window, cx);
         if self.tree.reveal(path).is_some() {
             if self
                 .tree
@@ -749,23 +705,30 @@ impl Reader {
             if let Some(ix) = self.tree.cursor_index() {
                 self.scroll_tree_to(ix);
             }
-        } else if self.vault.nested_boundary(path).is_some() {
-            let folders = Path::new(path)
-                .ancestors()
-                .skip(1)
-                .map(okilum_core::vault::note_path)
-                .take_while(|folder| self.vault.nested_boundary(folder).is_some())
-                .collect::<Vec<_>>();
+        } else {
+            let folders = tree_model::nested_reveal_folders(&self.vault, path);
             if !folders.is_empty() {
-                self.load_nested_tree_folders(
-                    folders.into_iter().rev().collect(),
-                    Some(path.to_owned()),
-                    cx,
-                );
+                self.load_nested_tree_folders(folders, Some(path.to_owned()), cx);
             }
         }
         self.tree_focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn prepare_tree_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_navigation.active.is_some() {
+            self.leave_vault_project(window, cx);
+        }
+        self.tree.clear_selection();
+        self.show_tree_panel(true, cx);
+        self.sync_tree();
+    }
+
+    fn show_tree_panel(&mut self, reveal_auto_hidden: bool, cx: &mut Context<Self>) {
+        self.resizing_panel = None;
+        if tree_model::enter_tree(&mut self.sidebar, &mut self.panels, reveal_auto_hidden) {
+            self.save_sidebar(cx);
+        }
     }
 
     /// Folder link target (#4534): reuse [`Self::reveal_in_tree`] for visible
@@ -780,25 +743,7 @@ impl Reader {
         self.link_click_notice = None;
         self.pane.link_choices.clear();
         if path.is_empty() {
-            if self.project_navigation.active.is_some() {
-                self.leave_vault_project(window, cx);
-            }
-            self.tree.clear_selection();
-            self.resizing_panel = None;
-            self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-            self.sidebar.files_revealed = true;
-            self.panels.open(reader_layout::Panel::Notes);
-            if self.panels.auto_hide_left {
-                self.panels.reveal_panel(reader_layout::DockPanelId::Vault);
-            }
-            if self
-                .sidebar
-                .collapsed
-                .remove(&reader_sidebar::Section::Folders)
-            {
-                self.save_sidebar(cx);
-            }
-            self.sync_tree();
+            self.prepare_tree_reveal(window, cx);
             self.tree.cursor = None;
             self.scroll_tree_to(0);
             self.tree_focus.focus(window, cx);
@@ -806,19 +751,7 @@ impl Reader {
             return;
         }
         self.sync_tree();
-        if self.tree.hidden_by_preference(path) {
-            self.set_link_click_notice("This folder is hidden from the tree.");
-            cx.notify();
-            return;
-        }
-        if !self.tree.contains(path) && self.vault.nested_boundary(path).is_none() {
-            let notice = if okilum_core::vault::service_path(Path::new(path))
-                || okilum_core::vault_conventions::hidden(path)
-            {
-                "This folder is hidden from the tree."
-            } else {
-                "This folder is not in the tree yet."
-            };
+        if let Some(notice) = tree_model::folder_link_notice(&self.tree, &self.vault, path) {
             self.set_link_click_notice(notice);
             cx.notify();
             return;
@@ -829,11 +762,7 @@ impl Reader {
     pub(super) fn tree_return(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Return retains inline rename for notes/folders. Attachments cannot
         // be renamed here, so activate their viewer instead of refusing it.
-        let attachment = self.tree.selected_paths().len() <= 1
-            && self.tree.cursor_index().is_some_and(|index| {
-                self.tree.rows[index].kind == okilum_core::vault::EntryKind::Attachment
-            });
-        if attachment {
+        if tree_model::cursor_is_single_attachment(&self.tree) {
             self.tree_key(TreeKey::Open, window, cx);
         } else {
             #[cfg(any(unix, windows))]
@@ -845,36 +774,14 @@ impl Reader {
 
     pub(super) fn tree_key(&mut self, key: TreeKey, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_typeahead.reset();
-        self.tree.clear_selection();
-        let previous_cursor = self.tree.cursor.clone();
-        let lazy_folder = if matches!(key, TreeKey::Right | TreeKey::ExpandSubtree) {
-            self.tree.cursor_folder()
-        } else {
-            None
-        };
-        let tree = &mut self.tree;
-        match key {
-            TreeKey::Down => tree.step(1),
-            TreeKey::Up => tree.step(-1),
-            TreeKey::Right => tree.right(),
-            TreeKey::Left => tree.left(),
-            TreeKey::ExpandSubtree | TreeKey::CollapseSubtree => {
-                if let Some(folder) = tree.cursor_folder() {
-                    tree.cursor = Some(folder.clone());
-                    tree.set_subtree(&folder, key == TreeKey::ExpandSubtree);
-                }
-            }
-            TreeKey::Open => {
-                if let Some(ix) = tree.cursor_index() {
-                    let row = tree.rows[ix].clone();
-                    self.activate_tree_row(&row, window, cx);
-                }
-            }
+        let outcome = tree_model::apply_key(&mut self.tree, key);
+        if let Some(row) = outcome.activate {
+            self.activate_tree_row(&row, window, cx);
         }
-        if key != TreeKey::Open && self.tree.cursor != previous_cursor {
+        if outcome.follow_preview {
             self.follow_tree_preview(window, cx);
         }
-        if let Some(folder) = lazy_folder {
+        if let Some(folder) = outcome.load_folder {
             self.load_tree_folder(folder, cx);
         }
         if let Some(ix) = self.tree.cursor_index() {
@@ -891,9 +798,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tree = &mut self.tree;
-        tree.cursor = Some(path.to_owned());
-        tree.set_subtree(path, expand);
+        tree_model::select_subtree(&mut self.tree, path, expand);
         if expand {
             self.load_tree_folder(path.to_owned(), cx);
         }
@@ -937,19 +842,11 @@ impl Reader {
             return;
         };
         let now = cx.background_executor().now();
-        let Some((prefix, advance)) = self.tree_typeahead.push(text, now) else {
+        let Some(ix) =
+            tree_model::select_by_prefix(&mut self.tree, &mut self.tree_typeahead, text, now)
+        else {
             return;
         };
-        let Some(ix) = okilum_shell_kit::tree_typeahead::find_tree_match(
-            &self.tree.rows,
-            self.tree.cursor_index(),
-            prefix,
-            advance,
-        ) else {
-            return;
-        };
-        self.tree.clear_selection();
-        self.tree.cursor = Some(self.tree.rows[ix].path.clone());
         self.scroll_tree_to(ix);
         cx.stop_propagation();
         cx.notify();
@@ -990,17 +887,7 @@ impl Reader {
             }
             return;
         }
-        self.resizing_panel = None;
-        self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-        self.sidebar.files_revealed = true;
-        self.panels.open(reader_layout::Panel::Notes);
-        if self
-            .sidebar
-            .collapsed
-            .remove(&reader_sidebar::Section::Folders)
-        {
-            self.save_sidebar(cx);
-        }
+        self.show_tree_panel(false, cx);
         let ix = self.tree.focus(&current);
         if let Some(ix) = self.select_index_folder(&current, ix) {
             self.scroll_tree_to(ix);
@@ -1026,40 +913,28 @@ impl Reader {
                 // expanded one collapses and its index stays open. The
                 // selection stays on the folder either way. One click only
                 // selects; the chevron only toggles.
-                let expanded = self
-                    .tree
-                    .rows
-                    .iter()
-                    .find(|r| r.path == row.path)
-                    .map_or(row.expanded, |r| r.expanded);
-                if expanded {
-                    self.expand_tree_folder(&row.path, false, cx);
-                    // An index row hidden by the collapse hands the
-                    // highlight to its folder.
-                    let inside = format!("{}/", row.path);
-                    if self
-                        .tree_index_entry
-                        .as_ref()
-                        .is_some_and(|entry| entry.starts_with(&inside))
-                    {
-                        self.tree_index_entry = None;
+                match tree_model::folder_activation(&self.tree, row, &self.vault.entries) {
+                    FolderActivation::Collapse => {
+                        self.expand_tree_folder(&row.path, false, cx);
+                        tree_model::clear_collapsed_index(&mut self.tree_index_entry, &row.path);
                     }
-                } else {
-                    self.expand_tree_folder(&row.path, true, cx);
-                    match reader_tree::folder_index(&row.path, &self.vault.entries) {
-                        reader_tree::FolderIndex::One(index) => {
-                            self.tree_index_entry = None;
-                            if self.selected_file() != index {
-                                self.open_note(&index, None, window, cx);
+                    FolderActivation::Expand(index) => {
+                        self.expand_tree_folder(&row.path, true, cx);
+                        match index {
+                            reader_tree::FolderIndex::One(index) => {
+                                self.tree_index_entry = None;
+                                if self.selected_file() != index {
+                                    self.open_note(&index, None, window, cx);
+                                }
                             }
+                            reader_tree::FolderIndex::Several => {
+                                self.link_notice = Some(
+                                    "This folder has more than one index note, so none was opened."
+                                        .into(),
+                                );
+                            }
+                            reader_tree::FolderIndex::None => {}
                         }
-                        reader_tree::FolderIndex::Several => {
-                            self.link_notice = Some(
-                                "This folder has more than one index note, so none was opened."
-                                    .into(),
-                            );
-                        }
-                        reader_tree::FolderIndex::None => {}
                     }
                 }
                 self.tree.cursor = Some(row.path.clone());
@@ -1519,27 +1394,26 @@ impl Reader {
                             shift,
                             alt_deep,
                             click_count,
-                        } => {
-                            if *control_or_platform || *shift {
-                                this.tree
-                                    .select_click(&row.path, *control_or_platform, *shift);
+                        } => match tree_model::click_row(
+                            &mut this.tree,
+                            row,
+                            *directory,
+                            *control_or_platform,
+                            *shift,
+                            *alt_deep,
+                            *click_count,
+                        ) {
+                            RowClick::FocusSelection => {
                                 this.tree_focus.focus(window, cx);
                                 cx.notify();
-                                return;
                             }
-                            this.tree.select_click(&row.path, false, false);
-                            if *alt_deep {
+                            RowClick::ToggleSubtree => {
                                 this.set_folder_subtree(&row.path, !row.expanded, window, cx);
-                            } else if *directory {
-                                match click_count {
-                                    1 => this.select_tree_folder(row, window, cx),
-                                    2 => this.activate_tree_row(row, window, cx),
-                                    _ => {}
-                                }
-                            } else {
-                                this.activate_tree_row(row, window, cx)
                             }
-                        }
+                            RowClick::SelectFolder => this.select_tree_folder(row, window, cx),
+                            RowClick::Activate => this.activate_tree_row(row, window, cx),
+                            RowClick::Ignore => {}
+                        },
                         SidebarTreeRowOp::OpenNewProject(folder) => {
                             this.open_new_project_dialog(Some(folder.clone()), window, cx)
                         }
@@ -1722,7 +1596,7 @@ impl Reader {
                     let observer = observer.clone();
                     let observed_root = observed_root.clone();
                     let observed_tree_rows = observed_tree_rows.clone();
-                    let (sticky, earlier_roots) = sticky_source.context(first);
+                    let next = sticky_source.context(first);
                     cx.defer(move |cx| {
                         let _ = observer.update(cx, |this, cx| {
                             if this.vault_root != observed_root
@@ -1731,19 +1605,11 @@ impl Reader {
                             {
                                 return;
                             }
-                            if this
-                                .tree_sticky
-                                .iter()
-                                .map(|r| &r.path)
-                                .ne(sticky.iter().map(|r| &r.path))
-                                || this
-                                    .tree_earlier_roots
-                                    .iter()
-                                    .map(|r| &r.path)
-                                    .ne(earlier_roots.iter().map(|r| &r.path))
-                            {
-                                this.tree_sticky = sticky;
-                                this.tree_earlier_roots = earlier_roots;
+                            if tree_model::update_sticky_context(
+                                &mut this.tree_sticky,
+                                &mut this.tree_earlier_roots,
+                                next,
+                            ) {
                                 cx.notify();
                             }
                         });

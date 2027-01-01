@@ -255,6 +255,7 @@ pub mod inbox;
 pub mod moves;
 pub mod recovery;
 pub mod tree_chrome;
+pub mod tree_model;
 
 fn write_collapsed<S: serde::Serializer>(
     sections: &BTreeSet<Section>,
