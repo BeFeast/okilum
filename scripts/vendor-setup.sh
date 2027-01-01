@@ -26,8 +26,8 @@ PATCHES="$ROOT/scripts/patches"
 verify_only=0
 [ "${1:-}" = "--verify" ] && verify_only=1
 
-# Canonical Markdown parser API patch; independently pinned and verified.
-python3 "$ROOT/scripts/comrak-setup.py" "$@"
+# Canonical and Reader Markdown parsers; independently pinned and verified.
+python3 "$ROOT/scripts/markdown-parsers-setup.py" "$@"
 python3 "$ROOT/scripts/velopack-setup.py" "$@"
 # Checksum-pinned GPUI 0.3.0 crates with the approved core, platform and renderer patches (#3938, #3957, #4407, #4442, #3563, #3564).
 python3 "$ROOT/scripts/gpui-0.3.0-setup.py" "$@"

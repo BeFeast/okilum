@@ -1,0 +1,48 @@
+--- a/src/tokenizer.rs
++++ b/src/tokenizer.rs
+@@ -459,0 +460,30 @@
++    /// Consume a run in a state that only consumes ordinary bytes and loops
++    /// back to itself. Leave virtual whitespace and state markers to the
++    /// normal dispatch, along with the byte at the end of this feed.
++    #[cfg(not(feature = "log"))]
++    fn consume_run(&mut self, end: usize, markers: &[u8]) {
++        if self.point.vs != 0 || self.point.index >= end {
++            return;
++        }
++        let bytes = &self.parse_state.bytes[self.point.index..end];
++        let mut stops = (1u128 << b'\r') | (1u128 << b'\n') | (1u128 << b'\t');
++        for &marker in markers {
++            if !marker.is_ascii() {
++                return;
++            }
++            stops |= 1u128 << marker;
++        }
++        let count = bytes
++            .iter()
++            .position(|&byte| byte.is_ascii() && stops & (1u128 << byte) != 0)
++            .unwrap_or(bytes.len());
++        if count == 0 {
++            return;
++        }
++        debug_assert!(self.consumed);
++        self.point.index += count;
++        self.point.column += count;
++        self.previous = Some(bytes[count - 1]);
++        self.current = None;
++    }
++
+@@ -733,0 +764,14 @@
++                #[cfg(not(feature = "log"))]
++                {
++                    use crate::state::Name as StateName;
++                    let markers = match name {
++                        StateName::ParagraphInside
++                        | StateName::DocumentFlowInside
++                        | StateName::ContentChunkInside => Some(&[][..]),
++                        StateName::DataInside => Some(tokenizer.tokenize_state.markers),
++                        _ => None,
++                    };
++                    if let Some(markers) = markers {
++                        tokenizer.consume_run(to.0, markers);
++                    }
++                }

@@ -300,8 +300,9 @@ class PruneWorkspaceArtifacts(unittest.TestCase):
 class CacheKey(unittest.TestCase):
     # Written out, not taken from the script: dropping an input there must fail here.
     REQUIRED = ("rust-toolchain.toml", "Cargo.lock", "Cargo.toml", "scripts/vendor-setup.sh",
-                "scripts/comrak-setup.py", "scripts/velopack-setup.py", "scripts/gpui-0.3.0-setup.py",
+                "scripts/markdown-parsers-setup.py", "scripts/velopack-setup.py", "scripts/gpui-0.3.0-setup.py",
                 "scripts/patches/0001-a.diff", "scripts/comrak/manifest.json", "scripts/comrak/reference-audit.diff",
+                "scripts/markdown/manifest.json", "scripts/markdown/tokenizer-runs.diff",
                 "scripts/velopack/manifest.json", "scripts/velopack/hidden-delta.diff",
                 "scripts/gpui-0.3.0/manifest.json", "scripts/ci/pool-pre-merge.sh",
                 "scripts/ci/shell-feature-combos.sh", "scripts/ci/prune-workspace-artifacts.py",
