@@ -7,9 +7,8 @@ use super::*;
 pub(super) use okilum_shell_platform::reader_untitled::{
     attachments, authoritative_document_name, content, create, create_typed, default_label,
     default_stem, document, document_extension, draft_folder, drafts_directory, home,
-    is_document_name, label, label_from_line, list, origin, retire, retired, save_closed_draft,
-    save_draft, suggested_name, sync_draft_file, typed_destination, Content, DraftFile, Listed,
-    Refused,
+    is_document_name, label, list, origin, retire, retired, save_closed_draft, save_draft,
+    suggested_name, sync_draft_file, typed_destination, Content, DraftFile, Listed, Refused,
 };
 
 pub(super) mod archive;
