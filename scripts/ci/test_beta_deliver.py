@@ -773,6 +773,71 @@ class Delivery(unittest.TestCase):
         self.assertEqual(events(), ['ready 7760', 'installed 7760'])
         self.assertIn('screen is locked', self.log())
 
+    def unlock_during_download(self, then=None):
+        """Lock the screen now and unlock it while the payload downloads."""
+        self.settings.screen_locked_override = '1'
+        download = D.download_payload
+
+        def unlocking(*args):
+            payload = download(*args)
+            self.settings.screen_locked_override = '0'
+            if then:
+                then()
+            return payload
+
+        self.patch('download_payload', unlocking)
+
+    def test_unlock_during_download_shows_countdown_before_quit(self):
+        events = self.record_events()
+        self.open_window()
+        self.unlock_during_download()
+        self.on_wait = lambda: self.assertEqual(self.signals, [])
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(self.prompts, [(7760, 15)])
+        self.assertEqual(self.signals, [[51058]])
+        self.assertEqual(len(self.launches), 1)
+        self.assertEqual(self.image.read_bytes(), self.payload)
+        self.assertEqual(events(), ['ready 7760', 'prompt 7760', 'installed 7760'])
+
+    def test_unlock_during_download_cancel_defers_without_quit(self):
+        events = self.record_events()
+        self.open_window()
+        self.unlock_during_download()
+        self.choice = 'later'
+        before = D.now()
+        self.assertEqual(self.deliver(), 'deferred by user')
+        self.assertEqual(self.prompts, [(7760, 15)])
+        self.assertEqual((self.signals, self.launches), ([], []))
+        self.assertEqual(self.image.read_bytes(), self.old)
+        until = D.deferred_until(self.settings, 7760)
+        self.assertAlmostEqual((until - before).total_seconds(), 3600, delta=10)
+        self.assertEqual(events(), ['ready 7760', 'prompt 7760', 'deferred 7760'])
+
+    def test_unlock_during_download_prompt_failure_still_installs(self):
+        events = self.record_events()
+        self.open_window()
+        self.unlock_during_download()
+        attempts = []
+
+        def broken_prompt(build, countdown=15):
+            attempts.append(build)
+            raise OSError('no compositor')
+
+        self.patch('open_prompt', broken_prompt)
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(attempts, [7760])
+        self.assertEqual(self.signals, [[51058]])
+        self.assertIn('prompt failed to start (no compositor)', self.log())
+        self.assertEqual(events(), ['ready 7760', 'installed 7760'])
+
+    def test_unlock_and_close_during_download_installs_without_prompt(self):
+        events = self.record_events()
+        self.open_window()
+        self.unlock_during_download(then=lambda: self.proc.exit(51058))
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual((self.prompts, self.signals, self.launches), ([], [], []))
+        self.assertEqual(events(), ['ready 7760', 'installed 7760'])
+
     def test_screen_locked_install_failure_emits_failed_without_prompt(self):
         events = self.record_events()
         self.open_window()

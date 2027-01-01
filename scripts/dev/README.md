@@ -304,7 +304,9 @@ One run:
    next check. If the screen is locked (Hyprland `ext-session-lock` via
    `hyprctl -j monitors`, systemd-logind `LockedHint`, or a running Wayland
    locker), installation starts immediately with no prompt window and no
-   countdown. If Okilum closes while the card is open, the card closes and
+   countdown. The lock is checked again after the download, just before Okilum
+   would be quit: if the screen was unlocked meanwhile, the normal card with its
+   countdown is shown first. If Okilum closes while the card is open, the card closes and
    installation starts. If the prompt fails to spawn, crashes, has no Wayland
    compositor, or misses its parent-side deadlines (10 s to show, countdown + 15 s
    to complete), delivery terminates any hung overlay, logs the concrete reason,

@@ -457,6 +457,7 @@ def quit_app(proc, lock, image, term_wait, monotonic=time.monotonic):
             close_pidfd(fd)
 
 
+SCREEN_UNLOCKED = 'screen unlocked'
 LOCKER_BINARIES = frozenset({'hyprlock', 'swaylock', 'gtklock', 'waylock'})
 
 
@@ -1432,10 +1433,10 @@ def deliver(settings, proc='/proc'):
     if not windows:
         return install_closed('not running')
 
-    def install_immediately(reason):
+    def install_immediately(reason, while_locked=False):
         log_line(settings, f'{reason}; installing build {build} immediately')
         try:
-            outcome = install_with_consent(settings, release, published, seen, proc, lock)
+            outcome = install_with_consent(settings, release, published, seen, proc, lock, while_locked)
         except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
             log_line(settings, f'build {build} failed: {error}')
             emit_event(settings, 'failed', build)
@@ -1446,7 +1447,10 @@ def deliver(settings, proc='/proc'):
         return outcome
 
     if screen_locked(settings, proc=proc):
-        return install_immediately('screen is locked')
+        outcome = install_immediately('screen is locked', while_locked=True)
+        if outcome != SCREEN_UNLOCKED:
+            return outcome
+        log_line(settings, f'screen was unlocked before Okilum was quit; asking about build {build}')
 
     def defer():
         until = now() + datetime.timedelta(seconds=settings.defer_seconds)
@@ -1525,7 +1529,10 @@ def show_prompt_error(child, timeout=60):
     return wait_for_prompt(child, lambda: True, total_timeout=timeout)
 
 
-def install_with_consent(settings, release, published, seen, proc, lock):
+def install_with_consent(settings, release, published, seen, proc, lock, while_locked=False):
+    """Install, quitting Okilum if it is open. With `while_locked` the locked
+    screen stands in for consent: return SCREEN_UNLOCKED instead of quitting
+    when the user is back."""
     build = release['build']
     # An in-app update or a shared build can land while the prompt is open.
     current = installed_build(settings.image, release)
@@ -1540,6 +1547,9 @@ def install_with_consent(settings, release, published, seen, proc, lock):
     windows = [w for w in gui_processes(proc, lock) if w['appimage'] == str(settings.image)]
     if not windows:
         return install(settings, release, payload, [], published, seen, 'closed', proc, lock)
+    # The download can take minutes: the user may have unlocked the screen since.
+    if while_locked and not screen_locked(settings, proc=proc):
+        return SCREEN_UNLOCKED
     quit_how = quit_app(proc, lock, settings.image, settings.term_wait)
     if quit_how == 'changed':
         note_once(settings, f'changed-{build}', f'build {build} waits: Okilum restarted while it was being quit; nothing sent')
