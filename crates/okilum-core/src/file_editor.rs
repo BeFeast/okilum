@@ -58,6 +58,7 @@ impl std::fmt::Display for UnconfirmedSave {
     }
 }
 impl std::error::Error for UnconfirmedSave {}
+pub use okilum_safe_write::PublishedPermissionsUnconfirmed;
 
 #[cfg(unix)]
 fn missing(error: &anyhow::Error) -> bool {
@@ -1355,6 +1356,7 @@ impl FileEditor {
         let (current, stamp) = self.read_current()?;
         let current: Text = current.into();
         if self.dirty() || self.draft.pending_input {
+            self.adopt_published_base(&current);
             if current == self.draft.base {
                 self.on_disk = stamp;
             }
@@ -1403,6 +1405,23 @@ impl FileEditor {
         }
         self.on_disk = stamp;
         Ok(Save::Saved)
+    }
+
+    /// A worker's save can publish its text and still fail afterwards, so this
+    /// editor never adopted it as its base (#4634). Disk bytes equal to that
+    /// confirmed publication are our own save, not an outside change.
+    fn adopt_published_base(&mut self, current: &Text) {
+        let Ok(receipt) = self.writes.receipt.lock() else {
+            return;
+        };
+        if let Some(receipt) = receipt.as_ref().filter(|receipt| {
+            receipt.generation >= self.base_generation
+                && receipt.generation <= self.generation
+                && receipt.base == *current
+        }) {
+            self.draft.base = receipt.base.clone();
+            self.base_generation = receipt.generation;
+        }
     }
 
     pub fn reload(&mut self) -> Result<()> {
@@ -1512,6 +1531,10 @@ impl FileEditor {
         Ok(())
     }
     fn save_before_exchange(&mut self, before_exchange: impl FnOnce()) -> Result<Save> {
+        self.save_using(|editor| editor.save_before_exchange_locked(before_exchange))
+    }
+    /// Order, journal and admit one save, then record what `publish` confirmed.
+    fn save_using(&mut self, publish: impl FnOnce(&mut Self) -> Result<Save>) -> Result<Save> {
         // An editor without ownership has nothing of its own to publish. A
         // clean navigation save touches nothing; an edit must own the note.
         if self.lock.is_none() {
@@ -1546,8 +1569,27 @@ impl FileEditor {
         } else {
             None
         };
-        let result = self.save_before_exchange_locked(before_exchange);
-        if matches!(result, Ok(Save::Saved)) {
+        let result = publish(self);
+        // The note holds our exact bytes although its permissions could not be
+        // confirmed. Record them as the base, or the next save and refresh
+        // would call our own publication an outside change (#4634). The draft
+        // stays pending, so it is kept until a later save is acknowledged.
+        let published = self.raw_transaction.is_none()
+            && result
+                .as_ref()
+                .is_err_and(|error| error.is::<PublishedPermissionsUnconfirmed>());
+        if published {
+            // A changed link keeps its old binding; the next save refuses it.
+            let _ = self.refresh_link_binding();
+            self.sync_draft_link();
+            self.draft.base = self.draft.text.clone();
+            self.draft.pending_input = true;
+            self.on_disk = None;
+            // Best effort: the journal written before publication still holds
+            // this text, and the save error is the outcome to report.
+            let _ = self.persist();
+        }
+        if published || matches!(result, Ok(Save::Saved)) {
             order.saved = Some((self.draft.base.clone(), self.on_disk, requested_generation));
             let receipt = SaveReceipt {
                 digest: Sha256::digest(self.base_bytes()).into(),
@@ -3784,6 +3826,89 @@ mod persistence_order_tests {
             assert!(take_work().flattened_bytes >= bytes - 7);
             pending.persist().unwrap();
         }
+    }
+}
+
+/// #4634: a save that published the text but could not confirm the note's
+/// permissions is our own write, never an outside change.
+#[cfg(test)]
+mod published_permissions_tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, FileEditor) {
+        let temp = tempfile::tempdir().unwrap();
+        let note = temp.path().join("Note.md");
+        let state = temp.path().join("drafts");
+        fs::write(&note, "base\n").unwrap();
+        let editor = FileEditor::open(&note, &state).unwrap();
+        (temp, note, state, editor)
+    }
+    /// An autosave worker that publishes, then fails on the permissions.
+    fn autosave_with_permission_failure(editor: &FileEditor, note: &Path) {
+        let error = editor
+            .save_copy()
+            .unwrap()
+            .save_using(|copy| {
+                fs::write(note, copy.text()).unwrap();
+                Err(anyhow::anyhow!("Published DACL differs from the source")
+                    .context(PublishedPermissionsUnconfirmed))
+            })
+            .unwrap_err();
+        assert!(error.is::<PublishedPermissionsUnconfirmed>(), "{error:#}");
+    }
+
+    #[test]
+    fn windows_issue4634_typing_after_permission_failure_saves_without_conflict() {
+        let (_temp, note, state, mut editor) = fixture();
+        editor.set_text("first\n".into()).unwrap();
+        autosave_with_permission_failure(&editor, &note);
+        // Only Windows reports a pending draft whose bytes are already on disk.
+        assert_eq!(
+            FileEditor::has_unsaved_draft(&note, &state).unwrap(),
+            cfg!(windows)
+        );
+        editor.set_text("first second\n".into()).unwrap();
+        let mut worker = editor.save_copy().unwrap();
+        assert_eq!(worker.save().unwrap(), Save::Saved);
+        assert_eq!(fs::read_to_string(&note).unwrap(), "first second\n");
+    }
+
+    #[test]
+    fn windows_issue4634_refresh_after_permission_failure_is_not_an_outside_change() {
+        let (_temp, note, _state, mut editor) = fixture();
+        editor.set_text("first\n".into()).unwrap();
+        autosave_with_permission_failure(&editor, &note);
+        editor.set_text("first second\n".into()).unwrap();
+        assert_eq!(editor.refresh_from_disk().unwrap(), Save::Saved);
+        assert_eq!(editor.text(), "first second\n");
+        assert_eq!(editor.base(), "first\n");
+        assert!(editor.dirty());
+    }
+
+    #[test]
+    fn windows_issue4634_outside_change_after_permission_failure_still_conflicts() {
+        let (_temp, note, _state, mut editor) = fixture();
+        editor.set_text("first\n".into()).unwrap();
+        autosave_with_permission_failure(&editor, &note);
+        editor.set_text("first second\n".into()).unwrap();
+        fs::write(&note, "external\n").unwrap();
+        assert_eq!(editor.refresh_from_disk().unwrap(), Save::Conflict);
+        assert_eq!(editor.save().unwrap(), Save::Conflict);
+        assert_eq!(fs::read_to_string(&note).unwrap(), "external\n");
+        assert_eq!(editor.text(), "first second\n");
+    }
+
+    #[test]
+    fn windows_issue4634_unchanged_draft_survives_reopen_and_is_acknowledged() {
+        let (_temp, note, state, mut editor) = fixture();
+        editor.set_text("first\n".into()).unwrap();
+        autosave_with_permission_failure(&editor, &note);
+        drop(editor);
+        let mut reopened = FileEditor::open(&note, &state).unwrap();
+        assert_eq!(reopened.text(), "first\n");
+        assert_eq!(reopened.save().unwrap(), Save::Saved);
+        assert!(!reopened.has_pending_revision());
+        assert!(!FileEditor::has_unsaved_draft(&note, &state).unwrap());
     }
 }
 

@@ -533,6 +533,35 @@ fn windows_save_administrators_owner_with_restricted_token() {
     assert_eq!(permissions(&preimage), before);
     assert!(fs::metadata(&path).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0);
 }
+/// #4634: a native permission failure after ReplaceFileW is our own
+/// publication; typing on must not turn it into an outside change.
+#[test]
+fn windows_editor_permission_failure_after_publication_is_not_a_conflict() {
+    use crate::file_editor::{FileEditor, PublishedPermissionsUnconfirmed, Save};
+    let fixture = Fixture::new();
+    let note = fixture.root.join("unconfirmed.md");
+    fs::write(&note, "base\r\n").unwrap();
+    let mut editor = FileEditor::open(&note, &fixture.state.join("drafts")).unwrap();
+    editor.set_text("first\r\n".into()).unwrap();
+    // OWNER RIGHTS without WRITE_DAC: the DACL differs and cannot be restored,
+    // while the published bytes stay readable and writable.
+    let sddl = format!("O:{}D:P(A;;FRFW;;;WD)(A;;FR;;;OW)", fixture.sid_text);
+    after_replace_for_test(note.file_name().unwrap(), move |path| {
+        set_named_security(path, &sddl, PROTECTED_DACL_SECURITY_INFORMATION);
+    });
+    let error = editor.save_copy().unwrap().save().unwrap_err();
+    assert!(error.is::<PublishedPermissionsUnconfirmed>(), "{error:#}");
+    assert_eq!(fs::read_to_string(&note).unwrap(), "first\r\n");
+    editor.set_text("first second\r\n".into()).unwrap();
+    assert_eq!(editor.refresh_from_disk().unwrap(), Save::Saved);
+    assert_eq!(editor.text(), "first second\r\n");
+    fs::write(&note, "external\r\n").unwrap();
+    assert_eq!(
+        editor.refresh_from_disk().unwrap(),
+        Save::Conflict,
+        "a real outside change is still a conflict"
+    );
+}
 #[test]
 fn windows_editor_administrators_owner_rename_preserves_access_and_links() {
     use crate::{

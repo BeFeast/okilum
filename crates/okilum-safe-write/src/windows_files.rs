@@ -1099,10 +1099,11 @@ impl PreparedReplacement<'_> {
         // ReplaceFileW can add an explicit grant for the displaced owner when
         // fallback ownership differs. Restore only the DACL, through a handle
         // checked against this publication; never change owner or group here.
-        source_security.restore_dacl_checked(&path, &committed).context(
-            "The replacement completed but exact source permissions could not be confirmed; retain draft and recovery files",
-        )?;
+        let permissions = source_security.restore_dacl_checked(&path, &committed);
+        // The bytes are published either way, so flush them before reporting
+        // a permission failure as a completed publication.
         committed.sync_all().context("The replacement completed but durability could not be confirmed; retain draft and recovery files")?;
+        permissions.context(crate::PublishedPermissionsUnconfirmed)?;
         Ok(Replacement::Saved { preimage: backup })
     }
 }

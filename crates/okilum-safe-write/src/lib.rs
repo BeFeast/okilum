@@ -47,6 +47,21 @@ impl std::fmt::Display for StagingChanged {
 
 impl std::error::Error for StagingChanged {}
 
+/// The proposed bytes were published and verified at the public name, but its
+/// permissions could not be confirmed to match the replaced file. This is not
+/// an outside change: the caller must keep draft and recovery files, and may
+/// treat the published bytes as its own (#4634).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishedPermissionsUnconfirmed;
+
+impl std::fmt::Display for PublishedPermissionsUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The replacement completed but exact source permissions could not be confirmed; retain draft and recovery files")
+    }
+}
+
+impl std::error::Error for PublishedPermissionsUnconfirmed {}
+
 #[cfg(unix)]
 pub(crate) fn stderr_best_effort(args: std::fmt::Arguments<'_>) {
     use std::io::Write as _;
