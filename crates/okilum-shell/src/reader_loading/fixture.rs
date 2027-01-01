@@ -458,7 +458,7 @@ macro_rules! reader_fields {
             &self.0.note_encoding
         }
         pub fn quick_open_rows(&self) -> &Vec<okilum_core::SearchHit> {
-            &self.0.quick_open.rows
+            &self.0.quick_open.model.rows
         }
         pub fn link_notice(&self) -> Option<&str> {
             self.0.link_notice.as_deref()

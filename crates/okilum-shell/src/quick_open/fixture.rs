@@ -250,11 +250,13 @@ impl QuickOpenReader {
     }
 
     pub fn is_full_text(&self, visual: &VisualTestContext) -> bool {
-        self.entity.read_with(visual, |v, _| v.quick_open.full_text)
+        self.entity
+            .read_with(visual, |v, _| v.quick_open.model.full_text)
     }
 
     pub fn is_running(&self, visual: &VisualTestContext) -> bool {
-        self.entity.read_with(visual, |v, _| v.quick_open.running)
+        self.entity
+            .read_with(visual, |v, _| v.quick_open.model.is_running())
     }
 
     pub fn has_accept_when_ready(&self, visual: &VisualTestContext) -> bool {
@@ -269,31 +271,32 @@ impl QuickOpenReader {
 
     pub fn scope_filter(&self, visual: &VisualTestContext) -> FileFilter {
         self.entity
-            .read_with(visual, |v, _| v.quick_open.scope.filter())
+            .read_with(visual, |v, _| v.quick_open.model.scope.filter())
     }
 
     pub fn message(&self, visual: &VisualTestContext) -> String {
         self.entity
-            .read_with(visual, |v, _| v.quick_open.message.clone())
+            .read_with(visual, |v, _| v.quick_open.model.message.clone())
     }
 
     pub fn result_query(&self, visual: &VisualTestContext) -> String {
         self.entity
-            .read_with(visual, |v, _| v.quick_open.result_query.clone())
+            .read_with(visual, |v, _| v.quick_open.model.result_query.clone())
     }
 
     pub fn result_root(&self, visual: &VisualTestContext) -> Option<PathBuf> {
         self.entity
-            .read_with(visual, |v, _| v.quick_open.result_root.clone())
+            .read_with(visual, |v, _| v.quick_open.model.result_root.clone())
     }
 
     pub fn selected(&self, visual: &VisualTestContext) -> usize {
-        self.entity.read_with(visual, |v, _| v.quick_open.selected)
+        self.entity
+            .read_with(visual, |v, _| v.quick_open.model.selected)
     }
 
     pub fn set_selected(&self, ix: usize, visual: &mut VisualTestContext) {
         self.entity.update(visual, |v, _| {
-            v.quick_open.selected = ix;
+            v.quick_open.model.selected = ix;
         });
     }
 
@@ -326,12 +329,12 @@ impl QuickOpenReader {
 
     pub fn rows(&self, visual: &VisualTestContext) -> Vec<SearchHit> {
         self.entity
-            .read_with(visual, |v, _| v.quick_open.rows.clone())
+            .read_with(visual, |v, _| v.quick_open.model.rows.clone())
     }
 
     pub fn snippets(&self, visual: &VisualTestContext) -> Vec<PlainSnippet> {
         self.entity
-            .read_with(visual, |v, _| v.quick_open.snippets.clone())
+            .read_with(visual, |v, _| v.quick_open.model.snippets.clone())
     }
 
     pub fn palette_rows(&self, visual: &VisualTestContext) -> Vec<String> {
@@ -360,7 +363,7 @@ impl QuickOpenReader {
                         PaletteItem::VaultDashboard => {
                             okilum_shell_kit::quick_open::VAULT_DASHBOARD_LABEL.into()
                         }
-                        PaletteItem::File(ix) => v.quick_open.rows[*ix].path.clone(),
+                        PaletteItem::File(ix) => v.quick_open.model.rows[*ix].path.clone(),
                     };
                     format!("{}: {what}", section.label())
                 })
@@ -374,7 +377,7 @@ impl QuickOpenReader {
     ) -> (Vec<String>, usize, usize) {
         self.entity.read_with(visual, |v, _| {
             let items = v.palette_items();
-            let rows = v.quick_open.rows.len();
+            let rows = v.quick_open.model.rows.len();
             let selectors = items
                 .iter()
                 .enumerate()
@@ -425,7 +428,7 @@ impl QuickOpenReader {
         self.entity.update_in(visual, |v, window, cx| {
             v.loading = None;
             v.vault = vault;
-            v.quick_open.remember(remember);
+            v.quick_open.model.remember(remember);
             v.open_quick_open(false, window, cx);
         });
     }

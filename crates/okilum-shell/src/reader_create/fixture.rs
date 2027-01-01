@@ -407,7 +407,7 @@ impl CreateReader {
 
     pub fn quick_open_has_row(&self, path: &str, visual: &VisualTestContext) -> bool {
         self.entity.read_with(visual, |r, _| {
-            r.quick_open.rows.iter().any(|row| row.path == path)
+            r.quick_open.model.rows.iter().any(|row| row.path == path)
         })
     }
 

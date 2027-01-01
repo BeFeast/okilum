@@ -29,7 +29,7 @@ impl Reader {
     /// Something that «Clear recent notes» would remove.
     pub(super) fn has_recents(&self) -> bool {
         !self.sidebar.recent.is_empty()
-            || !self.quick_open.recent.is_empty()
+            || !self.quick_open.model.recent.is_empty()
             || self.recent_switcher.has_history(&self.vault_root)
             || self
                 .sidebar
@@ -53,7 +53,7 @@ impl Reader {
                 .as_mut()
                 .map(|archive| std::mem::take(&mut archive.recent))
                 .unwrap_or_default(),
-            switcher: std::mem::take(&mut self.quick_open.recent),
+            switcher: std::mem::take(&mut self.quick_open.model.recent),
             documents: self.recent_switcher.clear_history(&self.vault_root),
         };
         self.save_sidebar(cx);
@@ -124,13 +124,13 @@ impl Reader {
         {
             archive.recent = cleared.archive;
         }
-        let newer = std::mem::take(&mut self.quick_open.recent);
+        let newer = std::mem::take(&mut self.quick_open.model.recent);
         let mut switcher = cleared.switcher;
         switcher.retain(|path| !newer.contains(path));
         switcher.extend(newer);
         let excess = switcher.len().saturating_sub(SWITCHER_KEPT);
         switcher.drain(..excess);
-        self.quick_open.recent = switcher;
+        self.quick_open.model.recent = switcher;
         self.recent_switcher.restore_history(cleared.documents);
         self.save_sidebar(cx);
         cx.notify();

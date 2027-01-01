@@ -1,8 +1,8 @@
 //! Quick Open result presentation: section assembly, title/location/snippet
 //! formatting, and row rendering helpers (#3516, epic #3241).
 //!
-//! Indexing, search orchestration, entity state, key handling and landing stay
-//! in `okilum-shell::quick_open`.
+//! Query policy and state live in `quick_open_model`; GPUI event handling and
+//! landing stay in `okilum-shell::quick_open`.
 use crate::projects_picker::{activity_badge, avatar_slot, picker::Row as ProjectRow, row_icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{

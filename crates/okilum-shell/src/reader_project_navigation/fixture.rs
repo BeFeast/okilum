@@ -249,7 +249,7 @@ macro_rules! read_accessors {
                 self.reader.quick_open.open
             }
             pub fn quick_open_rows(&self) -> Vec<String> {
-                self.reader.quick_open.rows.iter().map(|hit| hit.path.clone()).collect()
+                self.reader.quick_open.model.rows.iter().map(|hit| hit.path.clone()).collect()
             }
             pub fn palette_items(&self) -> Vec<(PaletteSection, PaletteItem)> {
                 self.reader.palette_items()
