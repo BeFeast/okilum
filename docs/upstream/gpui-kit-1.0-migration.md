@@ -1,12 +1,12 @@
 # GPUI Kit 1.0.0 + GPUI 0.3.0 migration audit (#1814)
 
-Slice 1 of [#1814](https://git.oklabs.uk/BeFeast/okilum/issues/1814)
-([#3937](https://git.oklabs.uk/BeFeast/okilum/issues/3937)). It records how the
-vendor patch stack meets the direct migration target. Nothing in the build
-changes here: the pin stays `928c3eb7`, `gpui-pre*` stays 0.3.3, and
-`Cargo.toml` / `Cargo.lock` are untouched.
+The slice 1 audit for [#1814](https://git.oklabs.uk/BeFeast/okilum/issues/1814)
+([#3937](https://git.oklabs.uk/BeFeast/okilum/issues/3937)) compares the vendor
+stack at the old pin with the migration target. [#3965](https://git.oklabs.uk/BeFeast/okilum/pulls/3965)
+landed GPUI Kit 1.0.0 and GPUI 0.3.0 on 2026-12-17. The S6 section below records
+verification after that switch.
 
-| | Current | Target |
+| | Pre-migration pin | Migration target |
 |---|---|---|
 | Kit | `longbridge/gpui-kit` `928c3eb7` + `scripts/patches/*.diff` | [`v1.0.0`](https://github.com/longbridge/gpui-kit/releases/tag/v1.0.0) `9c586e3a` (1 264 commits later) |
 | GPUI | `gpui-pre*` 0.3.3 crates + `scripts/patches/gpui-pre*/` | official GPUI 0.3.0 crates from [`zed-industries/gpui`](https://github.com/zed-industries/gpui) `531fd5df` |
@@ -15,6 +15,8 @@ Kit 1.0.0 already depends on official GPUI 0.3.0, so the two move together.
 There is no intermediate step through `gpui-pre 0.3.12`.
 
 ## Reproduce
+
+Run the audit from the slice 1 revision (`168d558a3`).
 
 ```sh
 python3 scripts/gpui-kit-1.0-audit.py --write-doc docs/upstream/gpui-kit-1.0-migration.md
@@ -97,19 +99,28 @@ patches landed since: 0190 and 0191, Read-mode spelling. The file-level result
 
 ## S6 verification (#3942)
 
-Done on 2026-12-17 against `main` after the #3965 merge (`7d23a3c1c`). Linux and
-CI are verified. M4 native checks (Metal, startup, UI zoom, external drops) and
-Windows desktop checks (DirectX, startup, UI zoom, drops) are still pending, so
-#1814 stays open.
+Initial evidence was recorded on 2026-12-17 after the #3965 merge
+(`7d23a3c1c`), in [`17cc5969d`](https://git.oklabs.uk/BeFeast/okilum/commit/17cc5969d1483710bf140297e26d507661767448).
+The original commands, sample counts and CI run numbers are in the
+[initial S6 report](https://git.oklabs.uk/BeFeast/okilum/issues/3942#issuecomment-120565).
+The follow-up below reconciles that record with later platform checks and
+published betas. #3942 and #1814 remain open.
 
-**Linux acceptance** (`scripts/verify` on okilum-dev): all 7 scenarios pass.
-They are `reader-basic`, `hr-ornament`, `ui-zoom-step` and the four
-`live-preview-*` scenarios, with 20 of 20 new-pair runs green. `acceptance/` has
-no external-drop scenario. Linux drops are covered by the Linux external drops
-CI job, which runs the five `external_drop_*` controls and the paste-router test.
+**Initial Linux acceptance.** Seven scenarios passed in 20 of 20 runs:
+`reader-basic`, `hr-ornament`, `ui-zoom-step` and four Live Preview scenarios.
+The external-drop CI job ran five `external_drop_*` controls and the paste-router
+test. [#4115](https://git.oklabs.uk/BeFeast/okilum/pulls/4115) subsequently added
+`live-preview-external-drop`. It drove a native Wayland selection from a
+separate GTK process and failed before the fix, then passed with it.
 
-**Betas.** The Linux AppImage was built, smoke-tested and signed on
-`7d23a3c1c`, and macOS was notarized and released as `macos-stable-48028`.
+**Initial beta builds.** The S6 report records Linux AppImage smoke and signing
+on `7d23a3c1c`, the notarized macOS build 48028 and the Windows build 48063
+on `8a3c8eac7`. The publication records identify
+[Linux AppImage 8597](https://updates.befeast.com/okilum/linux/builds/8597/release.json),
+[macOS 48028](https://updates.befeast.com/okilum/releases/7d23a3c1cc8e03fa0c3adc81c2ec4c4208fbd259/macos/beta/notes.json)
+and [Windows 48063](https://updates.befeast.com/okilum/releases/8a3c8eac7db8d0bef24640801a1143e2090b3282/windows/beta/notes.json).
+The Windows build later reproduced a process with no first window in
+[#4009](https://git.oklabs.uk/BeFeast/okilum/issues/4009).
 Three CI breaks on the new pair, or exposed by it, were fixed on `main`:
 
 - The cross-compiled Windows beta still looked up `gpui-pre-windows` 0.3.3 to
@@ -134,16 +145,65 @@ the merge.
 | First frame, first launch after a build | 0.915 s (median, n=3) | 0.924 s (median, n=7) |
 | First frame, warm binary | 0.56–0.59 s | 0.74–1.08 s (n=4, falling run by run) |
 
-Rebuild time, acceptance time and first frame after a build show no
-regression. The warm-launch gap is not settled. The pool shares slot targets
-with other lanes, so the old pin has only one same-session warm sample. A clean
-answer needs at least five warm launches per pin on one pinned slot. Slow first
-launches after a build (7–13 s) happen on both pins.
+The sampled rebuild and Reader acceptance times were lower on the new pair;
+the first-frame medians after a build were 9 ms apart. The old pin has only
+one same-session warm sample in that run. Slow first launches after a build
+(7–13 s) occurred on both pins. The follow-up below measures warm launches
+from the published betas.
 
 Old-base branches cannot run `scripts/verify` on a slot that has already built
 the new pair. `vendor-setup.sh` from before #3965 does not reset the patched Kit
-tree before it checks out `928c3eb7`, so these branches must rebase. The full
-report, with run URLs and the M4/Windows checklist, is in the #3942 comment.
+tree before it checks out `928c3eb7`. To compare the historical pins within
+one slot, use an independent vendor tree for each revision.
+
+### Follow-up through 2027-01-01
+
+| Platform | Published beta observed | Runtime evidence and remaining checks |
+|---|---|---|
+| Linux x86-64 | AppImage **0.1.8939**, source `f3372a62c425374642cdbe59f06f6e39ae1af98f`, publication build 51301. SHA-256, detached signature and embedded build identity verified. [AppImage](https://updates.befeast.com/okilum/linux/builds/8939/Okilum-x86_64.AppImage), [publication](https://git.oklabs.uk/BeFeast/okilum/actions/runs/46301), [producer](https://github.com/BeFeast/okilum/actions/runs/53070081170). | Historical S6 zoom passed. The owner lane also verified restored zoom on Linux beta 8874 and ran a floating-window control on the rig. [#3244](https://git.oklabs.uk/BeFeast/okilum/issues/3244#issuecomment-145904) |
+| macOS arm64 | Beta **0.1.51288**, source `cf1912186e4779d7e346708e98e4cd9f803a10b2`. The Sparkle appcast marks it beta, and the Forgejo tag uses the `macos-stable-` prefix. The zip passed its CRC checks and contains the expected arm64 bundle and version. [Appcast](https://updates.befeast.com/okilum/appcast.xml), [notarized release](https://git.oklabs.uk/BeFeast/okilum/releases/tag/macos-stable-51288). | M4 Sprint 48420 displayed its first window, rendered Reader in Light and Dark, and passed UI zoom from 1.00 to 1.10 and back. On 48425 the original image showcase rendered in both themes and all five AppKit payload types persisted. Drop placement followed the caret. [M4 S6](https://git.oklabs.uk/BeFeast/okilum/issues/3942#issuecomment-122819), [image retest](https://git.oklabs.uk/BeFeast/okilum/issues/4108#issuecomment-122888), [drop retest](https://git.oklabs.uk/BeFeast/okilum/issues/4111#issuecomment-122889) |
+| Windows x64 | Beta **0.1.51303**, source `f3372a62c425374642cdbe59f06f6e39ae1af98f`. The full Velopack package's SHA-256 matches the feed, and the package contains the GUI executable and GPUI DirectX shader source. [Publication record](https://updates.befeast.com/okilum/releases/f3372a62c425374642cdbe59f06f6e39ae1af98f/windows/beta/notes.json), [full package](https://updates.befeast.com/okilum/windows/beta/BeFeast.Okilum-0.1.51303-beta-full.nupkg). | The #4009 owner recorded ten cold launches on beta 51042 after updating from 50839, each showing a window within 0.7 s. Native DirectX rendering, zoom and OLE drops still require desktop evidence. [First-window retest](https://git.oklabs.uk/BeFeast/okilum/issues/4009#issuecomment-145187) |
+
+On a disposable Wayland build slot, published AppImage 8939 passed
+`hr-ornament`, all four original Live Preview scenarios,
+`live-preview-panel-clicks`, `live-preview-external-drop` and
+`live-preview-drop-position`. The GTK selection inserted the visible
+`DropMarker` in two runs. `reader-basic` passed on the diagnostic rerun with
+both the AppImage wrapper and the extracted AppRun. Two earlier wrapped runs
+reached the first frame and passed the Reader OCR assertion, then failed in
+teardown. The diagnostic rerun traced the intermittent connection-aborted
+error to Python's temporary-directory cleanup.
+
+**Linux warm first frame.** One disposable four-vCPU Wayland slot ran
+`scripts/verify reader-basic` against the pre-extracted payloads from signed
+[beta 8596](https://updates.befeast.com/okilum/linux/builds/8596/release.json)
+(`b771d9ff6`, old pin) and
+[beta 8597](https://updates.befeast.com/okilum/linux/builds/8597/release.json)
+(`7d23a3c1c`, new pair). Both builds used the same scenario and fresh isolated
+profiles. After one warm-up per build, twelve trials per build alternated order
+in pairs. Two 8597 trials hit the rig cleanup error after the Reader assertion
+and are excluded from the summary.
+
+| Build | Completed trials | First frame, observed median (range) | In-app first frame, median (range) |
+|---|---:|---:|---:|
+| 8596 | 12 | 206.5 ms (205–768) | 189.5 ms (165.2–715.8) |
+| 8597 | 10 | 205.5 ms (204–260) | 191.4 ms (164.5–217.6) |
+
+The medians differ by under 2 ms on this rig. The observed metric polls the
+first-frame diagnostic every 50 ms. These samples cover warm payload launch
+and the same Reader content. The December build, end-to-end Reader acceptance
+and first-launch measurements remain the separate historical series above.
+
+The M4 same-session comparison used Development 47382 (old pin) and 48420
+(new pair) with fresh profiles and three repeat launches per build. Median
+first frame was 147.53 ms versus 165.75 ms. The builds also differ in source
+outside the vendor pair. On Development 49376, real-vault restart reached
+document paint in a median of 358 ms, with 0 of 12 within 300 ms.
+[#4107](https://git.oklabs.uk/BeFeast/okilum/issues/4107#issuecomment-130507)
+tracks that budget. [#3797](https://git.oklabs.uk/BeFeast/okilum/issues/3797#issuecomment-129782)
+records the separate updater evidence. A cold M4 comparison against the old
+pin, complete M4 and Windows speed-budget measurements, and fresh desktop
+checks on the published builds still require the respective device sessions.
 
 ## Generated audit
 
