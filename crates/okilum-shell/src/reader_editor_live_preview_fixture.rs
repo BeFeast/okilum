@@ -452,19 +452,19 @@ impl ReaderMut<'_, '_> {
         self.cx.notify();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn set_diagnostics_trace(&mut self, trace: Option<(PathBuf, PathBuf)>) {
         self.reader.loading.as_mut().unwrap().opts.diagnostics =
             trace.map(|(state, vault)| reader_diagnostics::Trace::new(Some(state), Some(vault)));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn install_editor_latency_diagnostics(&mut self, enabled: bool, window: &mut Window) {
         self.reader
             .live_preview_install_latency_diagnostics(enabled, window, self.cx);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn has_latency_subscriptions(&self) -> bool {
         self.reader.live_preview_has_latency_subscriptions()
     }

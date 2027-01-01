@@ -66,7 +66,7 @@ pub(super) struct LivePreview {
     agent_imports: Cell<bool>,
     code_font: std::cell::RefCell<SharedString>,
     syntax_theme: std::cell::RefCell<Option<Arc<gpui_component::highlighter::HighlightTheme>>>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     latency_subscriptions: Option<(Subscription, Subscription, Subscription, Subscription)>,
     #[cfg(any(test, feature = "reader-test-support"))]
     worker_reports: Vec<okilum_core::open_diagnostics::Report>,
@@ -141,7 +141,7 @@ impl LivePreview {
             agent_imports: Cell::new(false),
             code_font: Default::default(),
             syntax_theme: Default::default(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             latency_subscriptions: None,
             #[cfg(any(test, feature = "reader-test-support"))]
             worker_reports: Vec::new(),
@@ -377,7 +377,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.install_editor_latency_diagnostics(
             std::env::var("OKILUM_EDITOR_LATENCY_DIAGNOSTICS").as_deref() == Ok("1"),
             window,
@@ -720,30 +720,12 @@ impl Reader {
     }
 }
 
-// Linux & macOS. Matches Python's time.monotonic_ns() (CLOCK_MONOTONIC on Linux,
-// CLOCK_UPTIME_RAW / mach_absolute_time on macOS); diagnostic writer latency and
-// wall-clock adjustments are excluded from the samples.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn latency_now_ns() -> u64 {
-    #[cfg(target_os = "linux")]
-    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
-    #[cfg(target_os = "macos")]
-    const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
-    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: clock_gettime initializes the correctly sized writable timespec.
-    let result = unsafe { libc::clock_gettime(CLOCK, time.as_mut_ptr()) };
-    assert_eq!(result, 0, "editor diagnostic monotonic clock failed");
-    // SAFETY: successful clock_gettime initialized time.
-    let time = unsafe { time.assume_init() };
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
-}
-
 /// The last traced (source stamp, presentation epoch, limited) identity.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 type LastClassification =
     Rc<Cell<Option<(okilum_shell_editor::projection::SourceStamp, u64, bool)>>>;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl Reader {
     fn install_editor_latency_diagnostics(
         &mut self,
@@ -779,7 +761,7 @@ impl Reader {
         let key_host = live_host;
         let handle = window.window_handle();
         let key = cx.intercept_keystrokes(move |_, event_window, app| {
-            let received_ns = latency_now_ns();
+            let received_ns = super::latency::now_ns();
             if event_window.window_handle() != handle {
                 return;
             }
@@ -804,7 +786,7 @@ impl Reader {
                     stamp: input.read(cx).source_stamp(),
                     reason: okilum_shell_editor::projection::SourceMutationReason::Edit,
                 };
-                let mutation_ns = latency_now_ns();
+                let mutation_ns = super::latency::now_ns();
                 // One event can yield one measured mutation. Programmatic/IME
                 // changes without a matching preceding key stay unmeasured.
                 let key_ns = key_received
@@ -890,7 +872,7 @@ impl Reader {
             },
             serde_json::json!({"document": stamp.document, "generation": stamp.generation,
                 "presentation_epoch": epoch, "limited": limited,
-                "monotonic_ns": latency_now_ns()}),
+                "monotonic_ns": super::latency::now_ns()}),
         );
         if !limited {
             self.trace_editor_latency_frame(
@@ -925,10 +907,10 @@ impl Reader {
             // Phase stamps for the breakdown (#3564): the frame that carries
             // the change starts now; a foreground task queued here first runs
             // once that frame's draw/present has returned to the event loop.
-            let frame_ns = latency_now_ns();
+            let frame_ns = super::latency::now_ns();
             let presented = Rc::new(Cell::new(0));
             let presented_at = presented.clone();
-            cx.spawn(async move |_, _| presented_at.set(latency_now_ns()))
+            cx.spawn(async move |_, _| presented_at.set(super::latency::now_ns()))
                 .detach();
             cx.on_next_frame(window, move |this, _, cx| {
                 let matching = this.pane.editing.as_ref().filter(|e| e.input == input);
@@ -970,7 +952,7 @@ impl Reader {
                     "presentation_epoch": epoch,
                     "mutation_ns": mutation_ns, "key_received_ns": key_ns,
                     "key_boundary": "gpui-before-key-bindings-and-text-input",
-                    "monotonic_ns": latency_now_ns(),
+                    "monotonic_ns": super::latency::now_ns(),
                     "frame_start_ns": frame_ns, "presented_ns": presented.get(),
                     "live": live, "limited": limited,
                 }));
@@ -993,7 +975,7 @@ impl Reader {
         super::ime_guard::IME_SETTLE
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn live_preview_has_latency_subscriptions(&self) -> bool {
         self.pane
             .editing
@@ -1004,7 +986,7 @@ impl Reader {
             .is_some()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn live_preview_install_latency_diagnostics(
         &mut self,
         enabled: bool,
