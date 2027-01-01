@@ -890,6 +890,7 @@ class SprintQuitTests(ProcessFixtures, unittest.TestCase):
             overrides = dict(MOCK_STATE=str(state), MOCK_QUIT=quit, MOCK_IDLE=idle, MOCK_STOPS_ON=stops_on,
                              MOCK_FOREGROUND='okilum', MOCK_EXIT_AFTER=str(mock.pop('exit_after', 3)))
             overrides.update({'MOCK_' + key.upper(): str(value) for key, value in mock.items()})
+            overrides.setdefault('OKILUM_SPRINT_IDLE_NEEDED', '600')
             overrides.update(env_extra or {})
             env = fixture_env(state, tools, **overrides)
             command = ('set -Eeuo pipefail\nreporter="$MOCK_STATE/reporter.py"\n' + QUIT_MOCKS + quit_block() +
@@ -1022,7 +1023,7 @@ class SprintQuitTests(ProcessFixtures, unittest.TestCase):
             with self.subTest(foreground=foreground):
                 result, calls, sleeps, processes, events = self.run_call(
                     self.APP, call='close_for_replacement', foreground=foreground,
-                    stops_on='TERM', env_extra={'OKILUM_SPRINT_NO_LAUNCH': '1'})
+                    stops_on='TERM', env_extra={'OKILUM_SPRINT_NO_LAUNCH': '1', 'OKILUM_SPRINT_IDLE_NEEDED': '0'})
                 self.assertIn('RESULT=75', result.stdout, result.stderr)
                 self.assertEqual((calls, sleeps, events, processes), ([], [], '', self.APP))
 
@@ -1556,7 +1557,7 @@ class SprintTargetAndSwapTests(ProcessFixtures, unittest.TestCase):
         return fixture_run(state, ['bash', '-c', script], env=run_env, capture_output=True, text=True, timeout=30)
 
     @contextlib.contextmanager
-    def sprint_flow(self, lease_rc=None, worker_rc=None):
+    def sprint_flow(self, lease_rc=None, worker_rc=None, idle_needed='600'):
         # Execute the actual entry point while modeling the signed build and Mac commands.
         with tempfile.TemporaryDirectory() as directory, endpoint() as (url, _):
             home = Path(directory).resolve()
@@ -1744,6 +1745,7 @@ if [[ ${{2:-}} == --wait-for-sparkle ]]; then
     exec {shlex.quote(sys.executable)} "$HOME/fast-sparkle.py" "$@"
 fi
 if [[ ${{2:-}} == --app-activity ]]; then
+    echo activity-probe >> "$HOME/events"
     test ! -e "$HOME/queue-held" && echo queue-free >> "$HOME/events"
     /usr/bin/env {shlex.quote(sys.executable)} "$HOME/check-locks.py"
     if [[ -e $HOME/user-quits ]]; then rm -f "$HOME/app-open"; fi
@@ -1782,6 +1784,9 @@ exec {shlex.quote(sys.executable)} "$@"
                        OKILUM_SIGNING_IDENTITY='Developer ID Application: Sprint Fixture (TESTTEAM01)',
                        OKILUM_SPRINT_IDLE_WAIT='0', SPRINT_TEST_LEASE_RC=str(lease_rc or ''),
                        SPRINT_TEST_WORKER_RC=str(worker_rc or ''))
+            if idle_needed is not None:
+                env['OKILUM_SPRINT_IDLE_NEEDED'] = idle_needed
+
             def run(wrapped=False, no_launch=False, wait=False, start=fixture_run, **options):
                 command = ['bash', str(script), 'fix/test']
                 if wrapped:
@@ -1790,6 +1795,29 @@ exec {shlex.quote(sys.executable)} "$@"
                 return start(home, command, text=True, env=dict(env, OKILUM_SPRINT_NO_LAUNCH=str(int(no_launch)),
                                                                 OKILUM_SPRINT_WAIT_FOR_CLOSE=str(int(wait))), **options)
             yield home, app, work / 'next-Okilum.app', run
+
+    def test_default_replaces_an_open_okilum_on_an_active_mac_and_reopens_it(self):
+        with self.sprint_flow(idle_needed=None) as (home, app, _, run):
+            result = run()
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn('Okilum quit.', output)
+            self.assertIn('Okilum was open before the Sprint and is open again.', output)
+            self.assertNotIn('Sprint deferred:', output)
+            events = (home / 'events').read_text().splitlines()
+            self.assertNotIn('activity-probe', events)
+            self.assertLess(events.index('quit'), events.index('reopen'), events)
+            self.assertEqual((home / 'opened').read_text().split(), ['built-101'])
+            self.assertEqual((app / 'Contents/marker').read_text(), 'built-101')
+
+    def test_default_windowless_run_leaves_an_open_okilum_running(self):
+        with self.sprint_flow(idle_needed=None) as (home, app, _, run):
+            result = run(no_launch=True)
+            self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+            self.assertTrue((home / 'app-open').exists())
+            self.assertEqual((app / 'Contents/marker').read_text(), 'installed-100')
+            events = (home / 'events').read_text().splitlines()
+            self.assertTrue({'quit', 'reopen', 'activity-probe'}.isdisjoint(events), events)
 
     def test_fresh_build_executes_both_cache_trims_and_assembles_signed_bundle(self):
         with self.sprint_flow() as (home, app, _, run):

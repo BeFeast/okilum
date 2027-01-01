@@ -1916,11 +1916,9 @@ sprint_bundle_tool() {
 }
 # Close the installed app before its bundle is replaced (Oleg, 14.11), the same
 # way as the Linux beta delivery (scripts/dev/okilum-beta-deliver.py):
-# - an open Okilum is left alone while anyone uses the Mac: nothing is sent, not
-#   even Quit, until the whole Mac has had no input for 10 minutes (22.12). An
-#   Okilum behind another app counts as in use. Reopening it right away is no
-#   alternative, because the app takes the focus when it starts (#3585).
-#   Unknown probes defer; recheck before each step/replacement;
+# - by default, ask an open Okilum to quit as soon as the build is ready;
+# - a positive OKILUM_SPRINT_IDLE_NEEDED requires that many seconds of Mac
+#   input idle before Quit, SIGTERM and replacement. Unknown probes defer;
 # - an Okilum that the Sprint closed is opened again on every way out: after the
 #   replacement, a deferral or a failure. It restores its own windows;
 # - only the processes captured at the start are signalled, re-validated by
@@ -1941,7 +1939,7 @@ sprint_bundle_tool() {
 SPRINT_DEFERRED=75
 QUIT_WAIT=${OKILUM_SPRINT_QUIT_WAIT:-60}
 IDLE_WAIT=${OKILUM_SPRINT_IDLE_WAIT:-120}
-IDLE_NEEDED=${OKILUM_SPRINT_IDLE_NEEDED:-600}
+IDLE_NEEDED=${OKILUM_SPRINT_IDLE_NEEDED:-0}
 TERM_GRACE=${OKILUM_SPRINT_TERM_GRACE:-30}
 WAIT_FOR_CLOSE=0
 if [[ ${OKILUM_SPRINT_WAIT_FOR_CLOSE:-0} == 1 ]]; then WAIT_FOR_CLOSE=1; fi
@@ -2033,9 +2031,11 @@ read_app_activity() {
     esac
 }
 app_is_idle() {
-    read_app_activity
     # Windowless mode may not open Okilum again, so it never closes one either.
-    ! sprint_no_launch && [[ $APP_ACTIVITY != unknown ]] && ((APP_IDLE >= IDLE_NEEDED))
+    sprint_no_launch && return 1
+    ((IDLE_NEEDED == 0)) && return 0
+    read_app_activity
+    [[ $APP_ACTIVITY != unknown ]] && ((APP_IDLE >= IDLE_NEEDED))
 }
 # Runs on every exit of the Sprint, with whichever bundle is installed by then
 # and while the target lock is still held. It does not ask whether the user is
@@ -2071,17 +2071,17 @@ wait_for_identities() {
 }
 # $1 = idle seconds of the read that decided, $2 = the step not taken.
 defer_for_user() {
-    if [[ $APP_ACTIVITY == unknown ]]; then
-        printf 'Sprint deferred: foreground/activity probe unavailable; Okilum was not sent %s.\n' "$2"
-    elif sprint_no_launch; then
+    if sprint_no_launch; then
         printf 'Sprint deferred: Okilum is open and may not be reopened (OKILUM_SPRINT_NO_LAUNCH=1); Okilum was not sent %s.\n' "$2"
+    elif [[ $APP_ACTIVITY == unknown ]]; then
+        printf 'Sprint deferred: foreground/activity probe unavailable; Okilum was not sent %s.\n' "$2"
     else
         printf 'Sprint deferred: Okilum is open and the Mac is in use (idle %ss < %ss); Okilum was not sent %s.\n' "$1" "$IDLE_NEEDED" "$2"
     fi
     return "$SPRINT_DEFERRED"
 }
 stop_installed_app() {
-    local captured live reply attempt step=5
+    local captured live reply attempt activity= step=5
     if ! captured=$(bundle_processes okilum); then
         echo 'Sprint deferred: process list unavailable; Okilum was not sent Quit.'
         return "$SPRINT_DEFERRED"
@@ -2090,6 +2090,8 @@ stop_installed_app() {
     if sprint_no_launch; then
         printf 'Okilum runs (pid %s); a windowless install leaves it open (OKILUM_SPRINT_NO_LAUNCH=1).\n' \
             "$(identity_pids "$captured")"
+    elif ((IDLE_NEEDED == 0)); then
+        printf 'Okilum runs (pid %s).\n' "$(identity_pids "$captured")"
     elif ((WAIT_FOR_CLOSE)); then
         printf 'Okilum runs (pid %s); waiting until it is closed or the Mac has had no input for %ss.\n' \
             "$(identity_pids "$captured")" "$IDLE_NEEDED"
@@ -2117,7 +2119,11 @@ stop_installed_app() {
         fi
         sleep "$step"
     done
-    printf 'Okilum activity: %s, idle %ss; asking Okilum to quit.\n' "$APP_ACTIVITY" "$APP_IDLE"
+    if ((IDLE_NEEDED == 0)); then
+        echo 'Asking Okilum to quit.'
+    else
+        printf 'Okilum activity: %s, idle %ss; asking Okilum to quit.\n' "$APP_ACTIVITY" "$APP_IDLE"
+    fi
     CLOSED_BY_SPRINT=1
     snapshot_sync_helper
     # The path form targets this bundle, not a QA copy with the same bundle ID.
@@ -2136,8 +2142,9 @@ stop_installed_app() {
         return "$SPRINT_DEFERRED"
     fi
     [[ -n $live ]] || { echo 'Okilum quit.'; return 0; }
-    printf 'Okilum still runs after %ss; SIGTERM pid %s (activity %s, idle %ss): it saves and quits as from the menu.\n' \
-        "$QUIT_WAIT" "$(identity_pids "$live")" "$APP_ACTIVITY" "$APP_IDLE"
+    if ((IDLE_NEEDED > 0)); then activity=" (activity $APP_ACTIVITY, idle ${APP_IDLE}s)"; fi
+    printf 'Okilum still runs after %ss; SIGTERM pid %s%s: it saves and quits as from the menu.\n' \
+        "$QUIT_WAIT" "$(identity_pids "$live")" "$activity"
     # shellcheck disable=SC2046 # one word per pid
     kill -TERM $(identity_pids "$live") 2>/dev/null || true
     wait_for_identities "$live" okilum "$TERM_GRACE" && { echo 'Okilum quit after SIGTERM.'; return 0; }
