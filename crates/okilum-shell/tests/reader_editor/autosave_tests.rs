@@ -993,9 +993,12 @@ fn issue4634_recovery_base_follows_a_published_autosave(cx: &mut TestAppContext)
     f.reader.update(visual, |r| {
         r.autosaved(input_id, saves, "aoriginal".into(), failed, None)
     });
+    // A refresh may clear the status later; the notice stays.
+    f.reader.read_with(visual, |r| assert!(r.save_failed()));
     visual.run_until_parked();
     f.reader.read_with(visual, |r| {
-        assert!(r.save_failed());
+        let notice = r.link_notice().unwrap_or_default();
+        assert!(notice.contains("permissions"), "{notice}");
         assert!(!r.protecting(), "the recovery write finished");
     });
     std::fs::write(&f.file, "original").unwrap();
