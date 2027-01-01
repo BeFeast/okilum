@@ -125,6 +125,14 @@ computer joins again by the owner's new invitation and the lossless first merge,
 and other computers learn it through the owner's introduction. Queueing rechecks the removal ID
 under the journal lock after its daemon inspection, so a closed delivery that
 arrived meanwhile stays the only record. No network call waits under a lock.
+One removal can reach a computer in parts: when it received its vaults through
+different relays, each relay delivers only its own vaults under the same
+removal ID (#3194). The first part keeps that ID. A later part with vaults no
+record covers yet becomes a record with its own ID and `part_of`; choosing and
+saving the record is one step under one lock. The vaults of a record never
+change, so each part is applied, relayed, acknowledged and closed on its own,
+and the reply to a relay names the ID it delivered. A part that arrives after
+another part was closed is recorded closed.
 The `Approved` reply carries each closed removal with its vaults. On acceptance
 the computer records, per closed removal of itself, the earlier pairings it
 received those vaults through (`released`) — from its own revocation if it
