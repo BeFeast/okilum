@@ -1,8 +1,10 @@
 //! Untitled draft storage, link-rewriting save, retype, archive, and discard
 //! core (#1528, #3474). Never depends on `Reader` or GPUI views.
-pub use okilum_shell_kit::draft_storage::Listed;
+use okilum_shell_kit::draft_storage::reserve_number;
+pub use okilum_shell_kit::draft_storage::{draft_folder, drafts_directory, Listed};
 use okilum_shell_kit::draft_storage::{ACTIVE as DIRECTORY, METADATA as META};
-pub use okilum_shell_kit::draft_title::{label, label_from_line};
+use okilum_shell_kit::draft_title::fallback_label;
+pub use okilum_shell_kit::draft_title::{is_document_name, label, label_from_line, suggested_name};
 pub use okilum_shell_kit::draft_types::STEM;
 use okilum_shell_kit::{reader_history, reader_sidebar};
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,6 @@ pub mod types;
 /// The one document of a Markdown draft folder, the default type. A draft
 /// of another type (#3474) is `Untitled.<extension>`; `document` finds it.
 pub const FILE: &str = "Untitled.md";
-/// The name of every draft document, before its extension.
 /// Written when Save put the text and attachments elsewhere: a manifest of
 /// exactly what was saved. It counts only while it still matches the folder.
 pub const SAVED: &str = "saved";
@@ -77,10 +78,6 @@ pub fn home() -> Option<PathBuf> {
     home.filter(|home| home.is_absolute())
 }
 
-pub fn drafts_directory(session: &Path) -> PathBuf {
-    session.join(DIRECTORY)
-}
-
 /// The editor's recovery journals, as `Reader::open_source` uses them.
 pub fn recovery_directory(session: &Path) -> PathBuf {
     session.join("editor-drafts")
@@ -95,14 +92,6 @@ fn seconds(time: std::time::SystemTime) -> u64 {
 fn digest(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     format!("{:x}", sha2::Sha256::digest(bytes))
-}
-
-/// Whether `name` is a draft document's name: `Untitled.md` or
-/// `Untitled.<extension>` of a type a draft can have.
-pub fn is_document_name(name: &str) -> bool {
-    name.strip_prefix(STEM)
-        .and_then(|rest| rest.strip_prefix('.'))
-        .is_some_and(|extension| types::by_extension(extension).is_some())
 }
 
 /// Only draft metadata can authorize a document. In particular, a missing
@@ -181,36 +170,6 @@ pub fn create_typed(
         std::fs::File::open(&parent)?.sync_all()?;
     }
     Ok(file)
-}
-
-/// Reserve before creating the draft so a removed or trashed draft's number
-/// cannot be reused, even if it is later restored. A failed create can leave
-/// a gap. The separate lock serializes reservations across windows/processes.
-fn reserve_number(session: &Path) -> anyhow::Result<u64> {
-    use std::io::Write as _;
-
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(session.join("untitled-number.lock"))?;
-    lock.lock()?;
-    let counter = session.join("untitled-number");
-    let previous: u64 = match std::fs::read_to_string(&counter) {
-        Ok(value) => value.trim().parse()?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(error.into()),
-    };
-    let number = previous
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("Scratch draft numbers exhausted"))?;
-    let mut next = tempfile::NamedTempFile::new_in(session)?;
-    writeln!(next, "{number}")?;
-    next.as_file().sync_all()?;
-    next.persist(counter)?;
-    #[cfg(unix)]
-    std::fs::File::open(session)?.sync_all()?;
-    Ok(number)
 }
 
 /// Create `path` (never replace it) with `bytes`, synced.
@@ -358,14 +317,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The draft folder `root` is, when it is one: a direct child of this
-/// session's drafts directory. Both sides are compared canonically.
-pub fn draft_folder(session: &Path, root: &Path) -> Option<PathBuf> {
-    let parent = drafts_directory(session).canonicalize().ok()?;
-    let root = root.canonicalize().ok()?;
-    (root.parent() == Some(parent.as_path())).then_some(root)
-}
-
 /// Where Save starts: the folder the draft came from, while it exists.
 pub fn origin(folder: &Path) -> Option<PathBuf> {
     read_meta(folder)?.origin.filter(|origin| origin.is_dir())
@@ -394,43 +345,6 @@ pub fn default_label(folder: &Path) -> String {
 /// `default_label` without the type's extension: the stem Save proposes.
 pub fn default_stem(folder: &Path) -> String {
     fallback_label(folder, read_meta(folder).and_then(|meta| meta.number))
-}
-
-fn fallback_label(folder: &Path, number: Option<u64>) -> String {
-    match number {
-        Some(1) => "Untitled".into(),
-        Some(number) => format!("Untitled {number}"),
-        None => format!(
-            "Untitled ({})",
-            folder.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    }
-}
-
-/// A file name for Save: the label without characters no system accepts,
-/// with the draft type's extension. Code and data drafts start with code, not
-/// a title, so they propose the draft's own name.
-pub fn suggested_name(text: &str, fallback: &str, extension: &str) -> String {
-    let titled = matches!(extension, "md" | "txt");
-    let stem: String = titled
-        .then(|| label(text))
-        .flatten()
-        .unwrap_or_default()
-        .trim_end_matches('…')
-        .chars()
-        .map(|c| {
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
-                '-'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let stem = stem.trim().trim_matches('.').trim();
-    format!(
-        "{}.{extension}",
-        if stem.is_empty() { fallback } else { stem }
-    )
 }
 
 /// Openable drafts, newest first, bounded. Omit drafts explicitly saved elsewhere.
