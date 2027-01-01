@@ -38,7 +38,8 @@ class HostedSyncTutorial(unittest.TestCase):
         expected = (
             "On Windows", "Setup.exe", "portable ZIP", "Windows Firewall", "Syncthing and Okilum",
             "Share with another computer…", "Create pairing link", "Copy link",
-            "Get notes from another computer", "Request connection", "toast", "Approve",
+            "Get notes from another computer", "Request connection",
+            "return to Okilum", "Device ID", "Approve",
             "Choose folder", "Start first sync", "edit on each computer",
         )
         position = 0
@@ -46,3 +47,8 @@ class HostedSyncTutorial(unittest.TestCase):
             match = windows.find(phrase, position)
             self.assertNotEqual(match, -1, f"Missing or out of order: {phrase}")
             position = match + len(phrase)
+        self.assertNotIn(
+            "toast",
+            windows.lower(),
+            "Windows pairing approval happens in Okilum, not via Windows toast action buttons",
+        )
