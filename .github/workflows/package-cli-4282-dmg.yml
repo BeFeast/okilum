@@ -1,0 +1,31 @@
+name: Published macOS DMG CLI 4282
+on: [push]
+permissions:
+  contents: read
+jobs:
+  mac-dmg:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install published DMG and probe the app bundle
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sw_vers
+          test "$(uname -m)" = arm64
+          dmg="$RUNNER_TEMP/Okilum-0.1.51288.dmg"
+          mount="$RUNNER_TEMP/mounted-okilum"
+          curl -fSL --retry 3 -o "$dmg" https://git.oklabs.uk/BeFeast/okilum/releases/download/macos-stable-51288/Okilum-0.1.51288.dmg
+          test "$(stat -f %z "$dmg")" = 107593703
+          shasum -a 256 "$dmg"
+          mkdir -p "$mount" "$HOME/Applications"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$HOME/Applications/Okilum.app"
+          test ! -e "$app"
+          ditto "$mount/Okilum.app" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = 51288
+          python3 probe.py "$app/Contents/MacOS/okilum"
+          if pgrep -x okilum; then exit 1; fi
