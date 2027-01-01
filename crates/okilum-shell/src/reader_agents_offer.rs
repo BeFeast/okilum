@@ -1,14 +1,11 @@
 //! Contextual, folder-scoped offers in the sidebar footer.
 use super::*;
+use okilum_shell_kit::reader_agents_offer::{accepts_offer, OfferState, RelevanceCheck};
 use reader_features::Feature;
 
 #[derive(Default)]
 pub(super) struct Offer {
-    root: Option<PathBuf>,
-    relevant: bool,
-    /// A relevance check for `root` is running off the UI thread.
-    checking: bool,
-    generation: u64,
+    state: OfferState,
     rules: Option<RulesUi>,
 }
 
@@ -41,47 +38,33 @@ struct RulesUi {
 
 impl Reader {
     pub(super) fn refresh_agents_offer(&mut self, cx: &mut Context<Self>) {
-        if self.single_file
-            || reader_features::enabled(reader_features::Feature::Agents, cx)
-            || self.sidebar.agents_offer_answered
-            || self.agents_offer.root.as_ref() == Some(&self.vault_root)
-        {
-            return;
+        let eligible = self.can_offer_agents(cx);
+        if let Some(check) = self.agents_offer.state.refresh(
+            &self.vault_root,
+            eligible,
+            self.sidebar.agents_offer_answered,
+        ) {
+            self.check_agents_offer(check, cx);
         }
-        let rules = self.agents_offer.rules.take();
-        self.agents_offer = Offer {
-            rules,
-            root: Some(self.vault_root.clone()),
-            generation: self.agents_offer.generation,
-            ..Default::default()
-        };
-        self.check_agents_offer(cx);
     }
 
     /// Window activation: a plain vault opened before local T3 started gets
     /// one more local look. A positive, answered or still running check is
     /// left alone, so each activation starts at most one background check.
     pub(super) fn recheck_agents_offer(&mut self, cx: &mut Context<Self>) {
-        if self.single_file
-            || reader_features::enabled(reader_features::Feature::Agents, cx)
-            || !should_recheck(
-                &self.agents_offer,
-                &self.vault_root,
-                self.sidebar.agents_offer_answered,
-            )
-        {
-            return;
+        let eligible = self.can_offer_agents(cx);
+        if let Some(check) = self.agents_offer.state.recheck(
+            &self.vault_root,
+            eligible,
+            self.sidebar.agents_offer_answered,
+        ) {
+            self.check_agents_offer(check, cx);
         }
-        self.check_agents_offer(cx);
     }
 
-    fn check_agents_offer(&mut self, cx: &mut Context<Self>) {
-        let root = self.vault_root.clone();
-        let generation = self.agents_offer.generation.wrapping_add(1);
-        self.agents_offer.generation = generation;
-        self.agents_offer.checking = true;
+    fn check_agents_offer(&mut self, check: RelevanceCheck, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let folder = root.clone();
+            let folder = check.root().to_owned();
             let relevant = cx
                 .background_executor()
                 .spawn(async move {
@@ -90,33 +73,32 @@ impl Reader {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.vault_root == root
-                    && this.agents_offer.root.as_ref() == Some(&root)
-                    && this.agents_offer.generation == generation
+                if this
+                    .agents_offer
+                    .state
+                    .complete(&this.vault_root, check, relevant)
                 {
-                    this.agents_offer.checking = false;
-                    if this.agents_offer.relevant != relevant {
-                        this.agents_offer.relevant = relevant;
-                        cx.notify();
-                    }
+                    cx.notify();
                 }
             });
         })
         .detach();
     }
 
-    fn agents_offer_slot(&self, cx: &App) -> bool {
-        self.has_rules_offer(cx)
-            || (!self.single_file
-                && !reader_features::enabled(reader_features::Feature::Agents, cx))
+    fn can_offer_agents(&self, cx: &App) -> bool {
+        accepts_offer(
+            self.single_file,
+            reader_features::enabled(Feature::Agents, cx),
+        )
     }
 
     fn show_agents_offer(&self, cx: &App) -> bool {
         self.has_rules_offer(cx)
-            || (self.agents_offer_slot(cx)
-                && !self.sidebar.agents_offer_answered
-                && self.agents_offer.root.as_ref() == Some(&self.vault_root)
-                && self.agents_offer.relevant)
+            || self.agents_offer.state.is_visible(
+                &self.vault_root,
+                self.can_offer_agents(cx),
+                self.sidebar.agents_offer_answered,
+            )
     }
 
     pub(super) fn refresh_logs_offer(&mut self, cx: &mut Context<Self>) {
@@ -158,7 +140,8 @@ impl Reader {
     }
 
     pub(super) fn contextual_offer_slot(&self, cx: &App) -> bool {
-        self.agents_offer_slot(cx)
+        self.has_rules_offer(cx)
+            || self.can_offer_agents(cx)
             || (!self.single_file
                 && (!reader_features::enabled(Feature::Logs, cx)
                     || self.sidebar.logs_offer_answered))
@@ -537,53 +520,12 @@ impl Reader {
     }
 }
 
-/// Recheck only a finished negative observation of this same root that the
-/// user has not answered.
-fn should_recheck(offer: &Offer, root: &Path, answered: bool) -> bool {
-    offer.root.as_deref() == Some(root) && !offer.relevant && !offer.checking && !answered
-}
-
 pub(super) use okilum_shell_project::project::rules_reread::rules_notice;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
-
-    #[test]
-    fn activation_rechecks_only_a_settled_negative_for_the_same_root() {
-        let root = Path::new("/notes");
-        let settled = settled_like(root);
-        assert!(should_recheck(&settled, root, false), "positive control");
-        assert!(!should_recheck(&settled, root, true), "answered");
-        assert!(
-            !should_recheck(&settled, Path::new("/other"), false),
-            "other root"
-        );
-        assert!(
-            !should_recheck(&Offer::default(), root, false),
-            "first check not started"
-        );
-        for offer in [
-            Offer {
-                relevant: true,
-                ..settled_like(root)
-            },
-            Offer {
-                checking: true,
-                ..settled_like(root)
-            },
-        ] {
-            assert!(!should_recheck(&offer, root, false));
-        }
-    }
-
-    fn settled_like(root: &Path) -> Offer {
-        Offer {
-            root: Some(root.into()),
-            ..Default::default()
-        }
-    }
 
     #[gpui::test]
     fn offer_keeps_tree_geometry_and_answers_survive_reopen(cx: &mut TestAppContext) {
@@ -613,7 +555,7 @@ mod tests {
                         cx,
                     )
                 });
-                view.update(cx, |view, cx| {
+                let check = view.update(cx, |view, cx| {
                     view.loading = None;
                     view.vault_root = root.clone();
                     view.vault = Arc::new(Vault::from_note_paths(["note.md".into()]));
@@ -621,21 +563,24 @@ mod tests {
                     view.sync_tree();
                     view.load_sidebar_state(cx);
                     // Hold the result so the test observes the exact arrival boundary.
-                    view.agents_offer = Offer {
-                        root: Some(root.clone()),
-                        ..Default::default()
-                    };
+                    view.agents_offer = Offer::default();
+                    let check = view.agents_offer.state.refresh(&root, true, false).unwrap();
                     cx.notify();
+                    check
                 });
-                entity = Some(view.clone());
+                entity = Some((view.clone(), check));
                 Root::new(view, window, cx)
             });
             visual.run_until_parked();
             assert!(visual.debug_bounds("agents-offer").is_none());
             let before = visual.debug_bounds("sidebar-tree-body").unwrap();
-            let reader = entity.unwrap();
+            let (reader, check) = entity.unwrap();
             reader.update(visual, |reader, cx| {
-                reader.agents_offer.relevant = reader_agents_context::project_folder(&root);
+                reader.agents_offer.state.complete(
+                    &root,
+                    check,
+                    reader_agents_context::project_folder(&root),
+                );
                 cx.notify();
             });
             visual.run_until_parked();
