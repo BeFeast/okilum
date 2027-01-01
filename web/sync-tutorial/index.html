@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Okilum Sync — connect a second computer</title>
+<style>
+  :root { color-scheme: light dark; --fg:#111827; --muted:#6b7280; --bg:#f9fafb; --card:#fff; --line:#e5e7eb; --accent:#2563eb; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#f3f4f6; --muted:#9ca3af; --bg:#111827; --card:#1f2937; --line:#374151; } }
+  body { margin:0; font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width:980px; margin:0 auto; padding:40px 20px 64px; }
+  h1 { font-size:28px; margin:0 0 6px; }
+  .sub { color:var(--muted); margin:0 0 24px; }
+  video { width:100%; border-radius:12px; border:1px solid var(--line); background:#000; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px 24px; margin-top:24px; }
+  h2 { font-size:18px; margin:0 0 10px; }
+  ol { margin:0; padding-left:22px; }
+  li { margin:4px 0; }
+  .meta { color:var(--muted); font-size:14px; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Okilum Sync: connect a second computer</h1>
+  <p class="sub">Your notes on two computers, synced directly between them. No account, no cloud service. Linux walkthrough · 1 min 18 s.</p>
+  <video controls playsinline preload="metadata" src="okilum-sync-tutorial.mp4" aria-label="Okilum Sync walkthrough on Linux"></video>
+
+  <section>
+    <h2>Linux video steps</h2>
+    <ol>
+      <li><b>Computer with your notes:</b> menu <i>⋯</i> → <i>Share with another computer…</i></li>
+      <li>Name the computer, then <i>Share with my computers</i> next to your vault.</li>
+      <li><i>Add computer</i> → <i>Copy pairing URL</i>; get the link to the other computer.</li>
+      <li><b>New computer:</b> install the Okilum beta, choose <i>Get notes from another computer</i> on the welcome screen.</li>
+      <li>Name it, paste the link, <i>Connect</i>.</li>
+      <li><b>First computer:</b> check the name, <i>Confirm computer</i>.</li>
+      <li><b>New computer:</b> pick the vault, <i>Choose local folder</i> (the suggested empty folder is fine). The notes arrive and the vault opens.</li>
+      <li>From then on, edits on either computer appear on the other.</li>
+    </ol>
+  </section>
+
+  <section id="windows" aria-labelledby="windows-title">
+    <h2 id="windows-title">On Windows</h2>
+    <p>Install the signed Okilum beta on both computers with <i>Setup.exe</i>; the portable ZIP does not include background Sync. Keep both computers on the same local network for first pairing. When Windows Firewall asks, allow both Syncthing and Okilum.</p>
+    <ol>
+      <li><b>Computer with your notes:</b> menu <i>⋯</i> → <i>Share with another computer…</i> → <i>Share with my computers</i>. Under <i>Add computer</i>, choose <i>Create pairing link</i>, then <i>Copy link</i>.</li>
+      <li><b>Second computer:</b> on the welcome screen, choose <i>Get notes from another computer</i>, paste the link and select <i>Request connection</i>.</li>
+      <li><b>First computer:</b> open the Windows toast, check the requesting computer’s name and select <i>Approve</i>.</li>
+      <li><b>Second computer:</b> select <i>Choose folder</i> and pick an empty folder. Select <i>Start first sync</i>. Once your vault opens, save an edit on each computer in turn and check that it arrives on the other.</li>
+    </ol>
+  </section>
+
+  <section class="meta">
+    Recorded live on Linux beta 7538 (source 3a57fdfc) on two real computers on the same home network, each a fresh user with a fresh install, firewalls on. Waiting time is shortened; nothing is staged. The first pairing needs both computers on the same network.
+  </section>
+</main>
+</body>
+</html>
