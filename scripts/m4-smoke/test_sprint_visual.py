@@ -4,12 +4,14 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
+import subprocess
 import sys
 import signal
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -21,7 +23,7 @@ import sprint_visual
 def _make_fake_helper(directory: Path, *, locked: bool = False, on_console: bool = True,
                       session_available: bool = True, screen_recording: bool = True,
                       ocr_lines=None, window_found: bool = True,
-                      lock_after_calls: int = 0) -> Path:
+                      lock_after_calls: int = 0, ocr_timeout: str = "") -> Path:
     if ocr_lines is None:
         ocr_lines = [
             {"text": "SidebarCheck", "x": 0.05, "y": 0.14, "w": 0.10, "h": 0.02, "confidence": 0.99},
@@ -32,7 +34,7 @@ def _make_fake_helper(directory: Path, *, locked: bool = False, on_console: bool
     helper = directory / "fake_vision_ocr"
     helper.write_text(
         f"""#!/usr/bin/env python3
-import json, pathlib, sys
+import json, pathlib, sys, time
 mode = sys.argv[1]
 if mode == "--screen-locked":
     counter = pathlib.Path({str(counter_file)!r})
@@ -50,6 +52,9 @@ elif mode == "--find-window-pid":
     else:
         print(json.dumps({{"found": False}}))
 elif mode == "--ocr":
+    if {ocr_timeout!r} == "always" or ({ocr_timeout!r} == "original" and "--max-edge" not in sys.argv):
+        print("Vision stalled", file=sys.stderr, flush=True)
+        time.sleep(10)
     print(json.dumps({ocr_lines!r}))
 else:
     sys.exit(2)
@@ -247,10 +252,10 @@ class SprintVisualToolVsBuildFailureTests(unittest.TestCase):
                 with real_process(*args) as process:
                     yield process
 
-            def read_after_exit(helper, shot):
+            def read_after_exit(helper, shot, **kwargs):
                 process.terminate()
                 process.wait(timeout=5)
-                return real_ocr(helper, shot)
+                return real_ocr(helper, shot, **kwargs)
 
             with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
                     patch.object(sprint_visual, "isolated_process", launch), \
@@ -525,6 +530,68 @@ class SprintVisualToolVsBuildFailureTests(unittest.TestCase):
 
 
 class SprintVisualEndToEndTests(unittest.TestCase):
+    def run_ocr_timeout_case(self, timeout_mode):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root, ocr_timeout=timeout_mode)
+            app = _make_fake_app(root)
+            evidence = root / "evidence"
+            status_file = root / "status"
+            png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + struct.pack(">II", 5120, 2880)
+            png += bytes(2048)
+            attempts = []
+            communicate = subprocess.Popen.communicate
+
+            def capture(_window_id, target_png):
+                target_png.write_bytes(png)
+                return True, ""
+
+            def short_ocr_timeout(process, input=None, timeout=None):
+                if process.args[1:2] == ["--ocr"]:
+                    attempts.append((process.pid, process.args[3:], timeout))
+                    timeout = 0.5
+                return communicate(process, input=input, timeout=timeout)
+
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch.object(sprint_visual, "capture_window_screenshot", side_effect=capture) as capture_mock, \
+                    patch.object(subprocess.Popen, "communicate", short_ocr_timeout), \
+                    patch.object(os, "killpg", wraps=os.killpg) as kill_group:
+                code, payload = sprint_visual.run_visual_check(
+                    app, "921", explicit_helper=helper, evidence_dir=evidence,
+                    status_file=status_file, timeout_s=5.0, settle_timeout_s=0.0,
+                )
+
+            saved = json.loads((evidence / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved, payload)
+            self.assertEqual((evidence / "pre-swap.png").read_bytes(), png)
+            self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], payload["status"])
+            capture_mock.assert_called_once()
+            return code, saved, attempts, kill_group.call_args_list
+
+    def test_ocr_timeout_retries_with_downscale_and_records_diagnostics(self):
+        code, saved, attempts, kills = self.run_ocr_timeout_case("original")
+        self.assertEqual((code, saved["status"]), (0, "OK"))
+        self.assertEqual([(args, timeout) for _, args, timeout in attempts],
+                         [([], 30), (["--max-edge", "2560"], 15)])
+        self.assertEqual(kills, [call(attempts[0][0], signal.SIGKILL)])
+        failed, recovered = saved["ocr_attempts"]
+        for index, attempt in enumerate((failed, recovered), 1):
+            self.assertEqual(attempt["attempt"], index)
+            self.assertEqual((attempt["png_width"], attempt["png_height"]), (5120, 2880))
+            self.assertGreater(attempt["elapsed_ms"], 0)
+        self.assertEqual((failed["outcome"], failed["exit_code"], failed["stderr"], failed["max_edge"]),
+                         ("timeout", -signal.SIGKILL, "Vision stalled\n", None))
+        self.assertEqual((recovered["outcome"], recovered["exit_code"], recovered["stderr"], recovered["max_edge"]),
+                         ("ok", 0, "", 2560))
+
+    def test_exhausted_ocr_timeout_blocks_install(self):
+        code, saved, attempts, kills = self.run_ocr_timeout_case("always")
+        self.assertEqual((code, saved["status"]), (sprint_visual.SPRINT_BUILD_FAILED, "FAILED"))
+        self.assertIn("timed out", saved["reason"])
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(kills, [call(pid, signal.SIGKILL) for pid, _, _ in attempts])
+        self.assertEqual([attempt["outcome"] for attempt in saved["ocr_attempts"]], ["timeout", "timeout"])
+
     def test_passes_with_isolated_profile_single_screenshot_and_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

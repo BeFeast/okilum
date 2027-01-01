@@ -26,7 +26,6 @@ import os
 import re
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
@@ -45,8 +44,6 @@ LIVE_STATE_DIR = (Path.home() / "Library" / "Application Support" / BUNDLE_ID).r
 HEADER_CROP = (0.18, 0.04, 0.56, 0.06)
 SIDEBAR_CROP = (0.0, 0.04, 0.28, 0.85)
 TREE_SELECT_CROP = (0.0, 0.10, 0.24, 0.85)
-OCR_ATTEMPT_TIMEOUTS = (30, 15)
-OCR_RETRY_MAX_EDGE = 2560
 
 # Physical ANSI virtual key codes (HIToolbox/Events.h) so shortcuts do not
 # break when macOS is left on a non-Latin keyboard layout (#3816).
@@ -331,17 +328,6 @@ def compile_swift_helper(work_dir: Path) -> Optional[Path]:
     return None
 
 
-def png_dimensions(path: Path) -> Tuple[Optional[int], Optional[int]]:
-    try:
-        with path.open("rb") as image:
-            header = image.read(24)
-    except OSError:
-        return None, None
-    if len(header) != 24 or not header.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"):
-        return None, None
-    return struct.unpack(">II", header[16:24])
-
-
 class MacHelper:
     """Wrapper around the compiled Swift Vision/Window/TCC helper."""
 
@@ -394,63 +380,7 @@ class MacHelper:
     ) -> List[Dict[str, Any]]:
         if not self.binary or not image_path.is_file():
             return []
-        cmd = [str(self.binary), "--ocr", str(image_path)]
-        if crop is not None:
-            cmd.extend(["--crop", ",".join(f"{v:.4f}" for v in crop)])
-        width, height = png_dimensions(image_path)
-        last_timeout = None
-        for attempt, timeout in enumerate(OCR_ATTEMPT_TIMEOUTS, 1):
-            max_edge = (
-                OCR_RETRY_MAX_EDGE if attempt > 1 and max(width or 0, height or 0) > OCR_RETRY_MAX_EDGE
-                else None
-            )
-            attempt_cmd = cmd + (["--max-edge", str(max_edge)] if max_edge else [])
-            started = time.monotonic()
-            data = None
-            with subprocess.Popen(
-                attempt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace", start_new_session=True,
-            ) as proc:
-                try:
-                    stdout, stderr = proc.communicate(timeout=timeout)
-                except subprocess.TimeoutExpired as exc:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    exit_code = proc.wait()
-                    stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
-                    last_timeout = exc
-                    outcome = "timeout"
-                else:
-                    exit_code = proc.returncode
-                    outcome = "process_error"
-                    if exit_code == 0:
-                        try:
-                            data = json.loads(stdout)
-                        except ValueError:
-                            pass
-                        outcome = "ok" if isinstance(data, list) else "invalid_output"
-            self.ocr_attempts.append({
-                "image": image_path.name,
-                "png_width": width,
-                "png_height": height,
-                "crop": crop,
-                "attempt": attempt,
-                "max_edge": max_edge,
-                "timeout_s": timeout,
-                "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
-                "outcome": outcome,
-                "exit_code": exit_code,
-                "stderr": stderr[:4096],
-            })
-            if isinstance(data, list):
-                return data
-            if outcome == "process_error" and exit_code in (1, 2):
-                break
-        if last_timeout is not None:
-            raise last_timeout
-        return []
+        return lib.run_vision_ocr(self.binary, image_path, attempts=self.ocr_attempts, crop=crop) or []
 
     def crop_save(self, src: Path, dst: Path, crop: Tuple[float, float, float, float]) -> bool:
         if not self.binary or not src.is_file():

@@ -1,4 +1,4 @@
-"""Shared parsing, validation, and reporting helpers for macOS Okilum smoke runs.
+"""Shared helpers for macOS Okilum smoke runs.
 
 Pure Python 3.9+ stdlib so the same logic runs on macOS system Python and Linux
 orchestration hosts, and is fully unit-testable without a GUI.
@@ -7,11 +7,99 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import signal
+import struct
+import subprocess
+import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+
+OCR_ATTEMPT_TIMEOUTS = (30, 15)
+OCR_RETRY_MAX_EDGE = 2560
+
+
+def png_dimensions(path: Path) -> Tuple[Optional[int], Optional[int]]:
+    try:
+        with path.open("rb") as image:
+            header = image.read(24)
+    except OSError:
+        return None, None
+    if len(header) != 24 or not header.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"):
+        return None, None
+    return struct.unpack(">II", header[16:24])
+
+
+def run_vision_ocr(
+    helper: Path,
+    image_path: Path,
+    *,
+    attempts: Optional[List[Dict[str, Any]]] = None,
+    crop: Optional[Tuple[float, float, float, float]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Read OCR, raising TimeoutExpired if a timed-out attempt never recovers."""
+    cmd = [str(helper), "--ocr", str(image_path)]
+    if crop is not None:
+        cmd.extend(["--crop", ",".join(f"{value:.4f}" for value in crop)])
+    width, height = png_dimensions(image_path)
+    last_timeout = None
+    for attempt, timeout in enumerate(OCR_ATTEMPT_TIMEOUTS, 1):
+        max_edge = (
+            OCR_RETRY_MAX_EDGE if attempt > 1 and max(width or 0, height or 0) > OCR_RETRY_MAX_EDGE
+            else None
+        )
+        attempt_cmd = cmd + (["--max-edge", str(max_edge)] if max_edge else [])
+        started = time.monotonic()
+        data = None
+        with subprocess.Popen(
+            attempt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", start_new_session=True,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                exit_code = proc.wait()
+                stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
+                last_timeout = exc
+                outcome = "timeout"
+            else:
+                exit_code = proc.returncode
+                outcome = "process_error"
+                if exit_code == 0:
+                    try:
+                        data = json.loads(stdout)
+                    except ValueError:
+                        pass
+                    outcome = "ok" if isinstance(data, list) else "invalid_output"
+        if attempts is not None:
+            attempts.append({
+                "image": image_path.name,
+                "png_width": width,
+                "png_height": height,
+                "crop": crop,
+                "attempt": attempt,
+                "max_edge": max_edge,
+                "timeout_s": timeout,
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+                "outcome": outcome,
+                "exit_code": exit_code,
+                "stderr": stderr[:4096],
+            })
+        if isinstance(data, list):
+            return data
+        if outcome == "process_error" and exit_code in (1, 2):
+            break
+    if last_timeout is not None:
+        raise last_timeout
+    return None
 
 
 def parse_build_info(stdout: str) -> Dict[str, str]:
