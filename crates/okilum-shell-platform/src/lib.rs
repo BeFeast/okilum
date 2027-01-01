@@ -88,6 +88,7 @@ pub mod reader_icloud;
 pub mod reader_instance;
 pub mod reader_keymap;
 pub mod reader_keymap_panel;
+pub mod reader_open_windows;
 pub mod reader_owned_windows;
 pub mod reader_paste_jobs;
 pub mod reader_paste_upload;
