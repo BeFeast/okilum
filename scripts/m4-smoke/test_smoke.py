@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+import signal
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -58,6 +62,97 @@ class TestBuildInfoAndDiagnostics(unittest.TestCase):
         self.assertEqual(res["document_first_paint_ms"], 588.7)
         self.assertEqual(res["note_visible_ms"], 588.7)
         self.assertEqual(res["event_count"], 5)
+
+
+class TestVisionOcrRecovery(unittest.TestCase):
+    def setUp(self) -> None:
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        temp = contexts.enter_context(tempfile.TemporaryDirectory())
+        self.image = Path(temp) / "01-cold-start.png"
+        self.helper = macos_smoke.MacHelper(Path("vision_ocr"))
+        self.popen = contexts.enter_context(mock.patch.object(subprocess, "Popen"))
+        self.kill_group = contexts.enter_context(mock.patch.object(macos_smoke.os, "killpg"))
+
+    def write_png_header(self, width: int, height: int) -> bytes:
+        header = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", width, height)
+        self.image.write_bytes(header)
+        return header
+
+    def process(self, exit_code: int, *, stdout: str = "[]", stderr: str = "") -> mock.MagicMock:
+        process = mock.MagicMock(pid=12345, returncode=exit_code)
+        process.__enter__.return_value = process
+        process.communicate.return_value = (stdout, stderr)
+        process.wait.return_value = exit_code
+        return process
+
+    def test_retina_timeout_reaps_helper_and_retries_downscaled(self) -> None:
+        original = self.write_png_header(5120, 2880)
+        stalled = self.process(-signal.SIGKILL)
+        stalled.communicate.side_effect = subprocess.TimeoutExpired(
+            "vision_ocr", 30, stderr=b"Vision stalled\n"
+        )
+        lines = [{"text": "Vault", "x": 0.2, "y": 0.3}]
+        succeeded = self.process(0, stdout=json.dumps(lines))
+        self.popen.side_effect = [stalled, succeeded]
+
+        self.assertEqual(self.helper.ocr(self.image, crop=(0.1, 0.2, 0.8, 0.7)), lines)
+        first, retry = self.popen.call_args_list
+        self.assertTrue(first.kwargs["start_new_session"])
+        self.assertEqual(first.args[0][-2:], ["--crop", "0.1000,0.2000,0.8000,0.7000"])
+        self.assertEqual(retry.args[0], first.args[0] + ["--max-edge", "2560"])
+        stalled.communicate.assert_called_once_with(timeout=30)
+        succeeded.communicate.assert_called_once_with(timeout=15)
+        self.kill_group.assert_called_once_with(stalled.pid, signal.SIGKILL)
+        stalled.wait.assert_called_once_with()
+        self.assertEqual(self.image.read_bytes(), original)
+
+        failed, recovered = self.helper.ocr_attempts
+        self.assertEqual(failed["image"], "01-cold-start.png")
+        self.assertEqual((failed["png_width"], failed["png_height"]), (5120, 2880))
+        self.assertEqual((failed["attempt"], failed["outcome"]), (1, "timeout"))
+        self.assertEqual(failed["exit_code"], -signal.SIGKILL)
+        self.assertEqual(failed["stderr"], "Vision stalled\n")
+        self.assertGreaterEqual(failed["elapsed_ms"], 0)
+        self.assertEqual((recovered["attempt"], recovered["outcome"]), (2, "ok"))
+        self.assertEqual(recovered["exit_code"], 0)
+        self.assertEqual(recovered["max_edge"], 2560)
+
+    def test_transient_vision_error_retries_without_resizing_small_image(self) -> None:
+        self.write_png_header(1440, 900)
+        self.popen.side_effect = [self.process(3, stderr="Vision perform error"), self.process(0)]
+
+        self.assertEqual(self.helper.ocr(self.image), [])
+        first, retry = self.popen.call_args_list
+        self.assertEqual(first.args, retry.args)
+        failed, recovered = self.helper.ocr_attempts
+        self.assertEqual((failed["outcome"], failed["exit_code"], failed["stderr"]),
+                         ("process_error", 3, "Vision perform error"))
+        self.assertIsNone(recovered["max_edge"])
+        self.kill_group.assert_not_called()
+
+    def test_timeout_budget_exhaustion_remains_fatal(self) -> None:
+        self.write_png_header(5120, 2880)
+        attempts = [self.process(-signal.SIGKILL) for _ in range(2)]
+        for process, timeout in zip(attempts, (30, 15)):
+            process.communicate.side_effect = subprocess.TimeoutExpired("vision_ocr", timeout)
+        self.popen.side_effect = attempts
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.helper.ocr(self.image)
+        self.assertEqual(self.popen.call_count, 2)
+        self.assertEqual(self.kill_group.call_count, 2)
+        self.assertEqual([attempt["outcome"] for attempt in self.helper.ocr_attempts],
+                         ["timeout", "timeout"])
+
+    def test_unreadable_image_is_not_retried(self) -> None:
+        self.image.touch()
+        self.popen.return_value = self.process(2, stderr="Failed to load image")
+
+        self.assertEqual(self.helper.ocr(self.image), [])
+        self.popen.assert_called_once()
+        self.assertIsNone(self.helper.ocr_attempts[0]["png_width"])
+        self.assertEqual(self.helper.ocr_attempts[0]["exit_code"], 2)
 
 
 class TestDraftsOcrValidation(unittest.TestCase):
