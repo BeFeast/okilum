@@ -7,29 +7,8 @@ use gpui_component::{h_flex, v_flex};
 use okilum_shell_kit::brand;
 use okilum_shell_platform::platform::labels::Os;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Group {
-    Navigation,
-    Notes,
-    Format,
-    Search,
-    View,
-    /// Keys bound only in the start screen's `ReaderEntry` context (#3208).
-    StartScreen,
-}
-
-impl Group {
-    pub fn title(self) -> &'static str {
-        match self {
-            Group::Navigation => "Navigation",
-            Group::Notes => "Notes",
-            Group::Format => "Format",
-            Group::Search => "Search",
-            Group::View => "View",
-            Group::StartScreen => "Start screen",
-        }
-    }
-}
+use okilum_shell_kit::reader_shortcuts::{display_chords, format_chord};
+pub use okilum_shell_kit::reader_shortcuts::{matches, Group, Row};
 
 /// Display text of every distinct key bound to `action`, highest precedence
 /// first (the one GPUI and the toolkit menus pick). On macOS a `ctrl` alias of
@@ -63,39 +42,20 @@ pub fn display_keys<'a>(
     bindings: impl Iterator<Item = &'a gpui::KeyBinding>,
     os: Os,
 ) -> Vec<String> {
-    let mut keys = Vec::new();
-    for binding in bindings {
-        let gpui_os = match os {
-            Os::Mac => gpui::OperatingSystem::Mac,
-            Os::Linux => gpui::OperatingSystem::Linux,
-            Os::Windows => gpui::OperatingSystem::Windows,
-        };
-        let text = binding
-            .keystrokes()
-            .iter()
-            .map(|key| os.shortcut(&key.unparse(gpui_os)))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !keys.contains(&text) {
-            keys.push(text);
-        }
-    }
-    if os == Os::Mac {
-        let all = keys.clone();
-        keys.retain(|key| mac_native(key).is_none_or(|cmd| !all.contains(&cmd)));
-    }
-    keys
-}
-
-/// The ⌘ form of a macOS ⌃ shortcut without ⌘: "⌃⇧." → "⇧⌘.".
-pub fn mac_native(key: &str) -> Option<String> {
-    const GLYPHS: [char; 4] = ['⌃', '⌥', '⇧', '⌘'];
-    let modifiers: String = key.chars().take_while(|c| GLYPHS.contains(c)).collect();
-    if !modifiers.contains('⌃') || modifiers.contains('⌘') {
-        return None;
-    }
-    let rest = &key[modifiers.len()..];
-    Some(format!("{}⌘{rest}", modifiers.replace('⌃', "")))
+    let gpui_os = match os {
+        Os::Mac => gpui::OperatingSystem::Mac,
+        Os::Linux => gpui::OperatingSystem::Linux,
+        Os::Windows => gpui::OperatingSystem::Windows,
+    };
+    display_chords(
+        os,
+        bindings.map(|binding| {
+            format_chord(
+                os,
+                binding.keystrokes().iter().map(|key| key.unparse(gpui_os)),
+            )
+        }),
+    )
 }
 
 /// The key shown next to `action` in a tooltip or a hint, if it is bound.
@@ -124,13 +84,7 @@ pub fn shortcut_caps(action: &dyn Action, cx: &App) -> Option<Vec<String>> {
                 .map(|key| key.unparse(okilum_shell_editor::editor_ext::host_os()))
                 .collect::<Vec<_>>()
         })
-        .find(|keys| {
-            keys.iter()
-                .map(|key| Os::CURRENT.shortcut(key))
-                .collect::<Vec<_>>()
-                .join(" ")
-                == shown
-        })
+        .find(|keys| format_chord(Os::CURRENT, keys) == shown)
         .map(|keys| {
             keys.iter()
                 .flat_map(|key| Os::CURRENT.key_caps(key))
@@ -190,14 +144,11 @@ pub fn content_shortcuts(action: &dyn Action, editing: bool, cx: &App) -> String
         {
             continue;
         }
-        let key = binding
-            .keystrokes()
-            .iter()
-            .map(|key| {
-                Os::CURRENT.shortcut(&key.unparse(okilum_shell_editor::editor_ext::host_os()))
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let host_os = okilum_shell_editor::editor_ext::host_os();
+        let key = format_chord(
+            Os::CURRENT,
+            binding.keystrokes().iter().map(|key| key.unparse(host_os)),
+        );
         if !shown.contains(&key) {
             shown.push(key);
         }
@@ -210,26 +161,6 @@ pub fn hint(label: &str, action: &dyn Action, cx: &App) -> SharedString {
         Some(key) => format!("{label} {key}").into(),
         None => SharedString::from(label.to_owned()),
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Row {
-    pub group: Group,
-    pub label: &'static str,
-    pub keys: Vec<String>,
-}
-
-/// Case-insensitive match on the label, the group or the key text, so both
-/// "trash" and "⌘N" (or "ctrl+n") find a row.
-pub fn matches(row: &Row, query: &str) -> bool {
-    let query = query.trim().to_lowercase();
-    query.is_empty()
-        || row.label.to_lowercase().contains(&query)
-        || row.group.title().to_lowercase().contains(&query)
-        || row
-            .keys
-            .iter()
-            .any(|key| key.to_lowercase().contains(&query))
 }
 
 /// The keyboard shortcut sheet overlay: the filter field and `rows` under
@@ -365,22 +296,5 @@ mod tests {
             keys_for(&keymap, name(&QuickOpen), Os::Linux),
             ["Ctrl+K", "Super+K"]
         );
-        assert_eq!(mac_native("⌃⇧."), Some("⇧⌘.".into()));
-        assert_eq!(mac_native("⌥⌘\\\\"), None);
-        assert_eq!(mac_native("J"), None);
-    }
-
-    #[test]
-    fn filter_matches_label_group_and_key() {
-        let row = Row {
-            group: Group::Notes,
-            label: "Move to Trash",
-            keys: vec!["Ctrl+Backspace".into()],
-        };
-        assert!(matches(&row, ""));
-        assert!(matches(&row, "  trash "));
-        assert!(matches(&row, "NOTES"));
-        assert!(matches(&row, "ctrl+back"));
-        assert!(!matches(&row, "search"));
     }
 }

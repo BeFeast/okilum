@@ -2,6 +2,7 @@
 //! chrome, viewers, and the app's shortcut sheet (#3238, epic #3241).
 use gpui::{div, px, Action, App, Div, ParentElement as _, SharedString, Styled as _};
 use okilum_shell_kit::brand;
+use okilum_shell_kit::reader_shortcuts::{display_chords, format_chord};
 use okilum_shell_platform::platform::labels::Os;
 
 pub fn keys_for(keymap: &gpui::Keymap, action: &str, os: Os) -> Vec<String> {
@@ -26,39 +27,20 @@ pub fn formatted_keys(keymap: &gpui::Keymap, action: &dyn Action, os: Os) -> Vec
 }
 
 fn display_keys<'a>(bindings: impl Iterator<Item = &'a gpui::KeyBinding>, os: Os) -> Vec<String> {
-    let mut keys = Vec::new();
-    for binding in bindings {
-        let gpui_os = match os {
-            Os::Mac => gpui::OperatingSystem::Mac,
-            Os::Linux => gpui::OperatingSystem::Linux,
-            Os::Windows => gpui::OperatingSystem::Windows,
-        };
-        let text = binding
-            .keystrokes()
-            .iter()
-            .map(|key| os.shortcut(&key.unparse(gpui_os)))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !keys.contains(&text) {
-            keys.push(text);
-        }
-    }
-    if os == Os::Mac {
-        let all = keys.clone();
-        keys.retain(|key| mac_native(key).is_none_or(|cmd| !all.contains(&cmd)));
-    }
-    keys
-}
-
-/// The ⌘ form of a macOS ⌃ shortcut without ⌘: "⌃⇧." → "⇧⌘.".
-fn mac_native(key: &str) -> Option<String> {
-    const GLYPHS: [char; 4] = ['⌃', '⌥', '⇧', '⌘'];
-    let modifiers: String = key.chars().take_while(|c| GLYPHS.contains(c)).collect();
-    if !modifiers.contains('⌃') || modifiers.contains('⌘') {
-        return None;
-    }
-    let rest = &key[modifiers.len()..];
-    Some(format!("{}⌘{rest}", modifiers.replace('⌃', "")))
+    let gpui_os = match os {
+        Os::Mac => gpui::OperatingSystem::Mac,
+        Os::Linux => gpui::OperatingSystem::Linux,
+        Os::Windows => gpui::OperatingSystem::Windows,
+    };
+    display_chords(
+        os,
+        bindings.map(|binding| {
+            format_chord(
+                os,
+                binding.keystrokes().iter().map(|key| key.unparse(gpui_os)),
+            )
+        }),
+    )
 }
 
 /// The key shown next to `action` in a tooltip or a hint, if it is bound.
@@ -87,13 +69,7 @@ pub fn shortcut_caps(action: &dyn Action, cx: &App) -> Option<Vec<String>> {
                 .map(|key| key.unparse(okilum_shell_editor::editor_ext::host_os()))
                 .collect::<Vec<_>>()
         })
-        .find(|keys| {
-            keys.iter()
-                .map(|key| Os::CURRENT.shortcut(key))
-                .collect::<Vec<_>>()
-                .join(" ")
-                == shown
-        })
+        .find(|keys| format_chord(Os::CURRENT, keys) == shown)
         .map(|keys| {
             keys.iter()
                 .flat_map(|key| Os::CURRENT.key_caps(key))
@@ -151,14 +127,11 @@ pub fn content_shortcuts(action: &dyn Action, editing: bool, cx: &App) -> String
         {
             continue;
         }
-        let key = binding
-            .keystrokes()
-            .iter()
-            .map(|key| {
-                Os::CURRENT.shortcut(&key.unparse(okilum_shell_editor::editor_ext::host_os()))
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let host_os = okilum_shell_editor::editor_ext::host_os();
+        let key = format_chord(
+            Os::CURRENT,
+            binding.keystrokes().iter().map(|key| key.unparse(host_os)),
+        );
         if !shown.contains(&key) {
             shown.push(key);
         }

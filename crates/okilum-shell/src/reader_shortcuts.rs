@@ -11,25 +11,17 @@ use platform::labels::Os;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
 
+use okilum_shell_kit::reader_shortcuts::{self as model, Entry, Group, Row};
+use okilum_shell_text::reader_shortcuts::keys_for;
 pub(crate) use okilum_shell_text::reader_shortcuts::{
-    all_shortcuts, content_shortcuts, hint, shortcut, Group, Row,
+    all_shortcuts, content_shortcuts, hint, shortcut,
 };
-use okilum_shell_text::reader_shortcuts::{keys_for, matches};
-
-struct Entry {
-    action: &'static str,
-    label: &'static str,
-    group: Group,
-    #[cfg(all(feature = "reader-test-support", not(test)))]
-    default_binding: bool,
-}
 
 fn entry<A: Action>(label: &'static str, group: Group) -> Entry {
     Entry {
         action: A::name_for_type(),
         label,
         group,
-        #[cfg(all(feature = "reader-test-support", not(test)))]
         default_binding: true,
     }
 }
@@ -38,7 +30,6 @@ fn entry<A: Action>(label: &'static str, group: Group) -> Entry {
 /// not acquire an unsolicited default shortcut.
 fn menu_entry<A: Action>(label: &'static str, group: Group) -> Entry {
     Entry {
-        #[cfg(all(feature = "reader-test-support", not(test)))]
         default_binding: false,
         ..entry::<A>(label, group)
     }
@@ -289,30 +280,11 @@ fn catalog() -> Vec<Entry> {
 }
 
 pub(crate) fn action_label(action: &str) -> String {
-    catalog()
-        .into_iter()
-        .find(|entry| entry.action == action)
-        .map(|entry| entry.label.to_string())
-        .unwrap_or_else(|| action.rsplit("::").next().unwrap_or(action).to_string())
+    model::action_label(&catalog(), action)
 }
 
-/// Sheet rows for the current keymap. Actions with no binding on this
-/// platform are left out rather than shown without a key.
 pub(crate) fn rows(keymap: &gpui::Keymap, os: Os) -> Vec<Row> {
-    let mut rows: Vec<Row> = catalog()
-        .into_iter()
-        .filter_map(|entry| {
-            let keys = keys_for(keymap, entry.action, os);
-            (!keys.is_empty()).then_some(Row {
-                group: entry.group,
-                label: entry.label,
-                keys,
-            })
-        })
-        .collect();
-    // Stable: catalog order within each group.
-    rows.sort_by_key(|row| row.group);
-    rows
+    model::rows(catalog(), |action| keys_for(keymap, action, os))
 }
 
 pub(crate) struct Sheet {
@@ -378,7 +350,7 @@ impl Reader {
         let query = self.shortcut_sheet.input.read(cx).value().to_string();
         let rows: Vec<Row> = rows(&cx.key_bindings().borrow(), Os::CURRENT)
             .into_iter()
-            .filter(|row| matches(row, &query))
+            .filter(|row| model::matches(row, &query))
             .collect();
         let reader = cx.entity().downgrade();
         okilum_shell_text::reader_shortcuts::sheet(

@@ -2,7 +2,8 @@
 //! Parsing is transactional: an invalid file retains the last working keymap.
 use crate::platform::labels;
 use gpui::{Action, App, BorrowAppContext as _, Global, KeyBinding, Task, Window, WindowId};
-use okilum_shell_kit::reader_layout;
+pub use okilum_shell_kit::shortcut_conflicts::Row;
+use okilum_shell_kit::{reader_layout, shortcut_conflicts};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -47,17 +48,6 @@ impl Default for Document {
             bindings: Vec::new(),
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct Row {
-    pub action: String,
-    pub args: Option<serde_json::Value>,
-    pub label: String,
-    pub context: String,
-    pub keys: Vec<String>,
-    pub defaults: Vec<String>,
-    pub changed: bool,
 }
 
 /// Application services used when presenting or reloading a keymap.
@@ -512,10 +502,7 @@ pub fn set_recording(value: Option<WindowId>, cx: &mut App) {
 }
 
 pub fn key_label(key: &str) -> String {
-    key.split_whitespace()
-        .map(|key| labels::Os::CURRENT.shortcut(key))
-        .collect::<Vec<_>>()
-        .join(" ")
+    okilum_shell_kit::reader_shortcuts::format_chord(labels::Os::CURRENT, key.split_whitespace())
 }
 
 pub fn save(
@@ -558,71 +545,25 @@ pub fn put(document: &mut Document, entry: Override) {
     document.bindings.push(entry);
 }
 
-/// Warnings describe real overlaps, including chord prefixes. Different Read
-/// and Editor contexts are independent; broader/global bindings may be shadowed.
 pub fn conflicts(row: &Row, key: &str, cx: &App) -> (Vec<String>, Vec<String>) {
-    let mut same = Vec::new();
-    let mut warnings = Vec::new();
-    let scope = context(&row.context).ok().flatten();
-    let candidate = scope
-        .as_deref()
-        .and_then(|s| gpui::KeyBindingContextPredicate::parse(s).ok());
-    for other in &cx.global::<Keymap>().rows {
-        if other.action == row.action && other.args == row.args && other.context == row.context {
-            continue;
-        }
-        if !other.keys.iter().any(|other| {
-            other == key
-                || other.starts_with(&format!("{key} "))
-                || key.starts_with(&format!("{other} "))
-        }) {
-            continue;
-        }
-        if other.context == row.context && other.keys.iter().any(|other| other == key) {
-            same.push(other.label.clone());
-            continue;
-        }
-        let other_predicate = context(&other.context)
-            .ok()
-            .flatten()
-            .and_then(|s| gpui::KeyBindingContextPredicate::parse(&s).ok());
-        let overlap = match (&candidate, other_predicate) {
+    let candidate = conflict_predicate(&row.context);
+    shortcut_conflicts::conflicts(
+        row,
+        key,
+        &cx.global::<Keymap>().rows,
+        labels::Os::CURRENT,
+        |other| match (&candidate, conflict_predicate(other)) {
             (Some(a), Some(b)) => a.is_superset(&b) || b.is_superset(a),
             _ => true,
-        };
-        if overlap {
-            warnings.push(format!(
-                "{} ({}) may be shadowed",
-                other.label, other.context
-            ));
-        }
-    }
-    if cfg!(target_os = "windows") && key.contains("ctrl-") && key.contains("alt-") {
-        warnings.push("Ctrl+Alt can be AltGr on Windows and may interfere with typing.".into());
-    }
-    let reserved = [
-        "alt-tab",
-        "alt-f4",
-        "ctrl-alt-delete",
-        "ctrl-space",
-        "cmd-space",
-        "cmd-tab",
-        "cmd-alt-escape",
-    ]
-    .into_iter()
-    .find(|reserved| *reserved == key);
-    if let Some(reserved) = reserved {
-        warnings.push(
-            labels::with_shortcut("May be reserved by your operating system:", reserved).into(),
-        );
-    } else if key.contains("super-") {
-        warnings.push("Your window manager may reserve this shortcut.".into());
-    }
-    same.sort();
-    same.dedup();
-    warnings.sort();
-    warnings.dedup();
-    (same, warnings)
+        },
+    )
+}
+
+fn conflict_predicate(scope: &str) -> Option<gpui::KeyBindingContextPredicate> {
+    context(scope)
+        .ok()
+        .flatten()
+        .and_then(|s| gpui::KeyBindingContextPredicate::parse(&s).ok())
 }
 
 pub fn stop_recording(window: &Window, cx: &mut App) {
