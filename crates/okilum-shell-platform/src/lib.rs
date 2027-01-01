@@ -94,6 +94,7 @@ pub mod reader_open_windows;
 pub mod reader_owned_windows;
 pub mod reader_paste_jobs;
 pub mod reader_paste_upload;
+pub mod reader_recent;
 pub mod reader_ssh_askpass;
 pub mod reader_toast;
 pub mod reader_trash_dialog;

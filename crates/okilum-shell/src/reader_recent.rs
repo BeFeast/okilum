@@ -3,11 +3,10 @@ use super::*;
 
 pub(super) mod gallery;
 
-use okilum_shell_kit::reader_recent_order::{draft_row, with_history_times};
-use okilum_shell_kit::reader_recent_order::{merge, note_title, outside_history_rows};
-use okilum_shell_kit::reader_recent_order::{outside_row as external_entry, RECENT_GALLERY_LIMIT};
 use okilum_shell_kit::recent_gallery_ui;
-const MRU_LIMIT: usize = 100;
+pub(super) use okilum_shell_platform::reader_recent::RecentDocument;
+use okilum_shell_platform::reader_recent::{self as recent, External, SwitcherState};
+
 const HOLD_DELAY: Duration = Duration::from_millis(200);
 
 #[track_caller]
@@ -36,37 +35,9 @@ impl Reader {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct RecentDocument {
-    root: PathBuf,
-    path: String,
-    title: String,
-    draft_name: Option<String>,
-    single_file: bool,
-}
-
-impl RecentDocument {
-    fn same_file(&self, other: &Self) -> bool {
-        self.root == other.root && self.path == other.path
-    }
-
-    fn location(&self, active_root: &Path) -> String {
-        let folder = Path::new(&self.path).parent().unwrap_or(Path::new(""));
-        if self.single_file || self.root != active_root {
-            return self.root.join(folder).display().to_string();
-        }
-        if folder.as_os_str().is_empty() {
-            return vault_name::folder_name(&self.root);
-        }
-        folder.display().to_string()
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Switcher {
-    history: Vec<RecentDocument>,
-    candidates: Vec<RecentDocument>,
-    selected: usize,
+    state: SwitcherState,
     scroll: ScrollHandle,
     visible: bool,
     show_task: Option<Task<()>>,
@@ -74,47 +45,25 @@ pub(super) struct Switcher {
     gallery_open: bool,
     gallery_vault_only: bool,
     gallery: Option<GallerySession>,
-    /// Recent entries outside the vault inventory (#1528, #3434): unsaved
-    /// drafts, files opened in other vaults, and files opened on their own.
-    /// Absolute paths; read off the UI thread whenever the gallery opens.
-    external: Vec<reader_title_nav::Entry>,
-    /// Newest recorded time of current-vault files, standalone opens included (#3752).
-    current_times: std::collections::HashMap<String, u64>,
-    archived_drafts: Vec<reader_untitled::Listed>,
+    external: External,
     external_generation: u64,
 }
 impl Switcher {
-    fn remember(&mut self, document: RecentDocument) {
-        self.history.retain(|entry| !entry.same_file(&document));
-        self.history.insert(0, document);
-        self.history.truncate(MRU_LIMIT);
-    }
-
     pub(super) fn has_history(&self, root: &Path) -> bool {
-        self.history.iter().any(|entry| entry.root == root)
+        self.state.has_history(root)
     }
 
     pub(super) fn clear_history(&mut self, root: &Path) -> Vec<RecentDocument> {
-        let (removed, kept) = std::mem::take(&mut self.history)
-            .into_iter()
-            .partition(|entry| entry.root == root);
-        self.history = kept;
-        removed
+        self.state.clear_history(root)
     }
 
-    pub(super) fn restore_history(&mut self, mut cleared: Vec<RecentDocument>) {
-        cleared.retain(|entry| !self.history.iter().any(|newer| newer.same_file(entry)));
-        self.history.extend(cleared);
-        self.history.truncate(MRU_LIMIT);
+    pub(super) fn restore_history(&mut self, cleared: Vec<RecentDocument>) {
+        self.state.restore_history(cleared);
     }
 
     pub(super) fn remap(&mut self, root: &Path, plan: &reader_path_moves::Plan) {
-        for entry in self.history.iter_mut().filter(|entry| entry.root == root) {
-            if let Some(target) = plan.target(&entry.path) {
-                entry.path = target.to_owned();
-                entry.title = Vault::title_of(&entry.path);
-            }
-        }
+        self.state
+            .remap(root, |path| plan.target(path).map(str::to_owned));
     }
 
     fn begin(
@@ -122,24 +71,16 @@ impl Switcher {
         candidates: Vec<RecentDocument>,
         current: Option<(&Path, &str)>,
         delta: isize,
-    ) {
-        self.cancel();
-        self.candidates = candidates;
-        self.selected = current
-            .and_then(|(root, path)| {
-                self.candidates
-                    .iter()
-                    .position(|entry| entry.root == root && entry.path == path)
-            })
-            .unwrap_or(if delta > 0 {
-                self.candidates.len() - 1
-            } else {
-                0
-            });
+    ) -> bool {
+        if !self.state.begin(candidates, current, delta) {
+            return false;
+        }
+        self.reset_presentation();
+        true
     }
 
     pub fn open(&self) -> bool {
-        self.gallery_open || !self.candidates.is_empty()
+        self.gallery_open || !self.state.candidates().is_empty()
     }
 
     pub(super) fn visible(&self) -> bool {
@@ -169,23 +110,29 @@ impl Switcher {
 
     fn step(&mut self, delta: isize) {
         self.invalidate_release();
-        if !self.candidates.is_empty() && !self.gallery_open {
-            self.selected = (self.selected as isize + delta)
-                .rem_euclid(self.candidates.len() as isize) as usize;
-            self.scroll.scroll_to_item(self.selected);
+        if !self.gallery_open {
+            if let Some(selected) = self.state.step(delta) {
+                self.scroll.scroll_to_item(selected);
+            }
         }
     }
+
     fn take(&mut self) -> Option<RecentDocument> {
         if self.gallery_open {
             return None;
         }
-        let result = self.candidates.get(self.selected).cloned();
-        self.cancel();
+        let result = self.state.take();
+        self.reset_presentation();
         result
     }
+
     pub fn cancel(&mut self) {
+        self.state.cancel();
+        self.reset_presentation();
+    }
+
+    fn reset_presentation(&mut self) {
         self.invalidate_release();
-        self.candidates.clear();
         self.visible = false;
         self.show_task = None;
         self.gallery_open = false;
@@ -206,46 +153,6 @@ struct GallerySession {
     focused: bool,
     navigation: u64,
     _subscriptions: Vec<Subscription>,
-}
-
-mod lifecycle {
-    use std::sync::Arc;
-    pub(super) fn same_inventory<T>(left: Option<&Arc<T>>, right: Option<&Arc<T>>) -> bool {
-        match (left, right) {
-            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        #[test]
-        fn accepted_inventory_identity_includes_same_path_source_updates() {
-            let first = Arc::new(vec!["a.md"]);
-            let retained = first.clone();
-            let accepted = Arc::new(vec!["a.md"]);
-            assert!(same_inventory(Some(&first), Some(&retained)));
-            assert!(!same_inventory(Some(&first), Some(&accepted)));
-            assert!(!same_inventory(Some(&first), None));
-            assert!(same_inventory::<Vec<&str>>(None, None));
-        }
-    }
-}
-
-fn external_vault_location(root: &Path, relative: &str) -> String {
-    let vault = okilum_core::vault_descriptor::read(root)
-        .and_then(|value| {
-            value
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .and_then(vault_name::clean)
-        })
-        .unwrap_or_else(|| vault_name::folder_name(root));
-    match relative.rsplit_once('/') {
-        Some((parent, _)) if !parent.is_empty() => format!("{vault} · {parent}"),
-        _ => vault,
-    }
 }
 
 impl Reader {
@@ -424,61 +331,33 @@ impl Reader {
         cx.notify();
     }
 
-    /// Unsaved drafts first, then files from the selected history scope.
     pub(super) fn recent_gallery_entries(&self) -> Vec<reader_title_nav::Entry> {
         let vault_only = self.recent_switcher.gallery_vault_only;
-        let mut entries: Vec<_> = self
-            .recent_switcher
-            .external
-            .iter()
-            .filter(|entry| !vault_only || entry.unsaved)
-            .cloned()
-            .collect();
-        if self.single_file {
-            // The file on screen leads even before history records it; a
-            // draft on screen is already listed with the drafts.
-            let current = self.vault_root.join(&self.pane.current_rel);
-            let current = current.to_string_lossy().into_owned();
-            if !self.pane.current_rel.is_empty()
-                && !entries.iter().any(|entry| entry.path == current)
-            {
-                let position = entries.iter().take_while(|entry| entry.unsaved).count();
-                let now = Some(u64::MAX); // Reads "now" and stays equal across refreshes.
-                entries.insert(
-                    position,
-                    external_entry(&current, now, false, None, None, None),
-                );
-            }
-            entries.truncate(RECENT_GALLERY_LIMIT);
-            return entries;
-        }
-        // Newest first across vaults, capped only after the merge; the current
-        // vault leads equal times (#3752).
-        let times = &self.recent_switcher.current_times;
-        let vault = with_history_times(self.recent_vault_entries(vault_only), times);
-        merge(&self.vault_root, vault.chain(entries), RECENT_GALLERY_LIMIT)
+        self.recent_switcher.external.gallery_entries(
+            &self.vault_root,
+            &self.pane.current_rel,
+            self.single_file,
+            vault_only,
+            || self.recent_vault_entries(vault_only),
+        )
     }
 
     pub(super) fn recent_vault_entries(&self, vault_only: bool) -> Vec<reader_title_nav::Entry> {
         let Some(inventory) = &self.quick_open.inventory else {
             return Vec::new();
         };
-        self.nav_entries_in_scope(
+        let entries = self.nav_entries_in_scope(
             reader_title_nav::Menu::Recent,
             reader_sidebar::now(),
             false,
             Some(reader_title_nav::Scope::Vault),
+        );
+        recent::vault_entries(
+            entries,
+            inventory,
+            &self.sidebar.moved_uncertain,
+            vault_only,
         )
-        .into_iter()
-        .filter(|entry| {
-            let absolute = Path::new(&entry.path).is_absolute();
-            !entry.folder
-                && !(vault_only && absolute)
-                && (self.sidebar.moved_uncertain.contains(&entry.path)
-                    || absolute
-                    || inventory.iter().any(|file| file.path == entry.path))
-        })
-        .collect()
     }
 
     pub(super) fn refresh_recent_drafts(
@@ -487,9 +366,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         if let Some(file) = discarded {
-            self.recent_switcher
-                .external
-                .retain(|entry| Path::new(&entry.path) != file);
+            self.recent_switcher.external.discard(file);
         }
         if self.recent_switcher.gallery_open {
             self.load_recent_external(cx);
@@ -513,62 +390,15 @@ impl Reader {
             self.recent_switcher.external_generation.wrapping_add(1);
         let generation = self.recent_switcher.external_generation;
         let read = cx.background_executor().spawn(async move {
-            let drafts = reader_untitled::list(&session).into_iter();
-            let mut entries: Vec<_> = drafts
-                .map(|draft| draft_row(&draft.file.to_string_lossy(), draft.modified, draft.label))
-                .collect();
-            // Keep the current draft accessible even when the bounded listing omits it.
-            if let Some((root, file)) = current.and_then(|root| {
-                let folder = reader_untitled::draft_folder(&session, &root)?;
-                Some((root, reader_untitled::document(&folder)?))
-            }) {
-                let path = file.to_string_lossy().into_owned();
-                if !entries.iter().any(|entry| entry.path == path) {
-                    // u64::MAX reads "now"; see the single-file row above.
-                    let label = reader_untitled::default_label(&root);
-                    entries.insert(0, draft_row(&path, u64::MAX, label));
-                }
-            }
-            let mut opened =
-                reader_history::ReadingHistory::recent_documents(&session).unwrap_or_default();
-            if single_file {
-                let files =
-                    reader_history::ReadingHistory::quick_files(&session).unwrap_or_default();
-                let files = files.into_iter().filter(|(file, _)| file.is_file());
-                opened.extend(files.filter_map(|(file, at)| {
-                    Some(reader_history::RecentDocument {
-                        root: file.parent()?.to_owned(),
-                        path: file.file_name()?.to_string_lossy().into_owned(),
-                        at,
-                        single_file: true,
-                    })
-                }));
-            }
-            // Records of one file collapse onto their owning vault before any
-            // title is read (#3752); drafts are listed above, saved or not.
-            let draft = |file: &Path| {
-                reader_untitled::draft_folder(&session, file.parent().unwrap_or(file)).is_some()
-            };
-            let current = (!single_file).then_some(current_vault_root.as_path());
-            let location = external_vault_location;
-            let outside = outside_history_rows(opened, current, draft, note_title, location);
-            entries.extend(outside.rows);
-            // Drafts first, then newest first; the gallery caps after its own merge.
-            let entries = merge(&current_vault_root, entries, usize::MAX);
-            let archived = reader_untitled::archive::list_archived(&session);
-            (entries, outside.current_times, archived)
+            recent::load_external(&session, single_file, &current_vault_root, current)
         });
         cx.spawn(async move |this, cx| {
-            let (entries, times, archived_drafts) = read.await;
+            let external = read.await;
             let _ = this.update(cx, |this, cx| {
                 if this.recent_switcher.external_generation == generation
-                    && (this.recent_switcher.external != entries
-                        || this.recent_switcher.current_times != times
-                        || this.recent_switcher.archived_drafts != archived_drafts)
+                    && this.recent_switcher.external != external
                 {
-                    this.recent_switcher.external = entries;
-                    this.recent_switcher.current_times = times;
-                    this.recent_switcher.archived_drafts = archived_drafts;
+                    this.recent_switcher.external = external;
                     cx.notify();
                 }
             });
@@ -630,7 +460,7 @@ impl Reader {
             }
             return;
         }
-        if !lifecycle::same_inventory(session.inventory.as_ref(), inventory.as_ref())
+        if !recent::same_inventory(session.inventory.as_ref(), inventory.as_ref())
             || session.entries != entries
             || session.view.read(cx).needs_preview_refresh(cx)
         {
@@ -718,12 +548,12 @@ impl Reader {
                 archived: self
                     .session_directory
                     .clone()
-                    .filter(|_| !self.recent_switcher.archived_drafts.is_empty())
+                    .filter(|_| !self.recent_switcher.external.archived.is_empty())
                     .map(|session| {
                         reader_untitled::archive::menu(
                             Button::new("recent-archived-drafts").small().ghost(),
                             session,
-                            &self.recent_switcher.archived_drafts,
+                            &self.recent_switcher.external.archived,
                         )
                         .into_any_element()
                     }),
@@ -823,10 +653,7 @@ impl Reader {
 
     fn recent_document(&self, cx: &App) -> Option<RecentDocument> {
         let path = &self.pane.current_rel;
-        if self.pane.built_in_document
-            || !path.to_ascii_lowercase().ends_with(".md")
-            || okilum_core::excalidraw::is_drawing(path)
-        {
+        if self.pane.built_in_document || !recent::is_recent_document(path) {
             return None;
         }
         let draft_name = self
@@ -853,7 +680,7 @@ impl Reader {
 
     pub(super) fn remember_recent_document(&mut self, cx: &App) {
         if let Some(document) = self.recent_document(cx) {
-            self.recent_switcher.remember(document);
+            self.recent_switcher.state.remember(document);
         }
     }
 
@@ -865,14 +692,7 @@ impl Reader {
             .recent_document(cx)
             .filter(|entry| entry.draft_name.is_some())
         {
-            if let Some(entry) = self
-                .recent_switcher
-                .history
-                .iter_mut()
-                .find(|entry| entry.same_file(&document))
-            {
-                *entry = document;
-            }
+            self.recent_switcher.state.refresh_existing(document);
         }
     }
 
@@ -889,38 +709,20 @@ impl Reader {
             self.refresh_recent_draft_label(cx);
             let current = (self.pane.file_preview.is_none() && self.document_ready())
                 .then_some((self.vault_root.as_path(), self.pane.current_rel.as_str()));
-            let candidates: Vec<_> = self
-                .recent_switcher
-                .history
-                .iter()
-                .filter(|entry| {
-                    if self.split.is_some()
-                        && (entry.root != self.vault_root || entry.single_file != self.single_file)
-                    {
-                        return false;
-                    }
-                    if entry.draft_name.is_some() {
-                        return self.session_directory.as_deref().is_some_and(|session| {
-                            reader_untitled::switchable(session, &entry.root, cx)
-                        });
-                    }
-                    entry.root != self.vault_root
-                        || entry.single_file
-                        || self.quick_open.inventory.as_ref().is_none_or(|inventory| {
-                            inventory.iter().any(|note| note.path == entry.path)
-                        })
-                })
-                .cloned()
-                .collect();
-            if candidates.is_empty()
-                || (candidates.len() == 1
-                    && current.is_some_and(|(root, path)| {
-                        candidates[0].root == root && candidates[0].path == path
-                    }))
-            {
+            let candidates = self.recent_switcher.state.candidates_for(
+                &self.vault_root,
+                self.single_file,
+                self.split.is_some(),
+                self.quick_open.inventory.as_deref().map(Vec::as_slice),
+                |root| {
+                    self.session_directory
+                        .as_deref()
+                        .is_some_and(|session| reader_untitled::switchable(session, root, cx))
+                },
+            );
+            if !self.recent_switcher.begin(candidates, current, delta) {
                 return;
             }
-            self.recent_switcher.begin(candidates, current, delta);
             self.recent_switcher.show_task = Some(cx.spawn_in(window, async move |reader, cx| {
                 cx.background_executor().timer(HOLD_DELAY).await;
                 let _ = reader.update_in_own_window(cx, |reader, window, cx| {
@@ -1026,31 +828,19 @@ impl Reader {
                 div().into_any_element()
             };
         }
-        let rows = self
-            .recent_switcher
-            .candidates
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let location = if let Some(draft_name) = &entry.draft_name {
-                    self.recent_switcher
-                        .candidates
-                        .iter()
-                        .any(|other| !entry.same_file(other) && entry.title == other.title)
-                        .then(|| draft_name.clone())
-                } else {
-                    Some(entry.location(&self.vault_root))
-                };
-                let row = okilum_shell_kit::recent_switcher_ui::row(
-                    index,
-                    index == self.recent_switcher.selected,
-                    entry.title.clone(),
-                    location,
-                    cx,
-                );
-                let preview = self.list_preview_entry(&entry.path, entry.title.clone());
-                reader_recent::list_hover(row, &entry.root, preview)
-            });
+        let state = &self.recent_switcher.state;
+        let rows = state.candidates().iter().enumerate().map(|(index, entry)| {
+            let location = state.location(entry, &self.vault_root);
+            let row = okilum_shell_kit::recent_switcher_ui::row(
+                index,
+                index == state.selected(),
+                entry.title.clone(),
+                location,
+                cx,
+            );
+            let preview = self.list_preview_entry(&entry.path, entry.title.clone());
+            reader_recent::list_hover(row, &entry.root, preview)
+        });
         okilum_shell_kit::recent_switcher_ui::panel(&self.recent_switcher.scroll, rows, cx)
     }
 }

@@ -3,9 +3,7 @@ use gpui::{App, Context, Window};
 use okilum_shell_kit::vault_name as names;
 use std::path::{Path, PathBuf};
 
-pub(crate) use names::{
-    clean, folder_name, path_tooltip, read, remember, shown, stored, window_title,
-};
+pub(crate) use names::{folder_name, path_tooltip, read, remember, shown, stored, window_title};
 
 pub(crate) fn watch(root: PathBuf, cx: &mut App) {
     names::watch(

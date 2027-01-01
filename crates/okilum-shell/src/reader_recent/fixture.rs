@@ -24,11 +24,13 @@ impl Switcher {
         })
     }
     pub fn remember(&mut self, path: &str) {
-        self.0.remember(document(path));
+        self.0.state.remember(document(path));
     }
     pub fn begin_history(&mut self, current: &str) {
         self.0.begin(
-            self.0.history.clone(),
+            self.0
+                .state
+                .candidates_for(Path::new("/vault"), false, false, None, |_| true),
             Some((Path::new("/vault"), current)),
             1,
         );
@@ -44,7 +46,7 @@ impl Switcher {
         self.0.step(delta);
     }
     pub fn selected(&self) -> &str {
-        &self.0.candidates[self.0.selected].path
+        &self.0.state.candidates()[self.0.state.selected()].path
     }
     pub fn take(&mut self) -> Option<String> {
         self.0.take().map(|doc| doc.path)
