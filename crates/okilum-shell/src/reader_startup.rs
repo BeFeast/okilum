@@ -1,7 +1,7 @@
 //! Local Reader startup. Saved managed identities are never read on this path.
 use super::{
     reader_history, reader_open,
-    reader_recent_vaults::{self, Status, Unavailable},
+    reader_recent_vaults::{Status, Unavailable},
     Opts,
 };
 use gpui::*;
@@ -14,7 +14,8 @@ pub(crate) use okilum_shell_viewers::reader_startup_data::{
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
 pub(crate) mod unopened;
-use okilum_shell_kit::reader_open_windows::as_saved;
+pub(crate) use okilum_shell_kit::reader_startup::Startup;
+use okilum_shell_kit::{reader_open_windows::as_saved, reader_recent_vaults};
 use okilum_shell_viewers::reader_startup_data::FallbackData;
 use std::path::{Path, PathBuf};
 
@@ -36,30 +37,6 @@ fn load_startup_data(
     )
 }
 
-#[derive(Default)]
-pub(crate) struct Startup {
-    superseded: bool,
-    /// By a request of the user, whose window may not be up yet.
-    requested: bool,
-    entry: Option<AnyWindowHandle>,
-    /// A launch is reading history and opening its windows (#4148).
-    launching: bool,
-    /// The default or last vault, or the start screen, was asked for.
-    fell_back: bool,
-}
-impl Global for Startup {}
-impl Startup {
-    /// Startup has not yet opened its windows or the start screen.
-    pub(crate) fn launching(&self) -> bool {
-        self.launching
-    }
-
-    /// The start window, while it is up.
-    pub(crate) fn entry_window(&self) -> Option<AnyWindowHandle> {
-        self.entry
-    }
-}
-
 /// Explicit file delivery or a picker choice wins over an in-flight history read.
 ///
 /// The start window closes only once another window exists. A vault window
@@ -72,7 +49,7 @@ impl Startup {
 pub(crate) fn supersede(cx: &mut App) {
     reader_open::clear_pending_dashboard_link(cx);
     if cx.has_global::<Startup>() {
-        cx.global_mut::<Startup>().requested = true;
+        cx.global_mut::<Startup>().request();
     }
     retire(cx);
 }
@@ -85,8 +62,8 @@ pub(crate) fn retire(cx: &mut App) {
         return;
     }
     let state = cx.global_mut::<Startup>();
-    state.superseded = true;
-    let Some(entry) = state.entry else {
+    state.supersede();
+    let Some(entry) = state.entry_window() else {
         return;
     };
     // Owned tools (including first-run Sync Settings) do not replace the start
@@ -96,7 +73,7 @@ pub(crate) fn retire(cx: &mut App) {
         .iter()
         .any(|window| *window != entry && super::reader_owned_windows::owner(*window, cx) != entry)
     {
-        cx.global_mut::<Startup>().entry = None;
+        cx.global_mut::<Startup>().set_entry_window(None);
         let _ = entry.update(cx, |_, window, cx| {
             // Named in the close log, not left as an unexplained removal (#2805).
             super::reader_diagnostics::window_close_requested(
@@ -180,8 +157,7 @@ pub(crate) fn launch_with_preloaded(
     let directory = opts.session_directory.clone();
     let diagnostics = opts.diagnostics.clone();
     if cx.has_global::<Startup>() {
-        cx.global_mut::<Startup>().launching = true;
-        cx.global_mut::<Startup>().fell_back = false;
+        cx.global_mut::<Startup>().begin_launch();
     }
     let attempt = first_window::attempt();
     cx.spawn(async move |cx| {
@@ -189,7 +165,7 @@ pub(crate) fn launch_with_preloaded(
         launch_task(opts, preloaded, directory, diagnostics, cx).await;
         cx.update(|cx| {
             if cx.has_global::<Startup>() {
-                cx.global_mut::<Startup>().launching = false;
+                cx.global_mut::<Startup>().finish_launch();
             }
             // Startup ended on the start screen or without a vault window:
             // the dashboard link has no window left to open in (#4148).
@@ -246,7 +222,7 @@ async fn launch_task(
                 .collect();
             let restored = cx.update(|cx| {
                 super::vault_name::remember_sync(sync_names, cx);
-                if cx.global::<Startup>().superseded {
+                if cx.global::<Startup>().superseded() {
                     return None;
                 }
                 if let Some(dir) = &preloaded.directory {
@@ -330,17 +306,13 @@ async fn open_fallback(mut opts: Opts, fb: FallbackData, cx: &mut AsyncApp) {
         super::vault_name::remember(fb.names, cx);
         super::vault_name::remember_sync(fb.sync_names, cx);
         // A saved window that did not open supersedes nothing (#4346).
-        let &mut Startup {
-            requested,
-            superseded,
-            fell_back,
-            ..
-        } = cx.default_global::<Startup>();
-        let done = requested || fell_back || unopened::all_closed(cx);
-        if done || (superseded && !unopened::nothing_else(cx)) {
+        cx.default_global::<Startup>();
+        let proceed = cx.update_global::<Startup, _>(|startup, cx| {
+            startup.begin_fallback(unopened::all_closed(cx), || unopened::nothing_else(cx))
+        });
+        if !proceed {
             return;
         }
-        cx.global_mut::<Startup>().fell_back = true;
         // The details go to the log; the start screen says it in plain words (#1368).
         let (roots, restore, notice) = match history {
             Ok((directory, roots, restore)) => {
@@ -702,7 +674,7 @@ fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
                 cx.update(|cx| {
                     let window = AnyWindowHandle::from(window);
                     super::window_state::reveal(window, cx);
-                    cx.global_mut::<Startup>().entry = Some(window);
+                    cx.global_mut::<Startup>().set_entry_window(Some(window));
                     unopened::replace(cx);
                     if super::reader_untitled::archive::changed(cx) {
                         if let Some(entry) = entry_entity(cx) {
@@ -724,7 +696,7 @@ fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
 /// The open start screen entity, when the start screen is showing.
 pub(crate) fn entry_entity(cx: &App) -> Option<Entity<Entry>> {
     cx.try_global::<Startup>()
-        .and_then(|startup| startup.entry)
+        .and_then(Startup::entry_window)
         .and_then(|window| {
             window
                 .downcast::<Root>()?
@@ -845,9 +817,7 @@ impl Entry {
 
     /// Nothing to list: the first-launch screen (#3208).
     pub(crate) fn first_launch(&self) -> bool {
-        self.roots.is_empty()
-            && self.state.listing.drafts.is_empty()
-            && self.state.listing.archived_drafts.is_empty()
+        self.state.first_launch(&self.roots)
     }
 
     /// The vaults listed without Show all: the newest
@@ -863,14 +833,7 @@ impl Entry {
     }
 
     fn select_first_available(&mut self, cx: &App) {
-        let rows = self.rows(cx);
-        self.view.selected = rows
-            .iter()
-            .position(|row| match row {
-                Row::Vault(root) => self.state.unavailable(root).is_none(),
-                Row::Draft(_) => false,
-            })
-            .unwrap_or(0);
+        self.view.selected = self.state.first_available(&self.rows(cx));
     }
 
     /// The rows on screen now: drafts first, then vaults, filtered by the
@@ -903,21 +866,14 @@ impl Entry {
         self.view.start_opening(Row::Vault(root.clone()), cx);
         // The folder may have gone while the start screen was up. Checked off
         // the UI thread: a dead network share must not stall the window.
-        let network = self.state.listing.network.clone();
-        let checking = cx.background_executor().spawn({
-            let root = root.clone();
-            async move {
-                reader_recent_vaults::check_all(
-                    std::slice::from_ref(&root),
-                    &network,
-                    reader_recent_vaults::CHECK_PATIENCE,
-                )
-                .pop()
-                .map_or(Status::Ready, |(_, status)| status)
-            }
-        });
+        let checking = self
+            .state
+            .check(vec![root.clone()], cx.background_executor());
         cx.spawn(async move |entry, cx| {
-            let status = checking.await;
+            let status = checking
+                .await
+                .pop()
+                .map_or(Status::Ready, |(_, status)| status);
             let _ = entry.update(cx, |entry, cx| {
                 let unavailable = status.unavailable().is_some();
                 entry.state.status.insert(root.clone(), status);
@@ -962,16 +918,11 @@ impl Entry {
         if roots.is_empty() {
             return;
         }
-        let network = self.state.listing.network.clone();
-        let checking = cx.background_executor().spawn(async move {
-            reader_recent_vaults::check_all(&roots, &network, reader_recent_vaults::CHECK_PATIENCE)
-        });
+        let checking = self.state.check(roots, cx.background_executor());
         cx.spawn(async move |entry, cx| {
             let checked = checking.await;
             let _ = entry.update(cx, |entry, cx| {
-                for (root, status) in checked {
-                    entry.state.status.insert(root, status);
-                }
+                entry.state.apply_checks(checked);
                 cx.notify();
             });
         })
@@ -981,27 +932,13 @@ impl Entry {
     /// Try again on one vault; if it is still unavailable, its row briefly
     /// says so.
     pub(crate) fn try_again(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        let network = self.state.listing.network.clone();
-        let checking = cx.background_executor().spawn({
-            let root = root.clone();
-            async move {
-                reader_recent_vaults::check_all(
-                    std::slice::from_ref(&root),
-                    &network,
-                    reader_recent_vaults::CHECK_PATIENCE,
-                )
-            }
-        });
+        let checking = self
+            .state
+            .check(vec![root.clone()], cx.background_executor());
         cx.spawn(async move |entry, cx| {
             let checked = checking.await;
             let _ = entry.update(cx, |entry, cx| {
-                let still = checked
-                    .iter()
-                    .any(|(_, status)| status.unavailable().is_some());
-                for (checked, status) in checked {
-                    entry.state.status.insert(checked, status);
-                }
-                if still {
+                if entry.state.apply_checks(checked) {
                     entry.view.still_unavailable(root, cx);
                 }
                 cx.notify();
@@ -1068,19 +1005,9 @@ impl Entry {
     /// Take a vault off the list; its folder is left alone. Undo lists it
     /// again in the same place.
     pub(crate) fn remove(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        let directory = self.state.directory.clone();
-        let hiding = cx.background_executor().spawn({
-            let root = root.clone();
-            async move {
-                match directory {
-                    Some(directory) => reader_history::ReadingHistory::hide_roots(
-                        &directory,
-                        std::slice::from_ref(&root),
-                    ),
-                    None => Ok(()),
-                }
-            }
-        });
+        let hiding = self
+            .state
+            .set_hidden(vec![root.clone()], true, cx.background_executor());
         cx.spawn(async move |entry, cx| {
             let result = hiding.await;
             let _ = entry.update(cx, |entry, cx| {
@@ -1090,16 +1017,8 @@ impl Entry {
                             entry.roots.remove(index);
                             entry.view.removed(root.clone(), index, cx);
                         }
-                        entry.state.status.remove(&root);
+                        entry.state.remove_vault(&root);
                         super::reader_open_windows::forget(&root, cx);
-                        if entry
-                            .state
-                            .notice
-                            .as_ref()
-                            .is_some_and(|notice| notice.root.as_ref() == Some(&root))
-                        {
-                            entry.state.notice = None;
-                        }
                         let rows = entry.rows(cx).len();
                         entry.view.clamp_selection(rows);
                     }
@@ -1108,10 +1027,7 @@ impl Entry {
                             "Cannot remove {} from the list: {error:#}",
                             root.display()
                         );
-                        entry.state.notice = Some(Notice {
-                            text: "The list couldn’t be updated. Try again.".into(),
-                            root: Some(root),
-                        });
+                        entry.state.notice = Some(Notice::list_update_failed(Some(root)));
                     }
                 }
                 cx.notify();
@@ -1122,19 +1038,9 @@ impl Entry {
 
     /// Undo of Remove: the vault returns to its place in the list.
     pub(crate) fn undo_remove(&mut self, root: PathBuf, index: usize, cx: &mut Context<Self>) {
-        let directory = self.state.directory.clone();
-        let showing = cx.background_executor().spawn({
-            let root = root.clone();
-            async move {
-                match directory {
-                    Some(directory) => reader_history::ReadingHistory::unhide_roots(
-                        &directory,
-                        std::slice::from_ref(&root),
-                    ),
-                    None => Ok(()),
-                }
-            }
-        });
+        let showing = self
+            .state
+            .set_hidden(vec![root.clone()], false, cx.background_executor());
         cx.spawn(async move |entry, cx| {
             let result = showing.await;
             let _ = entry.update(cx, |entry, cx| {
@@ -1158,9 +1064,7 @@ impl Entry {
     /// Refresh the start screen's draft list after a safe discard or restore (#3453).
     pub(crate) fn refresh_drafts(&mut self, discarded: Option<&Path>, cx: &mut Context<Self>) {
         if let Some(file) = discarded {
-            self.state.listing.drafts.retain(|draft| {
-                draft.file != file && draft.file.canonicalize().ok().as_deref() != Some(file)
-            });
+            self.state.discard_draft(file);
             let rows = self.rows(cx).len();
             self.view.clamp_selection(rows);
             cx.notify();
@@ -1196,14 +1100,9 @@ impl Entry {
     /// and their reading places are left alone, unsaved drafts stay, and
     /// opening one as a vault again lists it again.
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
-        let directory = self.state.directory.clone();
-        let roots = self.roots.clone();
-        let hiding = cx.background_executor().spawn(async move {
-            match directory {
-                Some(directory) => reader_history::ReadingHistory::hide_roots(&directory, &roots),
-                None => Ok(()),
-            }
-        });
+        let hiding = self
+            .state
+            .set_hidden(self.roots.clone(), true, cx.background_executor());
         cx.spawn(async move |entry, cx| {
             let result = hiding.await;
             let _ = entry.update(cx, |entry, cx| {
@@ -1218,10 +1117,7 @@ impl Entry {
                     }
                     Err(error) => {
                         diagnostic_error!("Cannot clear the list of vaults: {error:#}");
-                        entry.state.notice = Some(Notice {
-                            text: "The list couldn’t be updated. Try again.".into(),
-                            root: None,
-                        });
+                        entry.state.notice = Some(Notice::list_update_failed(None));
                     }
                 }
                 cx.notify();

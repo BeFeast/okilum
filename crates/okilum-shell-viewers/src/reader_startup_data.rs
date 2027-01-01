@@ -3,14 +3,15 @@
 //! `Reader`.
 use crate::reader_open_intent::OpenIntent;
 use gpui::*;
+pub use okilum_shell_kit::reader_startup::{EntryState, Listing, Notice};
 use okilum_shell_kit::{
     reader_history, reader_open_windows,
-    reader_recent_vaults::{self, Status, Unavailable},
+    reader_recent_vaults::{self, Status},
     reader_sidebar::{self, cutover::Cutover},
     reader_ui_state, vault_name,
 };
 use okilum_shell_platform::{diagnostic_trace::Trace, reader_untitled};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The last vault, and whether it can be reopened.
@@ -79,7 +80,7 @@ pub fn load_fallback_data(
     let history = history(directory);
     let listing = history
         .as_ref()
-        .map(|(dir, _, _)| Listing::read(dir))
+        .map(|(dir, _, _)| read_listing(dir))
         .unwrap_or_default();
     // Why a listed vault cannot be opened (#1368, #3208), each folder on its
     // own thread with a deadline: a dead share must not hold up start screen.
@@ -349,26 +350,6 @@ pub fn recent_label(root: &Path, cx: &App) -> String {
     )
 }
 
-/// A notice the start screen shows above its list: the history could not be
-/// read, a window that is not on the list did not reopen, or the list could
-/// not be updated. A listed vault's problem is shown on its own row (#3208).
-#[derive(Clone, Debug)]
-pub struct Notice {
-    pub text: String,
-    pub root: Option<PathBuf>,
-}
-
-impl Notice {
-    pub fn unopened(root: &Path, reason: Option<String>, cx: &App) -> Self {
-        let name = vault_name::shown(root, cx);
-        let reason = reason.unwrap_or_else(|| "it can’t be opened right now".into());
-        Self {
-            text: format!("Couldn’t reopen “{name}”: {reason}."),
-            root: Some(root.to_path_buf()),
-        }
-    }
-}
-
 /// A quiet notice in the front window naming the vaults that did not reopen.
 pub fn skipped_message(skipped: &[PathBuf], cx: &App) -> String {
     let names: Vec<_> = (skipped.iter())
@@ -378,53 +359,20 @@ pub fn skipped_message(skipped: &[PathBuf], cx: &App) -> String {
     format!("Couldn’t reopen {names}: the folder is missing or can’t be read.")
 }
 
-/// What the start screen lists besides the vault roots, read off the UI
-/// thread with the history (#3208).
-#[derive(Clone, Debug, Default)]
-pub struct Listing {
-    /// Unsaved untitled drafts, newest first (#1528).
-    pub drafts: Vec<reader_untitled::Listed>,
-    pub archived_drafts: Vec<reader_untitled::Listed>,
-    /// When each vault was last opened (seconds since the epoch).
-    pub last_opened: HashMap<PathBuf, u64>,
-    pub default_root: Option<PathBuf>,
-    /// Vaults last seen on a network volume.
-    pub network: BTreeSet<PathBuf>,
-}
-
-impl Listing {
-    pub fn read(directory: &Path) -> Self {
-        let vaults = reader_history::ReadingHistory::known_vaults(directory).unwrap_or_default();
-        Self {
-            drafts: reader_untitled::list(directory),
-            archived_drafts: reader_untitled::archive::list_archived(directory),
-            last_opened: vaults
-                .iter()
-                .filter_map(|vault| vault.last_opened.map(|at| (vault.root.clone(), at)))
-                .collect(),
-            default_root: vaults
-                .iter()
-                .find(|vault| vault.is_default)
-                .map(|vault| vault.root.clone()),
-            network: reader_history::ReadingHistory::network_roots(directory).unwrap_or_default(),
-        }
-    }
-}
-
-/// Start screen state besides the vault list.
-#[derive(Default)]
-pub struct EntryState {
-    /// The Reader state the list comes from; removing a vault writes there.
-    pub directory: Option<PathBuf>,
-    /// Whether each checked vault opens, and why not (#3208).
-    pub status: HashMap<PathBuf, Status>,
-    pub notice: Option<Notice>,
-    pub listing: Listing,
-}
-
-impl EntryState {
-    pub fn unavailable(&self, root: &Path) -> Option<&Unavailable> {
-        self.status.get(root).and_then(Status::unavailable)
+pub fn read_listing(directory: &Path) -> Listing {
+    let vaults = reader_history::ReadingHistory::known_vaults(directory).unwrap_or_default();
+    Listing {
+        drafts: reader_untitled::list(directory),
+        archived_drafts: reader_untitled::archive::list_archived(directory),
+        last_opened: vaults
+            .iter()
+            .filter_map(|vault| vault.last_opened.map(|at| (vault.root.clone(), at)))
+            .collect(),
+        default_root: vaults
+            .iter()
+            .find(|vault| vault.is_default)
+            .map(|vault| vault.root.clone()),
+        network: reader_history::ReadingHistory::network_roots(directory).unwrap_or_default(),
     }
 }
 

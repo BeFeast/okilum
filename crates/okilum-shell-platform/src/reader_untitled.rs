@@ -1,5 +1,6 @@
 //! Untitled draft storage, link-rewriting save, retype, archive, and discard
 //! core (#1528, #3474). Never depends on `Reader` or GPUI views.
+pub use okilum_shell_kit::draft_storage::Listed;
 use okilum_shell_kit::draft_storage::{ACTIVE as DIRECTORY, METADATA as META};
 pub use okilum_shell_kit::draft_title::{label, label_from_line};
 pub use okilum_shell_kit::draft_types::STEM;
@@ -65,15 +66,6 @@ pub enum Content {
     Text(String),
     /// The file or its recovery data cannot be read: keep, never classify.
     Unknown,
-}
-
-/// One unsaved draft, as Recent lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Listed {
-    pub file: PathBuf,
-    pub label: String,
-    pub default_label: String,
-    pub modified: u64,
 }
 
 /// The person's home folder.

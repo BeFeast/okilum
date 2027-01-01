@@ -3,7 +3,7 @@ use ::core::prelude::v1::test;
 use gpui::*;
 use okilum_shell::reader_startup_fixture::{
     self as harness, history, recorded_slots, restorable_windows, restore_order, EntryRow,
-    LeftMode, Listing, OpenIntent, ReadingHistory, SidebarState, StartupEntry, Unavailable, LIMIT,
+    LeftMode, OpenIntent, ReadingHistory, SidebarState, StartupEntry, Unavailable, LIMIT,
 };
 use std::path::PathBuf;
 
@@ -666,7 +666,7 @@ fn issue3208_filter_number_keys_and_new_file(cx: &mut TestAppContext) {
     let file = created[0].path().join("Untitled.md");
     assert!(file.is_file());
     std::fs::write(&file, "# Plan\n").unwrap();
-    let listing = Listing::read(&state);
+    let listing = harness::read_listing(&state);
     assert_eq!(listing.drafts.len(), 1);
     assert_eq!(listing.drafts[0].label, "Plan");
 }
