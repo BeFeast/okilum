@@ -58,28 +58,24 @@ What it does:
    Sync to its new location by itself once the old helper file is gone and no
    helper runs (same signing identity; device identity, peers and vaults
    kept). A copy whose helper still exists keeps Sync, with a warning.
-   An open Okilum is left alone while anyone uses the Mac, also when it is
-   behind another app: the whole Mac must have had no keyboard/mouse input for
-   10 minutes (waits up to 2 min, `OKILUM_SPRINT_IDLE_WAIT`). An Okilum that
-   the Sprint closed is opened again with `open -g` on every way out, whichever
-   bundle is installed by then, even if someone came back meanwhile: the app
-   then takes the focus once (#3585), which is why an Okilum in use is never
-   closed in the first place. A closed Okilum stays closed after replacement.
-   With `OKILUM_SPRINT_NO_LAUNCH=1` an open Okilum is
-   never closed. The guard reads only foreground app identity
-   through AppKit `NSWorkspace`/JXA, without Accessibility, System Events,
-   or window/content inspection. `HIDIdleTime` is sampled
-   on every check, with another identity check to reject a switch back into Okilum or
-   a changed process inheriting a stale sample. Unknown or timed-out probes
-   defer safely. Fresh activity checks run before Quit, SIGTERM and replacement.
+   By default (`OKILUM_SPRINT_IDLE_NEEDED=0`), a ready build asks an open
+   Okilum to quit immediately, including when the Mac is in use. The Sprint
+   opens it again with `open -g` on every way out, using whichever bundle is
+   installed by then. A closed Okilum stays closed after replacement.
+   With `OKILUM_SPRINT_NO_LAUNCH=1` an open Okilum is never closed.
+   Callers can set a positive `OKILUM_SPRINT_IDLE_NEEDED` in seconds to require
+   Mac input idle. In that mode the Sprint waits up to 2 min
+   (`OKILUM_SPRINT_IDLE_WAIT`) and checks AppKit foreground identity and
+   `HIDIdleTime` before Quit, SIGTERM and replacement. Unknown or timed-out
+   probes defer the install when this mode is enabled.
    First Quit, then up to 60 s for Okilum to quit by itself: «User canceled.
    (-128)» is not a refusal, because Okilum cancels the first Quit while its
    updater/editor guard runs and then quits by itself. Then SIGTERM, which
    saves like Quit. Signals go only to the processes found at the start (pid,
    start time, exact installed `Okilum.app` executable, your uid),
    checked again right before the signal. **No SIGKILL:** if Okilum is still
-   open 30 s after SIGTERM, it keeps running. If the Mac is in use, a probe is unknown, or Okilum stays open, the build is kept and the Sprint
-   exits 75 with `Sprint DEFERRED` and no report. On retry Sprint reuses the
+   open 30 s after SIGTERM, it keeps running. If an enabled idle check blocks the install or Okilum stays open, the build
+   is kept and the Sprint exits 75 with `Sprint DEFERRED` and no report. On retry Sprint reuses the
    signed staging bundle after checking the reserved build number, source
    commit, update feed, Sparkle public key, shortcut helper files, and bundle signature. A new
    source commit discards the staged build and compiles again. So does an
@@ -98,8 +94,8 @@ What it does:
    With `OKILUM_SPRINT_WAIT_FOR_CLOSE=1` the Sprint does not exit 75 at this
    point. It releases the build queue as usual, prints `Sprint waiting: build N
    source SHA is ready` if Okilum is open, and waits without a time limit until
-   Okilum is closed or the Mac has been idle for 10 minutes. It checks every
-   second, so a short restart is enough. A prepared Sparkle update installs
+   replacement is safe. With a positive idle threshold it checks every
+   second for Okilum to close or the Mac to reach the configured idle time. A prepared Sparkle update installs
    first. If something still blocks the swap after the Sprint closed Okilum,
    Okilum opens again once no Sparkle installer runs, and the Sprint sends no
    further Quit for 30 minutes. The Sprint holds both locks while it waits;
