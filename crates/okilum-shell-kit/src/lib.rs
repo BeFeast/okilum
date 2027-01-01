@@ -55,6 +55,7 @@ pub mod reader_agent_search;
 pub mod reader_archive_vault;
 pub mod reader_areas_ui;
 pub mod reader_chrome;
+pub mod reader_create;
 pub mod reader_daily_notes;
 pub mod reader_diagnostics;
 pub mod reader_features;

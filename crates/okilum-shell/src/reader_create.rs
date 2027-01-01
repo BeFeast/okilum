@@ -4,6 +4,7 @@ use super::*;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
 use gpui_component::{notification::Notification, WindowExt};
+use okilum_shell_kit::reader_create as creation_plan;
 use std::io::Read as _;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
@@ -267,11 +268,7 @@ impl Reader {
             // begin_create may redirect away from the templates directory. Keep
             // the authored destination intact so create-only validation rejects
             // protected targets instead of silently creating a different note.
-            let name = Path::new(&path)
-                .strip_prefix(&create.folder)
-                .unwrap_or(Path::new(&path))
-                .to_string_lossy()
-                .into_owned();
+            let name = creation_plan::missing_note_name(&path, &create.folder);
             create.input.update(cx, |input, cx| {
                 input.set_value(name, window, cx);
                 input.focus(window, cx);
@@ -352,32 +349,18 @@ impl Reader {
         // vault tree keeps its selection for when Files is restored.
         // In Files, use the selected row's folder or the tree root.
         let project_folder = self.active_project_folder_in_vault();
-        let root = project_folder
-            .clone()
-            .unwrap_or_else(|| self.tree.scope().to_owned());
-        let source_folder = (self.single_file && !directory)
-            .then(|| {
-                Path::new(self.selected_file())
-                    .parent()
-                    .map(okilum_core::vault::note_path)
-            })
-            .flatten();
-        let mut folder = folder
-            .map(str::to_owned)
-            .or(source_folder)
-            .or(project_folder)
-            .or_else(|| self.tree.selected_creation_folder())
-            .unwrap_or_else(|| root.clone());
         let templates = self.creation_templates();
         // A template opened for inspection must not turn Cmd-N into a write
         // inside the templates collection.
-        if templates
-            .as_ref()
-            .is_ok_and(|catalog| catalog.contains_target(Path::new(&folder)))
-        {
-            folder = root;
-        }
-        folder = existing_creation_folder(&self.vault_root, &folder);
+        let folder = creation_plan::initial_folder(
+            &self.vault_root,
+            folder,
+            (self.single_file && !directory).then(|| self.selected_file()),
+            project_folder.as_deref(),
+            || self.tree.selected_creation_folder(),
+            self.tree.scope(),
+            templates.as_ref().ok(),
+        );
         let error = templates.as_ref().err().map(|e| format!("{e:#}"));
         let templates = templates.ok();
         let selected_template = templates.as_ref().and_then(|c| c.default_file());
@@ -464,14 +447,11 @@ impl Reader {
         if create.root != self.vault_root {
             return;
         }
-        let folder = existing_creation_folder(&self.vault_root, folder);
-        if create
-            .templates
-            .as_ref()
-            .is_some_and(|catalog| catalog.contains_target(Path::new(&folder)))
-        {
+        let Some(folder) =
+            creation_plan::picked_folder(&self.vault_root, folder, create.templates.as_ref())
+        else {
             return;
-        }
+        };
         let input = create.input.clone();
         if let Some(create) = self.creation.as_mut() {
             create.folder = folder.clone();
@@ -582,8 +562,7 @@ impl Reader {
         let root = create.root.clone();
         let directory = create.directory;
         let name = create.input.read(cx).value().to_string();
-        // The destination may disappear while the inline row is open too.
-        let folder = existing_creation_folder(&root, &create.folder);
+        let folder = create.folder.clone();
         let templates = create.templates.clone();
         let selected_template = create.selected_template.clone();
         if !directory && self.leaving_deleted_note(None, cx) {
@@ -604,8 +583,7 @@ impl Reader {
                 !self.loading.as_ref().is_some_and(|l| l.active),
                 "Wait for the vault to finish opening"
             );
-            let relative =
-                okilum_core::note_files::typed_path(Path::new(&folder), &name, directory)?;
+            let relative = creation_plan::plan_creation(&root, &folder, &name, directory)?;
             let rel = okilum_core::vault::note_path(&relative);
             let source = if directory {
                 okilum_core::note_files::create_folders(&root, &relative, true)?;
@@ -688,17 +666,4 @@ impl Reader {
         }
         cx.notify();
     }
-}
-
-/// Fall back only for missing paths. Existing unsafe or inaccessible entries
-/// stay subject to create-only validation and its visible error.
-fn existing_creation_folder(root: &Path, folder: &str) -> String {
-    let mut path = Path::new(folder);
-    while !path.as_os_str().is_empty()
-        && std::fs::symlink_metadata(root.join(path))
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
-        path = path.parent().unwrap_or(Path::new(""));
-    }
-    path.to_string_lossy().into_owned()
 }
