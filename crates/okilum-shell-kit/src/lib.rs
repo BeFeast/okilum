@@ -40,6 +40,7 @@ pub mod now_feed;
 pub mod now_feed_navigation;
 pub mod now_feed_widgets;
 pub mod now_ideas;
+pub mod now_waiting;
 pub mod now_waiting_ui;
 pub mod open_prompts;
 pub mod project_avatar;

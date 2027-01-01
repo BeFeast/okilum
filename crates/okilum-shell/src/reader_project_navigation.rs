@@ -8,14 +8,14 @@ use okilum_shell_kit::{
     reader_project_navigation as navigation,
     reader_project_sections_ui::{self as sections, FileList, LogsAction},
 };
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub(super) use okilum_shell_project::reader_project_navigation::Gateways;
 use okilum_shell_project::reader_project_navigation::{
     discover_projects, open_project_icon_dialog, open_project_menu, palette_projects, pickers,
     record_recent_project, refresh_project_icon, refresh_project_statuses, release_picker_focus,
     show_app_section, show_project_switcher, sync_projects_picker, Host,
 };
-pub(super) use okilum_shell_project::reader_project_navigation::{
-    t3_gateways, t3_picker, Gateways, Section,
-};
+pub(super) use okilum_shell_project::reader_project_navigation::{t3_gateways, t3_picker, Section};
 use okilum_t3::projects::Project;
 
 /// Entry points for the Project workspace integration harness (#3983, epic #3241).

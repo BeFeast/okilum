@@ -5,88 +5,10 @@
 //! is enabled, are dropped when the vault, Now or a newer read supersedes them,
 //! and never write to the vault.
 use super::*;
-use okilum_t3::projects::waiting::{self, Answers, Ledger, Read, Source};
-use std::collections::{BTreeMap, BTreeSet};
-
-/// The accepted Waiting state of one vault root.
-#[derive(Default)]
-pub(super) struct Waiting {
-    root: PathBuf,
-    generation: u64,
-    ledger: Ledger,
-    pub(super) gateways: reader_project_navigation::Gateways,
-    confirmed: BTreeSet<(Source, String)>,
-    /// The in-flight read's network permission; revoked on supersession.
-    permit: Option<okilum_t3::NetworkAccess>,
-    titles: BTreeMap<PathBuf, String>,
-    times: BTreeMap<u64, String>,
-    /// The vault whose project discovery Now started, so render asks once.
-    discovery_requested: PathBuf,
-}
-
-impl Waiting {
-    /// Start a read for `root`: any older read loses its permission and its
-    /// reply will be refused. A different root starts from nothing.
-    pub(super) fn begin(
-        &mut self,
-        root: &Path,
-        titles: BTreeMap<PathBuf, String>,
-    ) -> (u64, okilum_t3::NetworkAccess) {
-        if self.root != root {
-            self.cancel();
-            self.root = root.to_owned();
-        }
-        if let Some(permit) = self.permit.take() {
-            permit.revoke();
-        }
-        self.generation = self.generation.wrapping_add(1);
-        let permit = okilum_t3::NetworkAccess::new(true);
-        self.permit = Some(permit.clone());
-        self.titles = titles;
-        (self.generation, permit)
-    }
-
-    /// Now disabled, Agents off or another vault: stop dispatch, forget rows.
-    pub(super) fn cancel(&mut self) {
-        if let Some(permit) = self.permit.take() {
-            permit.revoke();
-        }
-        self.generation = self.generation.wrapping_add(1);
-        self.ledger = Ledger::default();
-        self.gateways.clear();
-        self.confirmed.clear();
-        self.titles.clear();
-        self.times.clear();
-    }
-
-    pub(super) fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub(super) fn checking(&self) -> bool {
-        self.permit.is_some()
-    }
-
-    pub(super) fn view(&self) -> waiting::View {
-        let mut view = self.ledger.view();
-        view.rows.retain(|row| {
-            !self
-                .confirmed
-                .contains(&(row.source.clone(), row.request_id.clone()))
-        });
-        view
-    }
-
-    fn time(&self, at: u64) -> String {
-        self.times.get(&at).cloned().unwrap_or_else(|| "—".into())
-    }
-}
-
-pub(super) fn feed_id(row: &waiting::Row) -> String {
-    format!("{:?}", (&row.source, &row.request_id))
-}
-
+pub(super) use okilum_shell_kit::now_waiting::{feed_id, Waiting};
 use okilum_shell_kit::now_waiting_ui::{self as ui, WaitingRow};
+use okilum_t3::projects::waiting::{self, Answers, Read, Source};
+use std::collections::BTreeMap;
 
 impl Reader {
     /// Render-time start of Now's first Waiting read for this vault (#3492):
@@ -96,14 +18,13 @@ impl Reader {
     pub(super) fn ensure_now_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.showing_now_feed()
             || !reader_features::enabled(reader_features::Feature::Agents, cx)
-            || self.waiting.root == self.vault_root
+            || self.waiting.root() == self.vault_root
         {
             return;
         }
         if self.project_navigation.discovered {
             self.refresh_waiting(window, cx);
-        } else if self.waiting.discovery_requested != self.vault_root {
-            self.waiting.discovery_requested = self.vault_root.clone();
+        } else if self.waiting.request_discovery(&self.vault_root) {
             let generation = self.project_navigation.generation;
             okilum_shell_project::reader_project_navigation::discover_projects(
                 self, generation, window, cx,
@@ -183,34 +104,17 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.vault_root != root
-            || self.waiting.root != root
-            || self.waiting.generation != generation
             || !self.sidebar.now_enabled()
+            || !self.waiting.accept(root, generation, reads, at, label)
         {
             return false;
         }
-        let waiting = &mut self.waiting;
-        waiting.permit = None;
-        waiting.ledger.apply(reads, at);
-        waiting
-            .confirmed
-            .retain(|(source, id)| waiting.ledger.answer_holds(source, id));
-        waiting.times.insert(at, label);
-        let view = waiting.ledger.view();
-        let kept: std::collections::BTreeSet<u64> = view
-            .rows
-            .iter()
-            .map(|row| row.observed_at)
-            .chain(view.unavailable.iter().filter_map(|u| u.observed_at))
-            .chain(view.checked_at)
-            .collect();
-        waiting.times.retain(|at, _| kept.contains(at));
         cx.notify();
         true
     }
 
     pub(super) fn confirm_waiting_answer(&mut self, key: (Source, String)) {
-        self.waiting.confirmed.insert(key);
+        self.waiting.confirm_answer(key);
     }
 
     /// Open the project whose bound manager thread holds the question. A row
@@ -222,10 +126,10 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.waiting.root != self.vault_root {
+        if self.waiting.root() != self.vault_root {
             return false;
         }
-        if request.is_some_and(|id| !self.waiting.ledger.contains(source, id)) {
+        if request.is_some_and(|id| !self.waiting.contains(source, id)) {
             return false;
         }
         let bound = waiting::sources(&self.project_navigation.discovery.projects)
@@ -239,15 +143,6 @@ impl Reader {
         true
     }
 
-    fn waiting_title(&self, folder: &Path) -> String {
-        self.waiting.titles.get(folder).cloned().unwrap_or_else(|| {
-            folder
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        })
-    }
-
     fn waiting_location(&self, folder: &Path) -> String {
         folder
             .strip_prefix(&self.vault_root)
@@ -258,40 +153,21 @@ impl Reader {
     /// Title and second line of a question row: the question as T3 states
     /// it, then its project and freshness.
     pub(super) fn waiting_question_lines(&self, row: &waiting::Row) -> (String, String) {
-        let title = row
-            .text
-            .clone()
-            .unwrap_or_else(|| "Question · text unavailable".to_owned());
-        let project = self.waiting_title(&row.source.folder);
-        let secondary = if row.stale {
-            format!(
-                "{project} · stale, last confirmed {}",
-                self.waiting.time(row.observed_at)
-            )
-        } else {
-            format!("{project} · {}", row.hint())
-        };
-        (title, secondary)
+        self.waiting.question_lines(row)
     }
 
     /// Waiting rows with the projects in progress first, in Now's activity
     /// order; questions of parked or dormant projects stay listed, after the
     /// rest. Stable sorts keep each project's own question order.
     pub(super) fn ordered_waiting(&self) -> waiting::View {
-        let mut view = self.waiting.view();
-        let rank = self.now_rank();
-        view.rows.sort_by_key(|row| rank(&row.source.folder));
-        view.omitted.sort_by_key(|(source, _)| rank(&source.folder));
-        view.unavailable
-            .sort_by_key(|unavailable| rank(&unavailable.folder));
-        view
+        self.waiting.ordered_view(self.now_rank())
     }
 
     /// The Waiting for me section, or nothing before the first read of this
     /// vault. Render performs no IO and no formatting of times.
     pub(super) fn render_now_waiting(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let waiting = &self.waiting;
-        if waiting.root != self.vault_root || (waiting.ledger.is_empty() && !waiting.checking()) {
+        if waiting.root() != self.vault_root || !waiting.has_read_or_checking() {
             return None;
         }
         let view = self.ordered_waiting();
@@ -350,7 +226,7 @@ impl Reader {
             rows.push(WaitingRow {
                 selector: "now-waiting-omitted",
                 id: format!("now-waiting-omitted-{}", source.folder.display()),
-                title: format!("+{count} more in {}", self.waiting_title(&source.folder)),
+                title: format!("+{count} more in {}", waiting.title(&source.folder)),
                 secondary: "Open the manager thread for the rest".into(),
                 tooltip: self.waiting_location(&source.folder),
                 warning: false,
@@ -369,7 +245,7 @@ impl Reader {
             rows.push(WaitingRow {
                 selector: "now-waiting-unavailable",
                 id: format!("now-waiting-unavailable-{}", unavailable.folder.display()),
-                title: self.waiting_title(&unavailable.folder),
+                title: waiting.title(&unavailable.folder),
                 secondary,
                 tooltip: format!(
                     "{}\n{}",
@@ -405,42 +281,9 @@ impl Reader {
         Vec<okilum_core::now_feed::LiveQuestion>,
         Vec<okilum_core::now_feed::LiveProblem>,
     ) {
-        use okilum_core::now_feed::{LiveProblem, LiveQuestion};
-        if self.waiting.root != self.vault_root {
+        if self.waiting.root() != self.vault_root {
             return (Vec::new(), Vec::new());
         }
-        let view = self.ordered_waiting();
-        let questions = view
-            .rows
-            .iter()
-            .map(|row| {
-                let project = self.waiting_title(&row.source.folder);
-                LiveQuestion {
-                    id: feed_id(row),
-                    project: if project.is_empty() {
-                        None
-                    } else {
-                        Some(project)
-                    },
-                    title: row.text.clone().unwrap_or_else(|| "Question".to_owned()),
-                    detail: if row.stale {
-                        format!("stale {}", self.waiting.time(row.observed_at))
-                    } else if row.inline_questions().is_some() {
-                        String::new()
-                    } else {
-                        row.hint().into()
-                    },
-                }
-            })
-            .collect();
-        let problems = view
-            .unavailable
-            .iter()
-            .map(|item| LiveProblem {
-                source: self.waiting_title(&item.folder),
-                detail: item.problem.clone(),
-            })
-            .collect();
-        (questions, problems)
+        self.waiting.feed_live(self.now_rank())
     }
 }
