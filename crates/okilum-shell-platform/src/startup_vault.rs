@@ -6,7 +6,7 @@
 //! asks for the first window (the saved session, `--vault`, or a link that
 //! arrives from the system) picks its own note from the prepared vault.
 use crate::reader_cache::{self, validate_external_cache};
-use okilum_core::vault::{warm::StartupSnapshot, Vault};
+use okilum_core::vault::{warm::StartupSnapshot, Note, Vault};
 use okilum_shell_kit::reader_tree;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +25,7 @@ pub struct Warm {
     pub snapshot: StartupSnapshot,
     pub vault: Vault,
     pub tree: Box<reader_tree::Listing>,
+    pub quick_open_inventory: Vec<Note>,
     pub lease: Option<Arc<reader_cache::Lease>>,
     root: PathBuf,
     base: PathBuf,
@@ -102,10 +103,13 @@ impl Warm {
         let snapshot = StartupSnapshot::load(&base, &root).ok()?;
         let vault = snapshot.vault();
         let tree = Box::new(reader_tree::Listing::new(&vault.entries));
+        let quick_open_inventory =
+            okilum_core::quick_open::inventory(vault.notes.iter().cloned(), &vault.entries);
         Some(Self {
             snapshot,
             vault,
             tree,
+            quick_open_inventory,
             lease,
             root,
             base,
@@ -157,6 +161,7 @@ mod tests {
         let vault = fixture.path().canonicalize().unwrap().join("vault");
         std::fs::create_dir(&vault).unwrap();
         std::fs::write(vault.join("a.md"), "# A").unwrap();
+        std::fs::write(vault.join("attachment.txt"), "Attachment").unwrap();
         let base = fixture.path().join("cache");
         let spawn = |root: &Path| {
             super::spawn(root, &base, |root, base| {
@@ -183,6 +188,12 @@ mod tests {
             .finish(&vault, &base)
             .expect("a saved vault is ready for its first window");
         assert!(warm.vault.entries.iter().any(|entry| entry.path == "a.md"));
+        let quick_open_paths: Vec<_> = warm
+            .quick_open_inventory
+            .iter()
+            .map(|note| note.path.as_str())
+            .collect();
+        assert_eq!(quick_open_paths, ["a.md", "attachment.txt"]);
         // Another vault, or this one with another cache, reads for itself.
         let other = fixture.path().join("other");
         assert!(spawn(&vault).unwrap().finish(&other, &base).is_none());

@@ -111,6 +111,7 @@ pub enum Event {
         path_moves: reader_path_moves::Plan,
         /// The file tree of a cached inventory, sorted off the UI thread (#4107).
         tree: Option<Box<reader_tree::Listing>>,
+        quick_open_inventory: Option<Vec<okilum_core::vault::Note>>,
         /// A log opened in the quick viewer; `document` is then the empty selection.
         log: Option<reader_log::LogDocument>,
     },
@@ -302,6 +303,7 @@ fn prepare_log(path: &Path, root: Option<&Path>, cancel: &Cancellation) -> Resul
         recovery_notice: None,
         path_moves: Default::default(),
         tree: None,
+        quick_open_inventory: None,
         log: Some(reader_log::LogDocument {
             rel,
             file: Arc::new(file),
@@ -337,6 +339,7 @@ fn prepare_folder_view(root: &Path, cancel: &Cancellation) -> Result<Event> {
         recovery_notice: None,
         path_moves: Default::default(),
         tree: None,
+        quick_open_inventory: None,
         log: None,
     })
 }
@@ -366,6 +369,7 @@ fn prepare_plain_file(path: &Path, root: Option<&Path>, cancel: &Cancellation) -
         recovery_notice: None,
         path_moves: Default::default(),
         tree: None,
+        quick_open_inventory: None,
         log: None,
     })
 }
@@ -496,6 +500,7 @@ fn prepare_first_existing_document(
             recovery_notice: None,
             path_moves: Default::default(),
             tree: None,
+            quick_open_inventory: None,
             log: None,
         });
     }
@@ -520,12 +525,17 @@ fn prepare_first_existing_document(
             serde_json::json!({ "used": warm.is_some() }),
         );
     }
-    let (warm, warm_vault) = match warm {
+    let (warm, warm_vault, tree, quick_open_inventory) = match warm {
         Some(warm) => {
             scoped_opts.cache_lease = warm.lease;
-            (Some(warm.snapshot), Some((warm.vault, warm.tree)))
+            (
+                Some(warm.snapshot),
+                Some(warm.vault),
+                Some(warm.tree),
+                Some(warm.quick_open_inventory),
+            )
         }
-        None => (None, None),
+        None => (None, None, None, None),
     };
     if opts.index_dir.is_none() {
         if let Some(root) = &candidate_root {
@@ -650,7 +660,6 @@ fn prepare_first_existing_document(
         .diagnostics
         .as_ref()
         .map(|trace| trace.phase("cached_inventory_construct"));
-    let (warm_vault, tree) = warm_vault.unzip();
     let mut vault = warm_vault
         .or_else(|| snapshot.as_ref().map(|snapshot| snapshot.vault()))
         .unwrap_or_else(|| {
@@ -661,6 +670,15 @@ fn prepare_first_existing_document(
         });
     vault.root = intent.root.clone();
     drop(inventory_phase);
+    let quick_open_inventory = vault.inventory_scanned.then(|| {
+        quick_open_inventory.unwrap_or_else(|| {
+            let _phase = opts
+                .diagnostics
+                .as_ref()
+                .map(|trace| trace.phase("cached_quick_open_inventory"));
+            okilum_core::quick_open::inventory(vault.notes.iter().cloned(), &vault.entries)
+        })
+    });
     if let Some(trace) = &opts.diagnostics {
         trace.event("primary_selection", serde_json::json!({ "path": selected, "cached": selected.as_ref().is_some_and(|path| snapshot.as_ref().and_then(|s| s.source(path)).is_some()) }));
     }
@@ -745,6 +763,7 @@ fn prepare_first_existing_document(
         recovery_notice: None,
         path_moves: Default::default(),
         tree,
+        quick_open_inventory,
         log: None,
     })
 }
@@ -1618,6 +1637,7 @@ pub(crate) struct PendingDocument {
     intent: reader_open::OpenIntent,
     path_moves: reader_path_moves::Plan,
     tree: Option<Box<reader_tree::Listing>>,
+    quick_open_inventory: Option<Vec<okilum_core::vault::Note>>,
     vault: Vault,
     searcher: Option<Box<Searcher>>,
     rel: String,
@@ -1769,6 +1789,7 @@ impl Reader {
         log: Option<reader_log::LogDocument>,
         path_moves: reader_path_moves::Plan,
         tree: Option<Box<reader_tree::Listing>>,
+        quick_open_inventory: Option<Vec<okilum_core::vault::Note>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1811,6 +1832,7 @@ impl Reader {
             intent,
             path_moves,
             tree,
+            quick_open_inventory,
             vault,
             searcher,
             rel,
@@ -2082,12 +2104,7 @@ impl Reader {
         self.quick_open.invalidate();
         self.quick_open.recent.clear();
         let warm = self.vault.inventory_scanned;
-        self.quick_open.inventory = warm.then(|| {
-            Arc::new(okilum_core::quick_open::inventory(
-                self.vault.notes.clone(),
-                &self.vault.entries,
-            ))
-        });
+        self.quick_open.inventory = pending.quick_open_inventory.map(Arc::new);
         self.searcher = pending.searcher.map(|searcher| Arc::new(*searcher));
         let has_cached_search = self.searcher.is_some();
         self.loading.as_mut().unwrap().warm = warm;
@@ -3576,13 +3593,24 @@ impl Reader {
                 log,
                 path_moves,
                 tree,
+                quick_open_inventory,
             } => {
                 if let Some(trace) = &self.loading.as_ref().unwrap().opts.diagnostics {
                     trace.event("first_event_received", serde_json::json!({}));
                 }
                 self.loading.as_mut().unwrap().opts.cache_lease = cache_lease;
                 self.stage_first_document(
-                    intent, vault, document, searcher, published, log, path_moves, tree, window, cx,
+                    intent,
+                    vault,
+                    document,
+                    searcher,
+                    published,
+                    log,
+                    path_moves,
+                    tree,
+                    quick_open_inventory,
+                    window,
+                    cx,
                 );
                 #[cfg(target_os = "linux")]
                 reader_sync_conflicts::show_startup_notice(window, cx);
