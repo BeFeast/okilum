@@ -21,11 +21,11 @@ impl<'a> ReaderView<'a> {
     pub fn preview(&self) -> Preview<'a> {
         let h = &self.reader.pane.hover_preview;
         Preview {
-            visible: h.visible,
-            loading: h.loading,
-            content: h.content.as_ref(),
-            source: h.source.as_deref(),
-            message: h.message.as_deref(),
+            visible: h.state.visible(),
+            loading: h.state.loading(),
+            content: h.view.content.as_ref(),
+            source: h.state.source(),
+            message: h.state.message(),
         }
     }
     /// A link card is shown or waits for its hover delay.
@@ -111,12 +111,19 @@ impl ReaderMut<'_, '_> {
     }
     pub fn hover_note(&mut self, source: String, target: Target, position: Point<Pixels>) {
         self.reader
-            .hover_note(source, target, position, self.window, self.cx);
+            .hover_note(source, target, false, position, self.window, self.cx);
     }
     pub fn enter_preview(&mut self) {
-        let key = self.reader.pane.hover_preview.source.clone().unwrap();
+        let key = self
+            .reader
+            .pane
+            .hover_preview
+            .state
+            .source()
+            .unwrap()
+            .to_owned();
         self.reader.leave_hover(&key, self.cx);
-        self.reader.pane.hover_preview.over_preview = true;
+        self.reader.pane.hover_preview.state.hover_preview(true);
     }
     pub fn dismiss(&mut self) {
         self.reader.dismiss(self.window, self.cx);
