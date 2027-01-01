@@ -31,6 +31,10 @@
         {
           "path": "../patches/gpui/0006-input-burst-presentation.diff",
           "sha256": "aae1e301fb4e0c3186faca5f0aed06375f67dd36150d49732b7754f4fa09a41b"
+        },
+        {
+          "path": "../patches/gpui/0007-file-drop-mouse-modality.diff",
+          "sha256": "c1ad832f006318e6c41bac0e2cf08c7c33fe737aa4824957aa9d610e5d99ee1f"
         }
       ],
       "changed_files": [
@@ -41,7 +45,7 @@
         "src/window.rs"
       ],
       "generated_path": "vendor/gpui-0.3.0",
-      "tree_sha256": "44060c35702c0b8cddebaa7af7b9f4c1c26bb8c4d37e40b38e66e9867be83607"
+      "tree_sha256": "112f2b5b83337780f7c20c76b9f683c5185e5ec43023c9faab5db68c370f4cb6"
     },
     {
       "package": "gpui_platform_linux",
