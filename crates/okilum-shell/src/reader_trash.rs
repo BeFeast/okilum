@@ -1,30 +1,20 @@
 //! System Trash with Undo; only incoming links require a risk confirmation.
 use super::*;
 use gpui_component::{notification::Notification, WindowExt};
-use okilum_core::file_editor::FileEditor;
-
-#[derive(Default)]
-pub(super) struct UndoHistory {
-    items: Vec<(
-        reader_trash_fs::Trashed,
-        Vec<reader_open_drafts::TrashedListedWindow>,
-    )>,
-    /// Items put back by Undo, newest last: (canonical vault root, path).
-    /// Redo moves them to Trash again through the same guarded path, so it
-    /// picks system Trash or the vault `.trash` exactly as the first move did.
-    redo: Vec<(PathBuf, String)>,
-    generation: u64,
-    visible: std::rc::Rc<std::cell::Cell<bool>>,
-}
 use okilum_shell_platform::reader_trash_dialog::{
     trash_progress, TrashToast, TRASH_TOAST_LIFETIME,
 };
-use okilum_shell_platform::reader_trash_inventory::{inventory, relative_paths, reserve_notes};
+use okilum_shell_platform::reader_trash_history::{self, UndoBlocked};
+use okilum_shell_platform::reader_trash_inventory::relative_paths;
 use okilum_shell_platform::reader_trash_messages::{
     cannot_move_message, folder_file_count, foreign_vault_notice, in_vault_trash,
     link_stop_message, moved_message, moving_message, preparing_message, restored_message,
     same_vault, under,
 };
+use okilum_shell_platform::reader_trash_operation as operation;
+
+pub(super) type UndoHistory =
+    reader_trash_history::UndoHistory<Vec<reader_open_drafts::TrashedListedWindow>>;
 
 impl Reader {
     fn trace_trash(&self, phase: &'static str, path: &str, reason: Option<&str>, cx: &App) {
@@ -106,28 +96,14 @@ impl Reader {
             return;
         }
         self.trace_trash("trash_requested", &relative, None, cx);
-        let blocked = if relative.is_empty() {
-            Some("Select a file or folder first")
-        } else if okilum_core::note_symlink::is_vault_symlink_note(
+        if let Err(reason) = operation::validate_move(
             &self.vault_root,
-            Path::new(&relative),
+            &relative,
+            self.trash_pending || self.note_move_pending,
+            self.loading
+                .as_ref()
+                .is_some_and(|l| l.active && !(l.warm && l.published)),
         ) {
-            Some(okilum_core::note_symlink::LINK_TRASH_REFUSED)
-        } else if self.trash_pending
-            || self.note_move_pending
-            || (self.batch.running && !self.batch.dispatching)
-        {
-            Some("Another file operation is still running. Please wait")
-        } else if self
-            .loading
-            .as_ref()
-            .is_some_and(|l| l.active && !(l.warm && l.published))
-        {
-            Some("The vault is still opening. Please try moving to Trash when it is ready")
-        } else {
-            None
-        };
-        if let Some(reason) = blocked {
             self.trash_blocked(&relative, reason, window, cx);
             return;
         }
@@ -164,26 +140,9 @@ impl Reader {
         }
         let root = self.vault_root.clone();
         let directory = root.join(&relative).is_dir();
-        let targets: Vec<_> = self
-            .vault
-            .entries
-            .iter()
-            .filter(|e| under(&e.path, &relative))
-            .map(|e| e.path.clone())
-            .collect();
-        let incoming: usize = targets
-            .iter()
-            .map(|path| {
-                self.vault
-                    .backlinks(path)
-                    .iter()
-                    .filter(|link| !under(&link.path, &relative))
-                    .count()
-            })
-            .sum();
+        let incoming = operation::incoming_link_count(&self.vault, &relative);
         self.trash_pending = true;
-        self.trash_undo.visible.set(false);
-        self.trash_undo.generation = self.trash_undo.generation.wrapping_add(1);
+        self.trash_undo.invalidate_toast();
         trash_progress(window, cx, preparing_message());
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -221,20 +180,12 @@ impl Reader {
             let prepared = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Some(item) = &scan_creation {
-                        item.verify()?;
-                    }
-                    let before = inventory(&scan_root.join(&scan_relative))?;
-                    let (count, locks) = reserve_notes(
+                    operation::prepare_move(
                         &scan_root.join(&scan_relative),
                         &scan_own,
-                        &scan_state.join("editor-drafts"),
-                    )?;
-                    anyhow::ensure!(
-                        inventory(&scan_root.join(&scan_relative))? == before,
-                        "The item changed while preparing to move it. Try again"
-                    );
-                    Ok::<_, anyhow::Error>((count, locks, before))
+                        &scan_state,
+                        || scan_creation.as_ref().map_or(Ok(()), |item| item.verify()),
+                    )
                 })
                 .await;
             let (count, _locks, before) = match prepared {
@@ -361,19 +312,14 @@ impl Reader {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let drafts = state.join("editor-drafts");
-                    let guards = own_paths.iter();
-                    let _late_guards = guards
-                        .map(|path| FileEditor::reserve_destination(path, &drafts))
-                        .collect::<anyhow::Result<Vec<_>>>()?;
-                    anyhow::ensure!(
-                        inventory(&move_root.join(&move_relative))? == before,
-                        "The item changed since confirmation. Nothing was moved; try again"
-                    );
-                    if let Some(item) = &move_creation {
-                        item.verify()?;
-                    }
-                    reader_trash_fs::move_to_trash(&move_root, Path::new(&move_relative))
+                    operation::move_confirmed(
+                        &move_root,
+                        Path::new(&move_relative),
+                        &own_paths,
+                        &state,
+                        &before,
+                        || move_creation.as_ref().map_or(Ok(()), |item| item.verify()),
+                    )
                 })
                 .await;
             let _ = this.update_in_own_window(cx, |this, window, cx| {
@@ -390,13 +336,10 @@ impl Reader {
                             this.invalidate_creation_undo(window, cx);
                         }
                         if this.vault_root == root {
-                            let mut changes = okilum_core::Changes::default();
-                            if directory {
-                                changes.directories.insert(relative.clone());
-                            } else {
-                                changes.removed.insert(relative.clone());
-                            }
-                            this.queue_vault_mutation(changes, cx);
+                            this.queue_vault_mutation(
+                                operation::removed_changes(relative.clone(), directory),
+                                cx,
+                            );
                         }
                         if this.vault_root == root
                             && under(this.selected_file(), &relative)
@@ -421,10 +364,7 @@ impl Reader {
                         }
                         let removed_listed =
                             this.remove_trashed_listed_notes(&root, &trashed_paths, cx);
-                        if !redo {
-                            this.trash_undo.redo.clear();
-                        }
-                        this.trash_undo.items.push((trashed, removed_listed));
+                        this.trash_undo.record_move(trashed, removed_listed, redo);
                         this.show_trash_toast(window, cx);
                     }
                     Err(error) => {
@@ -440,13 +380,10 @@ impl Reader {
                         );
                         if trashed_without_undo {
                             if this.vault_root == root {
-                                let mut changes = okilum_core::Changes::default();
-                                if directory {
-                                    changes.directories.insert(relative.clone());
-                                } else {
-                                    changes.removed.insert(relative.clone());
-                                }
-                                this.queue_vault_mutation(changes, cx);
+                                this.queue_vault_mutation(
+                                    operation::removed_changes(relative.clone(), directory),
+                                    cx,
+                                );
                                 this.close_trash_panes(&relative, window, cx);
                             }
                             this.remove_trashed_listed_notes(&root, &trashed_paths, cx);
@@ -463,11 +400,7 @@ impl Reader {
     }
 
     fn show_trash_toast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let vault_fallback = self
-            .trash_undo
-            .items
-            .last()
-            .is_some_and(|(item, _)| in_vault_trash(item));
+        let vault_fallback = self.trash_undo.latest().is_some_and(in_vault_trash);
         self.show_history_toast(moved_message(vault_fallback), false, window, cx);
     }
 
@@ -476,7 +409,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.trash_undo.visible.replace(false) {
+        if !self.trash_undo.dismiss_toast() {
             return false;
         }
         window.remove_notification::<TrashToast>(cx);
@@ -486,35 +419,26 @@ impl Reader {
     /// Undo history is scoped to the open vault: items trashed from another
     /// vault stay in system Trash until that vault is open again.
     pub(super) fn undo_last_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.trash_undo.items.is_empty() || self.trash_pending {
-            self.trash_blocked(
-                "",
-                if self.trash_pending {
-                    "Another file operation is still running. Please wait"
-                } else {
-                    "There is no move to Trash to undo in this session"
-                },
-                window,
-                cx,
-            );
-            return;
-        }
-        let Some(index) = self
+        let (index, trashed) = match self
             .trash_undo
-            .items
-            .iter()
-            .rposition(|(t, _)| same_vault(&t.root, &self.vault_root))
-        else {
-            self.trace_trash(
-                "trash_blocked",
-                "",
-                Some("Undo belongs to another vault"),
-                cx,
-            );
-            self.explain_foreign_trash(window, cx);
-            return;
+            .undo_candidate(&self.vault_root, self.trash_pending)
+        {
+            Ok(candidate) => candidate,
+            Err(UndoBlocked::Unavailable(reason)) => {
+                self.trash_blocked("", reason, window, cx);
+                return;
+            }
+            Err(UndoBlocked::ForeignVault) => {
+                self.trace_trash(
+                    "trash_blocked",
+                    "",
+                    Some("Undo belongs to another vault"),
+                    cx,
+                );
+                self.explain_foreign_trash(window, cx);
+                return;
+            }
         };
-        let trashed = self.trash_undo.items[index].0.clone();
         let Some(state) = self.session_directory.clone() else {
             self.trash_blocked(
                 "",
@@ -532,23 +456,7 @@ impl Reader {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let _guard = if trashed
-                        .relative
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-                    {
-                        Some(FileEditor::reserve_destination(
-                            &trashed.root.join(&trashed.relative),
-                            &state.join("editor-drafts"),
-                        )?)
-                    } else {
-                        None
-                    };
-                    trashed
-                        .restore()
-                        .map(|()| trashed.root.join(&trashed.relative).is_dir())
-                })
+                .spawn(async move { operation::restore(&trashed, &state) })
                 .await;
             let _ = this.update_in_own_window(cx, |this, window, cx| {
                 this.trash_pending = false;
@@ -564,28 +472,17 @@ impl Reader {
                 );
                 if let Ok(directory) = &result {
                     if this.vault_root == restored_root {
-                        let mut changes = okilum_core::Changes::default();
-                        if *directory {
-                            changes
-                                .directories
-                                .insert(okilum_core::vault::note_path(&restored_path));
-                        } else {
-                            changes
-                                .changed
-                                .insert(okilum_core::vault::note_path(&restored_path));
-                        }
-                        this.queue_vault_mutation(changes, cx);
+                        this.queue_vault_mutation(
+                            operation::restored_changes(&restored_path, *directory),
+                            cx,
+                        );
                     }
                 }
                 match result {
                     Ok(_) => {
                         // `trash_pending` blocked every history change meanwhile.
-                        let (_, listed) = this.trash_undo.items.remove(index);
+                        let listed = this.trash_undo.record_restore(index);
                         this.restore_trashed_listed_notes(&restored_root, listed, cx);
-                        this.trash_undo.redo.push((
-                            restored_root.clone(),
-                            restored_path.to_string_lossy().into_owned(),
-                        ));
                         this.show_restored_toast(restored_from_vault, window, cx);
                     }
                     Err(error) => {
@@ -605,13 +502,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.trash_undo.visible.set(false);
-        self.trash_undo.generation = self.trash_undo.generation.wrapping_add(1);
-        let generation = self.trash_undo.generation;
-        let visible = std::rc::Rc::new(std::cell::Cell::new(true));
-        self.trash_undo.visible = visible.clone();
+        let (generation, visible) = self.trash_undo.begin_toast();
         let reader = cx.entity().downgrade();
-        let announced = self.trash_undo.items.last().map(|(t, _)| t.root.clone());
+        let announced = self.trash_undo.latest().map(|t| t.root.clone());
         window.push_notification(
             Notification::new()
                 .id::<TrashToast>()
@@ -660,7 +553,7 @@ impl Reader {
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(TRASH_TOAST_LIFETIME).await;
             let _ = this.update_in_own_window(cx, |this, window, cx| {
-                if this.trash_undo.generation == generation {
+                if this.trash_undo.is_current_toast(generation) {
                     this.dismiss_trash_toast(window, cx);
                 }
             });
@@ -683,65 +576,30 @@ impl Reader {
     /// guarded move again (save, inventory, link confirmation), so the item
     /// goes to system Trash, or to the vault `.trash` when the volume has none.
     pub(super) fn redo_last_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.trash_pending || self.note_move_pending {
-            self.trash_blocked(
-                "",
-                "Another file operation is still running. Please wait",
-                window,
-                cx,
-            );
-            return;
-        }
-        let Some(index) = self
-            .trash_undo
-            .redo
-            .iter()
-            .rposition(|(root, _)| same_vault(root, &self.vault_root))
-        else {
-            self.trash_blocked(
-                "",
-                if self.trash_undo.redo.is_empty() {
-                    "There is no move to Trash to redo in this session"
-                } else {
-                    "Redo belongs to another vault. Open that vault to Redo"
-                },
-                window,
-                cx,
-            );
-            return;
+        let relative = match self.trash_undo.take_redo(
+            &self.vault_root,
+            self.trash_pending || self.note_move_pending,
+        ) {
+            Ok(relative) => relative,
+            Err(reason) => {
+                self.trash_blocked("", reason, window, cx);
+                return;
+            }
         };
-        let (_, relative) = self.trash_undo.redo.remove(index);
         self.dismiss_trash_toast(window, cx);
         self.delete_path_guarded(relative, None, true, window, cx);
     }
 
     fn explain_foreign_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((trashed, _)) = self.trash_undo.items.last() else {
+        let Some(trashed) = self.trash_undo.latest() else {
             return;
         };
         let message = foreign_vault_notice(trashed);
         // The explanation takes the Trash toast's slot: it replaces the
         // Moved to Trash/Undo toast and any earlier explanation (#626).
-        self.trash_undo.visible.set(false);
-        self.trash_undo.generation = self.trash_undo.generation.wrapping_add(1);
+        self.trash_undo.invalidate_toast();
         trash_progress(window, cx, message);
         cx.notify();
-    }
-}
-
-#[cfg(all(feature = "reader-test-support", not(test), unix))]
-impl UndoHistory {
-    pub(crate) fn items(&self) -> Vec<reader_trash_fs::Trashed> {
-        self.items.iter().map(|(item, _)| item.clone()).collect()
-    }
-    pub(crate) fn redo(&self) -> &[(PathBuf, String)] {
-        &self.redo
-    }
-    pub(crate) fn visible(&self) -> bool {
-        self.visible.get()
-    }
-    pub(crate) fn push(&mut self, item: reader_trash_fs::Trashed) {
-        self.items.push((item, Vec::new()));
     }
 }
 
