@@ -8,6 +8,7 @@
 use super::*;
 use gpui::{DispatchPhase, InteractiveElement, PinchEvent};
 
+use okilum_shell_kit::reader_text_zoom as zoom;
 pub(crate) use okilum_shell_text::reader_text_zoom::{
     inline_code_style, modifier, parse_percent, step, wheel_delta, Reset, ZoomIn, ZoomOut,
 };
@@ -15,9 +16,6 @@ pub(crate) use okilum_shell_text::reader_text_zoom::{
 /// Entry points for the note text zoom integration harness (#4008, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
-
-/// The overlay stays this long after the last change, hover or exact entry.
-const HUD_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Fenced code has its own themed font size; scale it with the document text
 /// (Settings text size times zoom), the same ratio Live Preview and code files
@@ -71,7 +69,7 @@ pub(crate) fn reader<E: InteractiveElement>(view: E, cx: &mut Context<Reader>) -
         );
     }))
     .on_action(cx.listener(|this, _: &Reset, window, cx| {
-        change(this, 1., None, window, cx);
+        change(this, zoom::DEFAULT_ZOOM, None, window, cx);
     }))
 }
 
@@ -113,13 +111,15 @@ fn show_hud(this: &mut Reader, window: &mut Window, cx: &mut Context<Reader>) {
 fn schedule_hide(this: &mut Reader, window: &mut Window, cx: &mut Context<Reader>) {
     // Replacing the task drops (cancels) the previous deadline.
     this.zoom_hud.hide = None;
-    if !this.zoom_hud.visible || this.zoom_hud.hovered || this.zoom_hud.exact.is_some() {
+    let hud = &this.zoom_hud;
+    if !zoom::hud_should_auto_hide(hud.visible, hud.hovered, hud.exact.is_some()) {
         return;
     }
     this.zoom_hud.hide = Some(cx.spawn_in(window, async move |this, cx| {
-        cx.background_executor().timer(HUD_TIMEOUT).await;
+        cx.background_executor().timer(zoom::HUD_TIMEOUT).await;
         let _ = this.update(cx, |this, cx| {
-            if this.zoom_hud.hovered || this.zoom_hud.exact.is_some() {
+            let hud = &this.zoom_hud;
+            if !zoom::hud_should_auto_hide(hud.visible, hud.hovered, hud.exact.is_some()) {
                 return;
             }
             this.zoom_hud.visible = false;
@@ -134,7 +134,7 @@ fn open_exact(this: &mut Reader, window: &mut Window, cx: &mut Context<Reader>) 
         return;
     }
     let restore = window.focused(cx);
-    let value = format!("{:.0}", reader_ui_state::text_zoom(cx) * 100.);
+    let value = zoom::format_percent_value(reader_ui_state::text_zoom(cx));
     let input = cx.new(|cx| {
         let mut input = InputState::new(window, cx);
         input.set_value(value, window, cx);
@@ -247,7 +247,9 @@ fn render_text_zoom_hud(this: &Reader, cx: &mut Context<Reader>) -> AnyElement {
     let on_reset = {
         let weak = weak.clone();
         Rc::new(move |window: &mut Window, cx: &mut App| {
-            let _ = weak.update(cx, |this, cx| change(this, 1., None, window, cx));
+            let _ = weak.update(cx, |this, cx| {
+                change(this, zoom::DEFAULT_ZOOM, None, window, cx)
+            });
         })
     };
     render_hud_overlay(
@@ -301,9 +303,12 @@ pub(crate) fn document<E: ParentElement + InteractiveElement>(
         ),
     )
     .capture_pinch(cx.listener(|this, event: &PinchEvent, window, cx| {
-        if cfg!(target_os = "macos") && event.delta.is_finite() && event.delta != 0. {
-            let zoom = reader_ui_state::text_zoom(cx) * (1. + event.delta.clamp(-0.2, 0.2));
-            change(this, zoom, Some(event.position), window, cx);
+        if let Some(target) = zoom::pinch_zoom(
+            reader_ui_state::text_zoom(cx),
+            event.delta,
+            cfg!(target_os = "macos"),
+        ) {
+            change(this, target, Some(event.position), window, cx);
         }
     }))
 }
@@ -324,15 +329,14 @@ fn change(
         cx.propagate();
         return;
     }
-    let zoom = zoom.clamp(0.5, 3.);
-    if zoom == reader_ui_state::text_zoom(cx) {
+    let Some(zoom) = zoom::resolve_zoom_change(reader_ui_state::text_zoom(cx), zoom) else {
         // At a limit the overlay still answers, showing where zoom stands.
         if applies(this) {
             show_hud(this, window, cx);
         }
         cx.stop_propagation();
         return;
-    }
+    };
     if let Some(editing) = &this.pane.editing {
         editing
             .input()

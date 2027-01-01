@@ -2519,20 +2519,16 @@ pub fn set_ui_zoom(zoom: f32, cx: &mut App) {
 }
 
 pub fn text_zoom(cx: &App) -> f32 {
-    cx.try_global::<Store>().map_or(1., |state| {
-        let zoom = state.saved.text_zoom;
-        if zoom.is_finite() {
-            zoom.clamp(0.5, 3.)
-        } else {
-            1.
-        }
-    })
+    cx.try_global::<Store>()
+        .map_or(crate::reader_text_zoom::DEFAULT_ZOOM, |state| {
+            crate::reader_text_zoom::sanitize_zoom(state.saved.text_zoom)
+        })
 }
 pub fn set_text_zoom(zoom: f32, cx: &mut App) {
     if !zoom.is_finite() || !installed(cx) {
         return;
     }
-    let zoom = zoom.clamp(0.5, 3.);
+    let zoom = crate::reader_text_zoom::clamp_zoom(zoom);
     let state = cx.global_mut::<Store>();
     if state.saved.text_zoom == zoom {
         return;

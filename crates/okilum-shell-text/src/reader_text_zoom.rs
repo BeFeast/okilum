@@ -1,7 +1,9 @@
 //! App-wide document text zoom helpers and actions (non-Reader core).
-//! The HUD overlay, window wheel/pinch handlers, and `Reader` glue stay in
+//! Pure zoom math, limits and formatting live in `okilum_shell_kit::reader_text_zoom`;
+//! the HUD overlay, window wheel/pinch handlers, and `Reader` glue stay in
 //! `okilum-shell::reader_text_zoom` (#3235, epic #3241).
 use crate::prelude::*;
+pub use okilum_shell_kit::reader_text_zoom::{parse_percent, step};
 
 gpui::actions!(note_text_zoom, [ZoomIn, ZoomOut, Reset]);
 
@@ -23,23 +25,6 @@ pub fn inline_code_style(cx: &App) -> gpui::StyleRefinement {
     gpui::StyleRefinement::default().px(px(INLINE_CODE_PADDING * scale))
 }
 
-/// Keyboard, menu and overlay steps land on whole 10% values, so a zoom left
-/// at 113% by a precision wheel goes to 120% / 110%, not 123% / 103%.
-pub fn step(zoom: f32, direction: f32) -> f32 {
-    ((zoom * 10.).round() + direction) / 10.
-}
-
-/// "150", "150%" or "150 %" → 1.5. Anything else is not a zoom.
-pub fn parse_percent(text: &str) -> Option<f32> {
-    let value = text
-        .trim()
-        .trim_end_matches('%')
-        .trim()
-        .parse::<f32>()
-        .ok()?;
-    (value.is_finite() && value > 0.).then_some(value / 100.)
-}
-
 pub fn modifier(modifiers: gpui::Modifiers, mac: bool) -> bool {
     !modifiers.alt
         && !modifiers.shift
@@ -51,19 +36,14 @@ pub fn modifier(modifiers: gpui::Modifiers, mac: bool) -> bool {
 }
 
 pub fn wheel_delta(delta: gpui::ScrollDelta) -> Option<f32> {
-    let amount = match delta {
-        // System line-count preferences must not multiply a physical wheel tick.
+    match delta {
         gpui::ScrollDelta::Lines(lines) => {
-            if lines.y.is_finite() && lines.y != 0. {
-                lines.y.signum() * 0.1
-            } else {
-                return None;
-            }
+            okilum_shell_kit::reader_text_zoom::wheel_line_delta(lines.y)
         }
-        // Precision devices retain smooth deltas, bounded to 10% per event.
-        gpui::ScrollDelta::Pixels(pixels) => (f32::from(pixels.y) / 400.).clamp(-0.1, 0.1),
-    };
-    (amount.is_finite() && amount != 0.).then_some(amount)
+        gpui::ScrollDelta::Pixels(pixels) => {
+            okilum_shell_kit::reader_text_zoom::wheel_pixel_delta(f32::from(pixels.y))
+        }
+    }
 }
 
 #[cfg(test)]
