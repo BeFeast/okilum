@@ -119,6 +119,58 @@ fn plain_old_launch_leaves_the_snapshot_for_the_tagged_relaunch() {
     assert!(opened(state).is_empty());
 }
 
+#[gpui::test]
+fn velopack_saved_links_survive_an_ordinary_launch_during_unpack(cx: &mut TestAppContext) {
+    const NAME: &str = "reader_instance::update_restart_tests::windows_unpack_tests::velopack_saved_links_survive_an_ordinary_launch_during_unpack";
+    if !crate::own_process::in_child(NAME) {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let owner = start_owner(state, cx);
+    let record = restart::prepare(
+        state,
+        "51173",
+        "51186",
+        "example",
+        &restart::install_id(state),
+    )
+    .unwrap();
+    let args = record.arguments().to_vec();
+    let attempt = args[1].to_str().unwrap().to_owned();
+    cx.update(|cx| {
+        send_link(state, A);
+        send_link(state, B);
+        native_restart::velopack(cx, state, args, |passed| {
+            assert!(!passed.iter().any(|arg| arg == "--reopen"));
+            record.finish(Ok::<(), ()>(())).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        cx.quit();
+    });
+    cx.quit();
+    owner.queue.restart();
+    assert!(owner.opened.borrow().is_empty());
+
+    // Update.exe can still be unpacking after the original owner releases IPC.
+    std::fs::write(state.join("helper-running"), "51173").unwrap();
+    let snapshot = state.join(FILE);
+    let saved = std::fs::read(&snapshot).unwrap();
+    run(&mut child(state, None, None));
+    assert!(!state.join("opened").exists(), "old build became the owner");
+    assert!(!state.join(DESCRIPTOR).exists());
+    assert_eq!(std::fs::read(&snapshot).unwrap(), saved);
+
+    // The ordinary launch has exited. Update.exe now starts the new build.
+    run(&mut child(state, None, Some(&attempt)));
+    assert_eq!(opened(state), [A, B]);
+    assert!(!snapshot.exists());
+    run(&mut child(state, None, Some(&attempt)));
+    assert!(opened(state).is_empty());
+}
+
 #[test]
 fn old_link_launches_append_until_the_new_build_takes_over() {
     let (dir, id) = setup();
