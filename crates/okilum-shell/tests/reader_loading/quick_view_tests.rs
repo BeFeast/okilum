@@ -152,39 +152,6 @@ fn quick_folder_removed_parent_invalidates_old_descendant_listing(cx: &mut TestA
 }
 
 #[test]
-fn quick_folder_rejects_traversal_and_redirected_directories() {
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path().join("notes");
-    std::fs::create_dir_all(root.join("child")).unwrap();
-    std::fs::write(root.join("child/inside.md"), "# Inside").unwrap();
-    let root = root.canonicalize().unwrap();
-    assert_eq!(listing(&root, "child").unwrap().notes.len(), 1);
-    assert!(listing(&root, "child/..").is_err());
-    assert!(listing(&root, root.to_str().unwrap()).is_err());
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(root.join("child"), root.join("redirect")).unwrap();
-        assert!(listing(&root, "redirect").is_err());
-        let outside = fixture.path().join("outside");
-        std::fs::create_dir(&outside).unwrap();
-        std::fs::write(outside.join("private.md"), "# Outside").unwrap();
-        assert_eq!(
-            listing(&outside.canonicalize().unwrap(), "")
-                .unwrap()
-                .notes
-                .len(),
-            1
-        );
-        std::fs::rename(&root, fixture.path().join("old-notes")).unwrap();
-        std::os::unix::fs::symlink(outside, &root).unwrap();
-        assert!(
-            listing(&root, "").is_err(),
-            "a redirected root cannot widen containment"
-        );
-    }
-}
-
-#[test]
 fn quick_first_has_no_cache_and_siblings_are_shallow() {
     let directory = std::env::temp_dir().join(format!("okilum-quick-{}", uuid::Uuid::new_v4()));
     let root = directory.join("notes");
@@ -264,48 +231,6 @@ fn quick_first_has_no_cache_and_siblings_are_shallow() {
     ));
     assert!(cache.exists(), "positive full-vault index creation control");
     std::fs::remove_dir_all(directory).unwrap();
-}
-
-#[test]
-fn quick_inventory_preserves_wikilink_ambiguity() {
-    use okilum_core::vault::{EntryKind, Resolution, VaultEntry};
-    let vault = quick_vault(
-        Path::new("/notes"),
-        ["one/same.md", "two/same.md"]
-            .into_iter()
-            .map(|path| VaultEntry {
-                path: path.into(),
-                kind: EntryKind::Markdown,
-            })
-            .collect(),
-    );
-    assert!(
-        matches!(vault.resolve("same"), Resolution::Ambiguous { candidates } if candidates.len() == 2)
-    );
-    assert!(
-        matches!(vault.resolve("one/same"), Resolution::Resolved { path } if path == "one/same.md")
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn quick_siblings_keep_usable_entries_when_a_name_is_not_utf8() {
-    use std::os::unix::ffi::OsStringExt;
-    let root = std::env::temp_dir().join(format!("okilum-quick-names-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
-    let root = root.canonicalize().unwrap();
-    std::fs::write(root.join("valid.md"), "# Valid").unwrap();
-    std::fs::write(
-        root.join(std::ffi::OsString::from_vec(b"invalid-\xff.md".to_vec())),
-        "# Other",
-    )
-    .unwrap();
-    let vault = quick_folder(&root, "", &[], &Cancellation::default()).unwrap();
-    assert_eq!(vault.notes.len(), 1);
-    assert_eq!(vault.notes[0].path, "valid.md");
-    assert_eq!(vault.unreadable.len(), 1);
-    assert!(!vault.inventory_complete);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[gpui::test]

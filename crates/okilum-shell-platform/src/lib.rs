@@ -86,6 +86,9 @@ pub mod startup_vault;
 // The source edit to painted frame timings in the diagnostic log.
 pub mod reader_editor_latency;
 pub mod reader_feedback;
+pub mod reader_file_metadata;
+pub mod reader_file_watch;
+pub mod reader_folder_listing;
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
 pub mod reader_icloud;
 pub mod reader_instance;

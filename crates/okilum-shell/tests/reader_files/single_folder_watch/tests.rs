@@ -1,40 +1,9 @@
 use ::core::prelude::v1::test;
 use gpui::*;
 use okilum_shell::reader_loading_fixture::{
-    bind_keys, open_reader, read_selected_source, test_init, Opts, Reader, ReaderRef,
+    bind_keys, open_reader, test_init, Opts, Reader, ReaderRef,
 };
 use std::{path::Path, time::Duration};
-
-#[test]
-fn source_reads_refuse_paths_escaping_the_open_root() {
-    let fixture = tempfile::tempdir().unwrap();
-    seed(fixture.path());
-    let root = fixture.path().join("notes").canonicalize().unwrap();
-    let outside = fixture.path().join("outside.md");
-    std::fs::write(&outside, "outside bytes").unwrap();
-    assert_eq!(
-        read_selected_source(&root, "start.md").unwrap(),
-        "# Original\n"
-    );
-    assert!(read_selected_source(&root, "../outside.md").is_err());
-    assert!(read_selected_source(&root, outside.to_str().unwrap()).is_err());
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&outside, root.join("redirect.md")).unwrap();
-        assert!(read_selected_source(&root, "redirect.md").is_err());
-        let outside_root = fixture.path().join("outside-folder");
-        std::fs::create_dir(&outside_root).unwrap();
-        std::fs::write(outside_root.join("start.md"), "outside selected bytes").unwrap();
-        assert_eq!(
-            read_selected_source(&outside_root.canonicalize().unwrap(), "start.md").unwrap(),
-            "outside selected bytes"
-        );
-        std::fs::rename(&root, fixture.path().join("old-notes")).unwrap();
-        std::os::unix::fs::symlink(outside_root, &root).unwrap();
-        assert!(read_selected_source(&root, "start.md").is_err());
-    }
-    assert_eq!(std::fs::read_to_string(outside).unwrap(), "outside bytes");
-}
 
 fn open<'a>(cx: &'a mut TestAppContext, fixture: &Path) -> (Reader, &'a mut VisualTestContext) {
     cx.update(|cx| {

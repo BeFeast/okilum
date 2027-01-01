@@ -2,46 +2,31 @@
 //! Inventory subscriptions and debounce remain in the ordinary Reader lifecycle.
 use super::super::*;
 
-#[derive(Clone)]
-pub struct Selection {
-    pub root: PathBuf,
-    pub rel: String,
-    pub watcher: u64,
-    pub navigation: u64,
-    pub refresh: u64,
-}
+use okilum_shell_kit::reader_file_selection::Selection;
+use okilum_shell_platform::reader_file_watch::read_selected_source;
 
-impl Selection {
-    pub(crate) fn capture(reader: &Reader) -> Self {
-        Self {
-            root: reader.vault_root.clone(),
-            rel: reader.pane.current_rel.clone(),
-            watcher: reader.watcher_generation,
-            navigation: reader.pane.navigation.generation,
-            refresh: reader.pane.navigation.reconciliation_generation,
+impl Reader {
+    pub(crate) fn folder_selection(&self) -> Selection {
+        Selection {
+            root: self.vault_root.clone(),
+            rel: self.pane.current_rel.clone(),
+            watcher: self.watcher_generation,
+            navigation: self.pane.navigation.generation,
+            refresh: self.pane.navigation.reconciliation_generation,
         }
     }
 
-    pub(crate) fn is_current(&self, reader: &Reader) -> bool {
-        reader.single_file
-            && reader.vault_root == self.root
-            && reader.pane.current_rel == self.rel
-            && reader.watcher_generation == self.watcher
-            && reader.pane.navigation.generation == self.navigation
-            && reader.pane.navigation.reconciliation_generation == self.refresh
+    pub(crate) fn folder_selection_is_current(&self, selected: &Selection) -> bool {
+        self.single_file
+            && selected.matches(
+                &self.vault_root,
+                &self.pane.current_rel,
+                self.watcher_generation,
+                self.pane.navigation.generation,
+                self.pane.navigation.reconciliation_generation,
+            )
     }
-}
 
-pub fn read_selected_source(root: &Path, rel: &str) -> anyhow::Result<String> {
-    anyhow::ensure!(
-        root.canonicalize()? == root,
-        "The opened folder has been redirected"
-    );
-    let path = super::checked_path(root, rel)?;
-    Ok(std::fs::read_to_string(path)?)
-}
-
-impl Reader {
     pub(crate) fn refresh_single_folder_document(
         &mut self,
         window: &mut Window,
@@ -56,7 +41,7 @@ impl Reader {
             .navigation
             .reconciliation_generation
             .wrapping_add(1);
-        let selected = Selection::capture(self);
+        let selected = self.folder_selection();
         cx.spawn_in(window, async move |this, cx| {
             let read = selected.clone();
             let source = cx
@@ -77,7 +62,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !selected.is_current(self) {
+        if !self.folder_selection_is_current(&selected) {
             return;
         }
         let sources = source

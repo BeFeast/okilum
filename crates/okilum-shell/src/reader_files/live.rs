@@ -1,12 +1,6 @@
 //! Selection-owned native notifications, separate from Markdown indexing.
 use super::*;
-use notify::{Event, EventKind, RecursiveMode, Watcher};
-pub(super) use okilum_shell_viewers::reader_files::metadata_label;
-
-fn affects_file(event: &Event, path: &Path) -> bool {
-    !matches!(event.kind, EventKind::Access(_))
-        && (event.need_rescan() || event.paths.iter().any(|p| p == path))
-}
+use okilum_shell_platform::reader_file_watch::watch_preview;
 
 impl Reader {
     pub(super) fn observe_preview_file(
@@ -30,26 +24,9 @@ impl Reader {
         // subscription when an editor or Syncthing replaces its inode.
         let selected = self.vault_root.join(&preview.rel);
         let (send, receive) = async_channel::bounded(1);
-        let watch = (|| -> notify::Result<_> {
-            // macOS temporary/vault roots can contain a /var symlink; native
-            // notifications use the resolved parent spelling.
-            let parent = selected
-                .parent()
-                .unwrap()
-                .canonicalize()
-                .map_err(notify::Error::io)?;
-            let watched = parent.join(selected.file_name().unwrap());
-            let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-                if event
-                    .as_ref()
-                    .map_or(true, |event| affects_file(event, &watched))
-                {
-                    let _ = send.try_send(());
-                }
-            })?;
-            watcher.watch(&parent, RecursiveMode::NonRecursive)?;
-            Ok(watcher)
-        })();
+        let watch = watch_preview(&selected, move || {
+            let _ = send.try_send(());
+        });
         let watcher = match watch {
             Ok(watcher) => watcher,
             Err(error) => {
@@ -79,7 +56,7 @@ impl Reader {
                 let (root, rel) = (root.clone(), rel.clone());
                 let fresh = cx
                     .background_executor()
-                    .spawn(async move { FilePreview::load(&root, &rel) })
+                    .spawn(async move { PreviewMetadata::load(&root, &rel) })
                     .await;
                 if this
                     .update_in(cx, |this, window, cx| {
@@ -102,7 +79,7 @@ impl Reader {
 
     fn refresh_preview_file(
         &mut self,
-        fresh: anyhow::Result<FilePreview>,
+        fresh: anyhow::Result<PreviewMetadata>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -155,37 +132,5 @@ impl Reader {
             }
         }
         cx.notify();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-    #[test]
-    fn notifications_ignore_reads_and_other_files_but_keep_both_rename_endpoints() {
-        let path = PathBuf::from("folder/picture.svg");
-        let other = PathBuf::from("folder/other.svg");
-        assert!(!affects_file(
-            &Event::new(EventKind::Access(notify::event::AccessKind::Read)).add_path(path.clone()),
-            &path
-        ));
-        assert!(!affects_file(
-            &Event::new(EventKind::Modify(notify::event::ModifyKind::Data(
-                notify::event::DataChange::Any
-            )))
-            .add_path(other.clone()),
-            &path
-        ));
-        let rename = Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::Both,
-        )))
-        .add_path(other)
-        .add_path(path.clone());
-        assert!(affects_file(&rename, &path));
-        assert!(affects_file(
-            &Event::new(EventKind::Remove(notify::event::RemoveKind::File)).add_path(path.clone()),
-            &path
-        ));
     }
 }
