@@ -275,10 +275,10 @@ Needs Rust, git, curl, python3, gpg and gpgv, flock (util-linux), readelf
 (binutils) and the system libraries gpui builds against (Wayland, xkbcommon,
 fontconfig, freetype, xcb, Vulkan).
 
-## Linux: newest beta without a person, `okilum-beta-deliver.py`
+## Linux beta delivery with consent to quit
 
-Oleg 14.11: the Linux desktop installs every new beta by itself, and Okilum is
-closed only after 60 s without input. Nothing is compiled on the desktop: the
+The desktop installs a verified beta automatically when Okilum is closed.
+When Okilum is open, the desktop asks before closing it. The
 script installs the hosted Linux beta that CI publishes for every main push
 (`https://updates.befeast.com/okilum/linux/beta/latest.json`). A systemd user
 timer runs it 2.5 min after the previous run ends, in the graphical session.
@@ -292,25 +292,21 @@ One run:
    the payload signature, size and sha256, and the signed provenance (source,
    build, version, sha256). Stops if the managed AppImage already holds that
    build or a newer one (the `.appimage-build` record, or the same bytes).
-2. **Download** into `~/.cache/okilum-deliver/<build>` before anything else, so
-   a bad or slow payload never closes Okilum.
-3. **Idle:** if Okilum is open (an `okilum` process holding
-   `~/.local/state/okilum/reader-instance.lock`; `okilum sync serve` and the
-   Sprint build never match), waits for 60 s without input through Wayland
-   `ext-idle-notify-v1` (input idleness on notifier v2, so a playing video does
-   not count as activity). The notification stays open until the quit is
-   over, and `idled`/`resumed` are applied in order, so the user counts as
-   idle only if the last event is `idled`. It waits up to 25 min, then the
-   next timer run tries again. If an in-app update installed this build or a
-   newer one meanwhile, it stops here.
-4. **Quit:** the windows are found again and pinned by pidfd to their uid,
-   executable and start time, so a pid reused during the wait is never
-   signalled. Input received up to that moment cancels the run, with nothing
-   sent. Then SIGTERM, which Okilum handles like Quit: editors are saved and
-   the launch marker is cleared on a safe shutdown. **No SIGKILL:** the app
-   shows no "everything is saved" state while it runs, so a window still open
-   30 s after SIGTERM (an open dialog, for example) keeps running. That is
-   logged, and the next timer run tries again.
+2. **Offer:** if the managed Okilum is open, show a top-right GTK4 layer-shell
+   card with «Отложить» and «Поставить». The card leaves keyboard focus where it is.
+   «Отложить» records the build number under `~/.local/state/okilum-deliver`
+   and suppresses that offer while Okilum stays open. A newer build can be
+   offered on the next check. If Okilum closes while the card is open, the
+   card closes and installation starts. A failed prompt leaves Okilum running.
+3. **Download** and verify the payload in `~/.cache/okilum-deliver/<build>`
+   before quitting Okilum. After an accepted update fails, the same card
+   offers «Отложить» or «Повторить». Diagnostic details go to the delivery log.
+4. **Quit:** after «Поставить», display the installation status, resolve the
+   managed windows again and pin their uid, executable and start time by
+   pidfd. SIGTERM runs Okilum's normal Quit path, which saves editors and clears
+   the launch marker. If a window stays open after 30 s, delivery stops and
+   leaves it running. If Okilum was already closed, the script skips the prompt
+   and installs without reopening it.
 5. **Install** with the updater's transaction: Okilum's install and update
    locks (an update the app has staged or is applying is never overwritten).
    Under both locks the installed build is checked again: the script never
@@ -325,7 +321,7 @@ One run:
    quit. They keep running the old build from the old inode, which stays
    alive while their AppImage runtime holds it open, even after
    `previous.AppImage` is pruned.
-6. **Reopen** (only if it was open) in its own unit in `app-graphical.slice`
+6. **Reopen** (only after delivery quits Okilum) in its own unit in `app-graphical.slice`
    (`systemd-run --user`, as uwsm launchers do, with `ExitType=cgroup` so a
    later in-app Restart now does not kill its own update helper together
    with the unit, #3077), with
@@ -336,7 +332,7 @@ One run:
    and the next one is tried.
 
 Log, one line per action: `~/.local/state/okilum-deliver.log`, for example
-`installed build 7760 source fc5a8fc9d · beta published 10:52:43 · seen 10:59:01 · idle wait 60s · quit TERM · installed 11:00:02 · running 11:00:03 (start confirmed by the app, …)`.
+`installed build 7760 source fc5a8fc9d · beta published 10:52:43 · seen 10:59:01 · quit TERM · installed 11:00:02 · running 11:00:03 (start confirmed by the app, …)`.
 Each check also writes `~/.local/state/okilum-deliver/last-check.json` (feed
 build, installed build, time). `~/.local/state/okilum-deliver/hold` makes betas
 wait while a shared local build with unmerged fixes is installed: line one is a
@@ -346,29 +342,20 @@ replace a shared build at Quit; build and install the shared build again then.
 `okilum-beta-deliver --check` prints the feed
 and installed build and changes nothing.
 
-**User assumed absent (idunn only, Oleg 14.11).** On idunn, agents drive the
-GUI with synthetic input (Toroid window tests) while Oleg is away, so Wayland
-idleness says nothing about him. There the drop-in
-`scripts/dev/systemd/okilum-beta-deliver.service.d/assume-user-absent.conf`
-sets `OKILUM_DELIVER_ASSUME_USER_ABSENT=1` (the same as `--assume-user-absent`):
-no idle wait, Okilum is closed straight away and reopened on the new build.
-Everything else stays the same: the window is re-resolved and pinned by
-pidfd, SIGTERM only and never SIGKILL, deferred if Okilum restarts mid-quit,
-no downgrade. The log names the mode once, and every install line says
-`no idle wait (user assumed absent)`. The default is off; do not install the
-drop-in on a desktop someone is using.
+The old `OKILUM_DELIVER_ASSUME_USER_ABSENT` environment variable and
+`--assume-user-absent` option are ignored. The timer schedules its next check
+after the service ends. The script holds an exclusive run lock while the
+prompt is open, so manual runs exit without opening a second card.
 
-Install (as the desktop user, no sudo; from a checkout or copies of the three
-files; on idunn also the drop-in):
+Install as the desktop user from a checkout or copies of these three files.
+Remove the obsolete drop-in if it was installed:
 
 ```bash
 install -Dm755 scripts/dev/okilum-beta-deliver.py ~/.local/bin/okilum-beta-deliver
 install -Dm644 scripts/dev/systemd/okilum-beta-deliver.service ~/.config/systemd/user/okilum-beta-deliver.service
 install -Dm644 scripts/dev/systemd/okilum-beta-deliver.timer ~/.config/systemd/user/okilum-beta-deliver.timer
+rm -f ~/.config/systemd/user/okilum-beta-deliver.service.d/assume-user-absent.conf
 systemctl --user daemon-reload && systemctl --user enable --now okilum-beta-deliver.timer
-# idunn only:
-install -Dm644 scripts/dev/systemd/okilum-beta-deliver.service.d/assume-user-absent.conf ~/.config/systemd/user/okilum-beta-deliver.service.d/assume-user-absent.conf
-systemctl --user daemon-reload
 ```
 
 Remove:
@@ -380,15 +367,6 @@ rm -rf ~/.config/systemd/user/okilum-beta-deliver.service.d
 systemctl --user daemon-reload; rm -rf ~/.cache/okilum-deliver ~/.local/state/okilum-deliver
 ```
 
-Measured 14.11:
-
-- merge → hosted Linux beta in the feed, builds 7745–7759: 18.6–45.0 min,
-  median about 25 min.
-- After publication, the script adds up to 2.5 min (timer), the idle wait and
-  about 1 min (60 s idle threshold, then quit, install and reopen in a few
-  seconds).
-- Build 7760: merged 10:32:59, published 10:52:43, seen 10:59:01, installed
-  11:00:02, running 11:00:03 (27 min from merge).
-
-Needs python3 3.9+ (stdlib only; pidfd needs Linux 5.3+), gpgv, systemd-run
-and a Wayland compositor with `ext-idle-notify-v1` (Hyprland has it).
+Needs Python 3.9+, Linux 5.3+ for pidfd, gpgv and systemd-run. The prompt
+uses GTK4, PyGObject, Gtk4LayerShell 1.0 and a Wayland compositor that supports
+layer-shell (such as Hyprland).

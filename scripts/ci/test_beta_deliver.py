@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""okilum-beta-deliver.py (Oleg 14.11): updater-equivalent checks, idleness over
-the Wayland wire protocol, the install transaction, quit/reopen and rollback.
-HTTP is loopback, the compositor and /proc are fakes, no process is signalled."""
+"""Updater-equivalent checks, prompt decisions, install, quit/reopen and rollback.
+HTTP is loopback, and delivery tests use a fake /proc and no compositor."""
 import contextlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import hashlib
@@ -13,13 +12,13 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import socket
-import struct
 import subprocess
 import tempfile
 import threading
 import time
+import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/dev/okilum-beta-deliver.py'
@@ -116,125 +115,41 @@ class Signatures(unittest.TestCase):
             D.verify_signature(self.settings, data, f'{data}.sig', self.key.armored, self.key.fingerprint)
 
 
-class FakeCompositor(threading.Thread):
-    """Answers the registry with wl_seat + ext_idle_notifier_v1 and sends `idled`
-    for the notification when `idle` is set. Records every request."""
+class PromptProtocol(unittest.TestCase):
+    def test_install_response_keeps_child_alive_until_context_exits(self):
+        command = [sys.executable, '-c',
+                   'import json, sys, time; spec = json.loads(sys.stdin.readline()); '
+                   'assert spec["title"].endswith("7760") and "install" in spec["buttons"]; '
+                   'print("install", flush=True); time.sleep(30)']
+        with D.open_prompt(7760, command) as child:
+            self.assertEqual(D.wait_for_prompt(child, lambda: True), 'install')
+            self.assertIsNone(child.poll())
+        self.assertIsNotNone(child.poll())
 
-    def __init__(self, path, notifier_version=2, idle=True, offer=True, burst=None):
-        super().__init__(daemon=True)
-        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.server.bind(path)
-        self.server.listen(1)
-        self.version, self.idle, self.offer, self.requests = notifier_version, idle, offer, []
-        # Opcodes sent in ONE write right after the notification is created
-        # (0 idled, 1 resumed); replaces `idle` when given.
-        self.burst = burst
-        self.subscribed = threading.Event()
-        self.start()
+    def test_error_signal_and_retry_on_the_same_pipe(self):
+        command = [sys.executable, '-c',
+                   'import sys; sys.stdin.buffer.readline(); '
+                   'print("install", flush=True); '
+                   'assert sys.stdin.buffer.read(1) == b"E"; print("retry", flush=True)']
+        with D.open_prompt(7760, command) as child:
+            self.assertEqual(D.wait_for_prompt(child, lambda: True), 'install')
+            self.assertEqual(D.show_prompt_error(child), 'retry')
 
-    def send_event(self, opcode):
-        """A later idled/resumed, e.g. input during the quit."""
-        self.conn.sendall(D.wl_message(self.notification[0], opcode))
+    def test_error_copy_contains_only_the_plain_russian_message(self):
+        spec = D.prompt_spec(7760)
+        self.assertEqual(spec['error'], 'Не удалось обновить Okilum. Можно попробовать ещё раз.')
+        self.assertEqual(spec['retry'], 'Повторить')
+        self.assertNotRegex(spec['error'].replace('Okilum', ''), r'[a-zA-Z0-9/#`$]')
 
-    def run(self):
-        with self.server:
-            conn, _ = self.server.accept()
-            self.serve(conn)
+    def test_child_dies_without_a_response(self):
+        with D.open_prompt(7760, [sys.executable, '-c', 'raise SystemExit(1)']) as child:
+            self.assertEqual(D.wait_for_prompt(child, lambda: True), 'unavailable')
 
-    def serve(self, conn):
-        self.conn = conn
-        buffer, objects = b'', {}
-        with conn:
-            while True:
-                chunk = conn.recv(4096)
-                if not chunk:
-                    return
-                buffer += chunk
-                while len(buffer) >= 8 and len(buffer) >= struct.unpack_from('<I', buffer, 4)[0] >> 16:
-                    obj, header = struct.unpack_from('<II', buffer)
-                    size, opcode = header >> 16, header & 0xFFFF
-                    payload, buffer = buffer[8:size], buffer[size:]
-                    self.requests.append((obj, opcode, payload))
-                    out = b''
-                    if obj == 1 and opcode == 1:
-                        registry = struct.unpack('<I', payload)[0]
-                        objects['registry'] = registry
-                        out += D.wl_message(registry, 0, struct.pack('<I', 7) + D.wl_string('wl_seat') + struct.pack('<I', 9))
-                        if self.offer:
-                            out += D.wl_message(registry, 0, struct.pack('<I', 8) + D.wl_string('ext_idle_notifier_v1')
-                                                + struct.pack('<I', self.version))
-                    elif obj == 1 and opcode == 0:
-                        out += D.wl_message(struct.unpack('<I', payload)[0], 0, struct.pack('<I', 0))
-                    elif obj == objects.get('registry') and opcode == 0:
-                        name, length = struct.unpack_from('<II', payload)
-                        offset = 8 + length + (-length % 4)
-                        version, new = struct.unpack_from('<II', payload, offset)
-                        objects[name] = (new, version)
-                    elif objects.get(8) and obj == objects[8][0] and opcode in (1, 2):
-                        self.notification = struct.unpack_from('<III', payload)
-                        self.opcode = opcode
-                        if self.burst is not None:
-                            out += b''.join(D.wl_message(self.notification[0], code) for code in self.burst)
-                        elif self.idle:
-                            out += D.wl_message(self.notification[0], 0)
-                        self.subscribed.set()
-                    if out:
-                        conn.sendall(out)
-
-
-class Idleness(unittest.TestCase):
-    def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.path = os.path.join(self.dir, 'wayland-9')
-
-    def tearDown(self):
-        shutil.rmtree(self.dir)
-
-    def test_input_idleness_on_notifier_v2(self):
-        fake = FakeCompositor(self.path)
-        self.assertTrue(D.wait_idle(self.path, 60000, 5))
-        self.assertEqual(fake.opcode, 2)                 # get_input_idle_notification
-        self.assertEqual(fake.notification[1], 60000)
-        seat = struct.unpack('<I', fake.requests[3][2][-4:])[0]   # wl_registry.bind(wl_seat) new_id
-        self.assertIn(b'wl_seat', fake.requests[3][2])
-        self.assertEqual(fake.notification[2], seat)
-
-    def test_notifier_v1_and_active_user(self):
-        fake = FakeCompositor(self.path, notifier_version=1, idle=False)
-        self.assertFalse(D.wait_idle(self.path, 60000, 0.5))
-        self.assertEqual(fake.opcode, 1)                 # get_idle_notification
-
-    def test_idled_then_resumed_in_one_packet_is_not_idle(self):
-        # Review P1 (15760a27): the old client returned on the first `idled`.
-        FakeCompositor(self.path, burst=[0, 1])
-        self.assertFalse(D.wait_idle(self.path, 60000, 0.5))
-
-    def test_resumed_idled_in_one_packet_is_idle(self):
-        FakeCompositor(self.path, burst=[0, 1, 0])
-        self.assertTrue(D.wait_idle(self.path, 60000, 2))
-
-    def test_input_after_idle_is_seen_before_the_signal(self):
-        fake = FakeCompositor(self.path)
-        with D.IdleWatch(self.path, 60000) as watch:
-            self.assertTrue(watch.wait(5))
-            fake.send_event(1)                           # resumed
-            deadline = time.monotonic() + 5
-            while watch.still_idle() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertFalse(watch.still_idle())
-            fake.send_event(0)
-            self.assertTrue(watch.wait(5))
-
-    def test_no_idle_protocol(self):
-        FakeCompositor(self.path, offer=False)
-        with self.assertRaises(ConnectionError):
-            D.wait_idle(self.path, 60000, 1)
-
-    def test_socket_from_environment(self):
-        self.assertEqual(D.wayland_socket({'WAYLAND_DISPLAY': 'wayland-1', 'XDG_RUNTIME_DIR': '/run/user/1'}),
-                         '/run/user/1/wayland-1')
-        self.assertEqual(D.wayland_socket({'WAYLAND_DISPLAY': '/x/w'}), '/x/w')
-        self.assertIsNone(D.wayland_socket({}))
+    def test_app_exits_while_child_is_waiting(self):
+        checks = iter((True, False, False))
+        with D.open_prompt(7760, [sys.executable, '-c', 'import time; time.sleep(30)']) as child:
+            self.assertEqual(D.wait_for_prompt(child, lambda: next(checks), interval=0.01), 'closed')
+        self.assertIsNotNone(child.poll())
 
 
 class FakeProc:
@@ -258,14 +173,6 @@ class FakeProc:
 
     def exit(self, pid):
         shutil.rmtree(self.root / str(pid))
-
-
-class FakeWatch:
-    def __init__(self, idle=True):
-        self.idle = idle
-
-    def still_idle(self):
-        return self.idle
 
 
 class Kernel:
@@ -323,8 +230,8 @@ class Quit(unittest.TestCase):
     def windows(self):
         return D.gui_processes(str(self.proc.root), self.lock)
 
-    def quit(self, idle=True):
-        return D.quit_app(str(self.proc.root), self.lock, self.IMAGE, FakeWatch(idle), 1)
+    def quit(self):
+        return D.quit_app(str(self.proc.root), self.lock, self.IMAGE, 1)
 
     def test_only_the_window_of_this_state_directory(self):
         self.assertEqual([(w['pid'], w['appimage']) for w in self.windows()], [(41, self.IMAGE)])
@@ -339,12 +246,8 @@ class Quit(unittest.TestCase):
         self.assertEqual((self.quit(), kernel.sent), ('still running', [(41, signal.SIGTERM)]))
         self.assertTrue((self.proc.root / '41').exists())
 
-    def test_input_before_the_signal_sends_nothing(self):
-        kernel = Kernel(self, self.proc)
-        self.assertEqual((self.quit(idle=False), kernel.sent), ('user active', []))
-
     def test_pid_reused_during_the_wait_is_never_signalled(self):
-        # Review P1 (15760a27): the window seen before the 25-min wait is gone and
+        # Review P1 (15760a27): the window seen before the prompt is gone and
         # its pid now names another program; the old code signalled the stale pid.
         kernel = Kernel(self, self.proc)
         self.proc.exit(41)
@@ -444,27 +347,12 @@ class Delivery(unittest.TestCase):
         self.proc = FakeProc(os.path.join(self.dir, 'proc'))
         self.launches, self.signals = [], []
         self.patches = {}
-        self.idle_result, self.on_wait = True, None
-        test = self
-
-        class Watch:
-            def __init__(self, *_):
-                pass
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_):
-                pass
-
-            def wait(self, seconds):
-                if test.on_wait:
-                    test.on_wait()
-                return test.idle_result
-
-            def still_idle(self):
-                return test.idle_result
-        self.patch('IdleWatch', Watch)
+        self.choice, self.on_wait = 'install', None
+        self.error_choices, self.errors_shown = [], 0
+        self.prompts, self.prompt_open = [], False
+        self.patch('open_prompt', self.fake_prompt)
+        self.patch('wait_for_prompt', self.fake_response)
+        self.patch('show_prompt_error', self.fake_error_response)
         self.patch('quit_app', self.fake_quit)
         self.patch('launch', self.fake_launch)
         self.patch('unit_active', lambda unit: self.app_runs)
@@ -501,7 +389,26 @@ class Delivery(unittest.TestCase):
         lock = str(self.settings.app_state / D.INSTANCE_LOCK)
         self.proc.add(51058, '/tmp/x/usr/bin/okilum', lock, str(self.image))
 
-    def fake_quit(self, proc, lock, image, watch, term_wait):
+    @contextlib.contextmanager
+    def fake_prompt(self, build):
+        self.prompts.append(build)
+        self.prompt_open = True
+        try:
+            yield None
+        finally:
+            self.prompt_open = False
+
+    def fake_response(self, child, running):
+        if self.on_wait:
+            self.on_wait()
+        return self.choice if running() else 'closed'
+
+    def fake_error_response(self, child):
+        self.assertTrue(self.prompt_open)
+        self.errors_shown += 1
+        return self.error_choices.pop(0) if self.error_choices else 'unavailable'
+
+    def fake_quit(self, proc, lock, image, term_wait):
         windows = D.gui_processes(proc, lock)
         self.signals.append([w['pid'] for w in windows])
         for window in windows:
@@ -608,7 +515,7 @@ class Delivery(unittest.TestCase):
         (self.settings.own_state / 'hold').unlink()
         self.assertEqual(self.deliver(), 'installed 7760')
 
-    def test_a_hold_set_during_the_idle_wait_keeps_the_app_open(self):
+    def test_a_hold_set_while_the_prompt_is_open_keeps_the_app_open(self):
         self.open_window()
         self.on_wait = lambda: self.hold('')
         self.assertRegex(self.deliver(), r'^held until ')
@@ -707,55 +614,92 @@ class Delivery(unittest.TestCase):
         self.assertEqual(D.read_active_unpacked_build(self.image), 7760)
         self.assertEqual(self.image.read_bytes(), type2(7760))
 
-    def absent(self):
-        self.settings.assume_absent = True
-
-        def no_idle_watch(*_):
-            raise AssertionError('idleness must not be measured when the user is assumed absent')
-        self.patch('IdleWatch', no_idle_watch)
-
-    def test_assumed_absent_user_closes_without_idle_wait(self):
-        # Oleg 14.11: on idunn agents' synthetic input keeps Wayland "active".
-        self.open_window()
-        self.absent()
-        kernel = self.real_quit()
+    def test_closed_app_installs_without_prompt_or_reopen(self):
         self.assertEqual(self.deliver(), 'installed 7760')
-        self.assertEqual(kernel.sent, [(51058, signal.SIGTERM)])
+        self.assertEqual((self.prompts, self.signals, self.launches), ([], [], []))
         self.assertEqual(self.image.read_bytes(), self.payload)
+
+    def test_install_consent_keeps_prompt_open_during_graceful_quit_and_reopen(self):
+        self.open_window()
+        kernel = self.real_quit()
+        launch = D.launch
+
+        def reopen(*args, **kwargs):
+            self.assertTrue(self.prompt_open)
+            self.assertEqual(kernel.sent, [(51058, signal.SIGTERM)])
+            return launch(*args, **kwargs)
+
+        self.patch('launch', reopen)
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(self.prompts, [7760])
+        self.assertFalse(self.prompt_open)
         self.assertEqual(len(self.launches), 1)
-        self.assertIn('user assumed absent (OKILUM_DELIVER_ASSUME_USER_ABSENT)', self.log())
-        self.assertRegex(self.log(), r'installed build 7760 .* no idle wait \(user assumed absent\) · quit TERM')
 
-    def test_assumed_absent_still_never_kills_and_stays_identity_bound(self):
+    def test_later_suppresses_same_build_until_app_closes(self):
         self.open_window()
-        self.absent()
-        kernel = self.real_quit(on_term='ignore')
-        self.settings.term_wait = 0.2
-        self.assertEqual(self.deliver(), 'Okilum did not quit')
-        self.assertEqual(kernel.sent, [(51058, signal.SIGTERM)])
-        self.assertEqual((self.image.read_bytes(), self.launches), (self.old, []))
-        restore(self)
-        self.patches = {}
-        self.patch('IdleWatch', lambda *_: (_ for _ in ()).throw(AssertionError('no idle watch')))
-        self.patch('launch', self.fake_launch)
-        self.patch('unit_active', lambda unit: True)
-        kernel = Kernel(self, self.proc, on_open=lambda pid: self.proc.state(pid, 'S', start=999))
-        self.assertEqual(self.deliver(), 'Okilum changed')
-        self.assertEqual((kernel.sent, self.image.read_bytes()), ([], self.old))
+        self.choice = 'later'
+        self.assertEqual(self.deliver(), 'deferred by user')
+        self.assertEqual((self.settings.own_state / 'deferred-7760').read_text(), '7760\n')
+        self.assertEqual(self.deliver(), 'deferred while Okilum is open')
+        self.assertEqual((self.prompts, self.signals, self.launches), ([7760], [], []))
+        self.assertEqual(self.image.read_bytes(), self.old)
+        self.proc.exit(51058)
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual((self.prompts, self.signals, self.launches), ([7760], [], []))
+        self.assertFalse((self.settings.own_state / 'deferred-7760').exists())
 
-    def test_assume_absent_is_off_by_default_and_parsed(self):
-        self.assertFalse(D.Settings({'HOME': '/h'}).assume_absent)
-        for value, expected in (('1', True), ('true', True), ('yes', True), ('0', False), ('', False)):
-            self.assertEqual(D.Settings({'HOME': '/h', 'OKILUM_DELIVER_ASSUME_USER_ABSENT': value}).assume_absent,
-                             expected, value)
-
-    def test_active_user_waits_and_logs_once(self):
+    def test_later_allows_a_newer_offer(self):
         self.open_window()
-        self.idle_result = False
-        self.assertEqual(self.deliver(), 'user active')
-        self.assertEqual(self.deliver(), 'user active')
+        self.choice = 'later'
+        self.assertEqual(self.deliver(), 'deferred by user')
+        self.publish(7761, self.payload + b'#')
+        self.assertEqual(self.deliver(), 'deferred by user')
+        self.assertEqual((self.prompts, self.signals, self.launches), ([7760, 7761], [], []))
+
+    def test_app_closes_during_prompt(self):
+        self.open_window()
+        self.on_wait = lambda: self.proc.exit(51058)
+        apply = D.apply
+
+        def apply_without_prompt(*args):
+            self.assertFalse(self.prompt_open)
+            return apply(*args)
+
+        self.patch('apply', apply_without_prompt)
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual((self.prompts, self.signals, self.launches), ([7760], [], []))
+
+    def test_unavailable_prompt_leaves_app_running_even_with_old_override(self):
+        self.open_window()
+        self.choice = 'unavailable'
+        with patch.dict(os.environ, {'OKILUM_DELIVER_ASSUME_USER_ABSENT': '1'}):
+            self.assertEqual(self.deliver(), 'prompt unavailable')
         self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [], []))
-        self.assertEqual(self.log().count('build 7760 waits: user active'), 1)
+        self.assertFalse(self.prompt_open)
+
+    def test_prompt_holds_the_run_lock(self):
+        self.open_window()
+        self.choice = 'later'
+
+        def check_overlap():
+            with D.single_run(self.settings) as overlapping:
+                self.assertFalse(overlapping)
+
+        self.on_wait = check_overlap
+        with D.single_run(self.settings) as mine:
+            self.assertTrue(mine)
+            self.assertEqual(self.deliver(), 'deferred by user')
+        self.assertEqual(self.prompts, [7760])
+
+    def test_prompt_spawn_failure_leaves_app_running(self):
+        self.open_window()
+
+        def unavailable(build):
+            raise FileNotFoundError('prompt command')
+
+        self.patch('open_prompt', unavailable)
+        self.assertEqual(self.deliver(), 'prompt unavailable')
+        self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [], []))
 
     def test_install_without_owner_marker_records_the_build(self):
         # #3248: muninn's managed AppImage had no .appimage-owner (its launch never
@@ -793,34 +737,45 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.image.read_bytes(), self.payload)
         self.assertIn('no start confirmation', self.log())
 
-    def test_bad_payload_refuses_before_quitting(self):
+    def test_bad_payload_offers_retry_before_quitting(self):
         self.open_window()
         self.publish(7760, self.payload, provenance_sha='b' * 64)
-        with self.assertRaises(D.Refused):
-            self.deliver()
+        self.assertEqual(self.deliver(), 'install failed')
+        self.assertEqual(self.errors_shown, 1)
         self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [], []))
 
-    def test_install_failure_after_quit_reopens_the_old_build(self):
+    def test_retry_rechecks_payload_and_installs_in_the_same_prompt(self):
         self.open_window()
+        self.error_choices = ['retry']
+        download = D.download_payload
+        attempts = []
+
+        def fail_once(settings, release):
+            attempts.append(self.prompt_open)
+            if len(attempts) == 1:
+                raise OSError('simulated network failure')
+            return download(settings, release)
+
+        self.patch('download_payload', fail_once)
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(attempts, [True, True])
+        self.assertEqual((self.prompts, self.errors_shown, self.signals), ([7760], 1, [[51058]]))
+
+    def test_later_after_install_failure_defers_and_reopens_the_old_build(self):
+        self.open_window()
+        self.error_choices = ['later']
         os.symlink('/nonexistent', self.image.parent / '.Okilum.AppImage.update-lock')
-        with self.assertRaises(D.Refused):
-            self.deliver()
+        self.assertEqual(self.deliver(), 'deferred by user')
         self.assertEqual(self.image.read_bytes(), self.old)
-        self.assertEqual([(c, r) for c, r in self.launches], [(self.old, None)])
+        self.assertEqual(self.launches, [(self.old, None)])
+        self.assertEqual((self.settings.own_state / 'deferred-7760').read_text(), '7760\n')
+        self.open_window()
+        self.assertEqual(self.deliver(), 'deferred while Okilum is open')
+        self.assertEqual((self.prompts, self.errors_shown), ([7760], 1))
 
     def real_quit(self, **kernel):
         D.quit_app = self.patches['quit_app']           # the real one; restore() keeps the original
         return Kernel(self, self.proc, **kernel)
-
-    def test_input_right_before_the_signal_cancels_the_run(self):
-        self.open_window()
-        kernel = self.real_quit()
-        self.on_wait = lambda: setattr(self, 'idle_result', True)
-        Watch = D.IdleWatch
-        Watch.still_idle = lambda _: False                # `resumed` after `idled`
-        self.assertEqual(self.deliver(), 'user active')
-        self.assertEqual((kernel.sent, self.image.read_bytes(), self.launches), ([], self.old, []))
-        self.assertIn('input arrived just before quitting; nothing sent', self.log())
 
     def test_window_that_ignores_term_keeps_running_and_nothing_is_installed(self):
         self.open_window()
@@ -859,7 +814,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.deliver(), 'up to date (7761)')
         self.assertEqual((self.image.read_bytes(), self.launches), (b'in-app 7761', []))
 
-    def test_in_app_update_during_the_idle_wait_skips_the_quit(self):
+    def test_in_app_update_while_the_prompt_is_open_skips_the_quit(self):
         self.open_window()
         self.on_wait = self.newer_in_app_update
         self.assertEqual(self.deliver(), 'up to date (7761)')
@@ -995,11 +950,6 @@ class Log(unittest.TestCase):
 
 
 class Units(unittest.TestCase):
-    def test_idunn_drop_in_assumes_the_user_absent(self):
-        drop_in = (ROOT / 'scripts/dev/systemd/okilum-beta-deliver.service.d/assume-user-absent.conf').read_text()
-        self.assertIn('[Service]\nEnvironment=OKILUM_DELIVER_ASSUME_USER_ABSENT=1', drop_in)
-        self.assertNotIn('ASSUME_USER_ABSENT', (ROOT / 'scripts/dev/systemd/okilum-beta-deliver.service').read_text())
-
     def test_units_run_the_installed_script_in_the_session(self):
         service = (ROOT / 'scripts/dev/systemd/okilum-beta-deliver.service').read_text()
         timer = (ROOT / 'scripts/dev/systemd/okilum-beta-deliver.timer').read_text()
@@ -1008,8 +958,7 @@ class Units(unittest.TestCase):
         self.assertIn('PartOf=graphical-session.target', service)
         self.assertIn('WantedBy=graphical-session.target', timer)
         self.assertIn('OnUnitInactiveSec=150s', timer)
-        minutes = int(re.search(r'TimeoutStartSec=(\d+)min', service).group(1))
-        self.assertGreater(minutes * 60, D.Settings({'HOME': '/h'}).idle_wait + 300)
+        self.assertIn('TimeoutStartSec=infinity', service)
 
     def test_launch_command(self):
         calls = []

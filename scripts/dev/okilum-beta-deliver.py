@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep a Linux desktop on the newest Okilum beta without a person (Oleg 14.11).
+"""Keep a Linux desktop on the newest Okilum beta with consent to quit.
 
 Run by a systemd --user timer (scripts/dev/systemd/okilum-beta-deliver.*) every
 few minutes inside the graphical session. One run:
@@ -10,14 +10,10 @@ few minutes inside the graphical session. One run:
    sha256, and the signed provenance identity;
 2. stops when the managed AppImage (~/.local/share/okilum/Okilum.AppImage)
    already holds that build or a newer one;
-3. downloads and verifies the payload in a private cache (no lock held);
-4. if Okilum is open, waits until the user has been idle for 60 s (Wayland
-   ext-idle-notify-v1, kept open so any later input counts), finds the windows
-   again, pins them by pidfd and sends SIGTERM, which the app handles like Quit
-   (editors saved, launch marker cleared). Input before the signal cancels the
-   run. It never sends SIGKILL: a window still open 30 s later keeps running
-   and the next run tries again. With OKILUM_DELIVER_ASSUME_USER_ABSENT=1
-   (or --assume-user-absent; idunn only) there is no idle wait at all;
+3. if Okilum is open, offers Install or Later without taking keyboard focus.
+   If Okilum closes on its own, installs immediately and leaves it closed;
+4. downloads and verifies the payload in a private cache. Only Install
+   requests SIGTERM via pidfd, which Okilum handles like Quit;
 5. checks the installed build again under the locks (never a downgrade), installs with the updater's own transaction beside the AppImage (install and
    update locks, a `.okilum-update-*` stage with previous.AppImage and
    expected.json, the build record, an atomic rename);
@@ -27,7 +23,7 @@ few minutes inside the graphical session. One run:
    the previous AppImage is put back and reopened;
 7. appends one line per action to ~/.local/state/okilum-deliver.log.
 
-Never builds anything. Stdlib only. Docs: scripts/dev/README.md.
+Never builds anything. GTK4 is loaded only by the prompt subprocess. Docs: scripts/dev/README.md.
 """
 import argparse
 import base64
@@ -43,9 +39,7 @@ import re
 import select
 import shutil
 import signal
-import socket
 import stat as stat_module
-import struct
 import subprocess
 import sys
 import tempfile
@@ -97,29 +91,12 @@ class Settings:
         self.log = Path(env.get('OKILUM_DELIVER_LOG') or state / 'okilum-deliver.log')
         self.own_state = state / 'okilum-deliver'
         self.cache = cache / 'okilum-deliver'
-        self.idle_ms = int(env.get('OKILUM_DELIVER_IDLE_SECONDS', '60')) * 1000
-        self.idle_wait = float(env.get('OKILUM_DELIVER_IDLE_WAIT', '1500'))
-        # Default off. Only for a desktop whose user is known to be away while
-        # other agents drive its GUI (idunn, Oleg 14.11): their synthetic input
-        # keeps Wayland "active", so idleness says nothing about the user there.
-        self.assume_absent = env.get('OKILUM_DELIVER_ASSUME_USER_ABSENT', '').lower() in ('1', 'true', 'yes')
         self.term_wait = float(env.get('OKILUM_DELIVER_TERM_SECONDS', '30'))
         self.start_wait = float(env.get('OKILUM_DELIVER_START_SECONDS', '90'))
         self.lock_wait = float(env.get('OKILUM_DELIVER_LOCK_SECONDS', '60'))
         self.max_failures = int(env.get('OKILUM_DELIVER_MAX_FAILURES', '2'))
         self.log_bytes = int(env.get('OKILUM_DELIVER_LOG_BYTES', str(1 << 20)))
         self.gpgv = env.get('OKILUM_DELIVER_GPGV', 'gpgv')
-        self.wayland = wayland_socket(env)
-
-
-def wayland_socket(env):
-    display = env.get('WAYLAND_DISPLAY', '')
-    if not display:
-        return None
-    if display.startswith('/'):
-        return display
-    runtime = env.get('XDG_RUNTIME_DIR', '')
-    return os.path.join(runtime, display) if runtime else None
 
 
 def now():
@@ -418,24 +395,14 @@ def pin(proc, window):
     return None
 
 
-def quit_app(proc, lock, image, watch, term_wait, monotonic=time.monotonic):
-    """Quit the Okilum windows of `image` only while the user is idle.
+def quit_app(proc, lock, image, term_wait, monotonic=time.monotonic):
+    """Gracefully quit the managed windows after explicit consent.
 
-    Windows are resolved again now (the idle wait can last 25 min) and pinned by
-    pidfd to uid + executable + start time. SIGTERM is the app's Quit
-    (reader_recovery.rs: editors saved, then the launch marker is cleared), and it
-    is sent only if no input arrived up to this moment. There is no SIGKILL: the
-    app exposes no "everything is saved" state while it runs (its launch marker
-    is cleared only by a safe shutdown), so a window that does not quit within
-    the grace keeps running and the next timer run tries again.
-
-    A window that cannot be pinned (it exited or was restarted between the scan
-    and the pidfd) triggers a fresh scan: if any window is running that is not
-    pinned, nothing is signalled and the run is deferred.
-
-    Returns 'TERM' (every window exited), 'closed' (none left to quit),
-    'changed' (a window restarted under us, nothing sent), 'user active'
-    (input before the signal, nothing sent) or 'still running'."""
+    Resolve and pin the windows by pidfd before signalling. If a fresh scan
+    finds a replacement for a window we could not pin, defer the install.
+    SIGTERM flushes edits via the normal Quit path. A timeout leaves the
+    process running.
+    """
     fresh = [w for w in gui_processes(proc, lock) if w['appimage'] == str(image)]
     pinned, identities = [], set()
     try:
@@ -450,12 +417,6 @@ def quit_app(proc, lock, image, watch, term_wait, monotonic=time.monotonic):
                 return 'changed'
         if not pinned:
             return 'closed'
-        try:
-            idle = watch.still_idle()
-        except (OSError, ConnectionError):
-            idle = False                                 # cannot tell: never signal
-        if not idle:
-            return 'user active'
         for fd in pinned:
             with contextlib.suppress(ProcessLookupError):
                 send_signal(fd, signal.SIGTERM)
@@ -469,183 +430,162 @@ def quit_app(proc, lock, image, watch, term_wait, monotonic=time.monotonic):
             close_pidfd(fd)
 
 
-# ------------------------------------------------------- Wayland idleness
+# ------------------------------------------------------------------ prompt
 
-def wl_string(text):
-    data = text.encode() + b'\0'
-    return struct.pack('<I', len(data)) + data + b'\0' * (-len(data) % 4)
+def prompt_spec(build):
+    return {
+        'title': f'Новая версия Okilum: {build}',
+        'lines': [],
+        'hint': '«Поставить»: Okilum сохранит правки, закроется и откроется снова. '
+                '«Отложить»: поставлю сам, когда Okilum будет закрыт.',
+        'buttons': {'later': 'Отложить', 'install': 'Поставить'},
+        'busy': 'Ставлю. Okilum сейчас закроется и откроется снова.',
+        'error': 'Не удалось обновить Okilum. Можно попробовать ещё раз.',
+        'retry': 'Повторить',
+    }
 
 
-def wl_message(obj, opcode, payload=b''):
-    return struct.pack('<II', obj, ((len(payload) + 8) << 16) | opcode) + payload
+def prompt_window():
+    import ctypes
 
+    spec = json.loads(sys.stdin.buffer.readline())
+    ctypes.CDLL('libgtk4-layer-shell.so.0', mode=ctypes.RTLD_GLOBAL)
+    import gi
+    gi.require_version('Gtk', '4.0')
+    gi.require_version('Gtk4LayerShell', '1.0')
+    from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as Layer
 
-class Wayland:
-    """The few wire-protocol requests needed for ext-idle-notify-v1, no libraries."""
+    app = Gtk.Application()
 
-    def __init__(self, path):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(10)
-        self.sock.connect(path)
-        self.buffer = b''
-        self.next_id = 2
+    def activate(app):
+        if not Layer.is_supported():
+            app.quit()
+            return
+        window = Gtk.ApplicationWindow(application=app, title=spec['title'])
+        window.set_decorated(False)
+        Layer.init_for_window(window)
+        Layer.set_layer(window, Layer.Layer.OVERLAY)
+        Layer.set_namespace(window, 'okilum-beta-deliver')
+        Layer.set_keyboard_mode(window, Layer.KeyboardMode.NONE)
+        for edge, margin in ((Layer.Edge.TOP, 96), (Layer.Edge.RIGHT, 28)):
+            Layer.set_anchor(window, edge, True)
+            Layer.set_margin(window, edge, margin)
 
-    def close(self):
-        self.sock.close()
+        css = Gtk.CssProvider()
+        css.load_from_data(b"""
+            .delivery-card { background: #15181f; color: #eef1f6;
+                border: 1px solid #343b49; border-radius: 14px; padding: 18px 20px; }
+            .delivery-title { font-weight: bold; }
+            .delivery-card button { background: #2a303c; color: #eef1f6; }
+            .delivery-card button.install { background: #2f6bf0; color: white; }
+        """)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.add_css_class('delivery-card')
+        window.set_child(card)
 
-    def new_id(self):
-        value = self.next_id
-        self.next_id += 1
-        return value
+        def label(text):
+            widget = Gtk.Label(label=text, xalign=0, wrap=True, max_width_chars=48)
+            card.append(widget)
+            return widget
 
-    def send(self, obj, opcode, payload=b''):
-        self.sock.sendall(wl_message(obj, opcode, payload))
+        label(spec['title']).add_css_class('delivery-title')
+        for line in spec['lines']:
+            label(line)
+        hint = label(spec['hint'])
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        card.append(buttons)
 
-    def _take(self):
-        """One complete message from the buffer, or None."""
-        if len(self.buffer) < 8 or len(self.buffer) < (struct.unpack_from('<I', self.buffer, 4)[0] >> 16):
-            return None
-        obj, header = struct.unpack_from('<II', self.buffer)
-        size, opcode = header >> 16, header & 0xFFFF
-        payload, self.buffer = self.buffer[8:size], self.buffer[size:]
-        if obj == 1 and opcode == 0:
-            message = payload[12:12 + struct.unpack_from('<I', payload, 8)[0] - 1].decode(errors='replace')
-            raise ConnectionError(f'Wayland protocol error: {message}')
-        return obj, opcode, payload
+        primary = None
+        action = 'install'
+        failed = False
 
-    def _read(self, timeout):
-        ready, _, _ = select.select([self.sock], [], [], max(0, timeout))
-        if not ready:
+        def clicked(_button, choice):
+            nonlocal failed
+            failed = False
+            buttons.set_visible(False)
+            if choice != 'later':
+                hint.set_text(spec['busy'])
+            print(choice, flush=True)
+            if choice == 'later':
+                window.close()
+
+        for choice, caption in spec['buttons'].items():
+            button = Gtk.Button(label=caption)
+            button.add_css_class(choice)
+            if choice == 'install':
+                primary = button
+                button.connect('clicked', lambda widget: clicked(widget, action))
+            else:
+                button.connect('clicked', clicked, choice)
+            buttons.append(button)
+
+        def parent_message(fd, _condition):
+            nonlocal failed, action
+            if os.read(fd, 1) != b'E':
+                window.close()
+                return GLib.SOURCE_REMOVE
+            failed, action = True, 'retry'
+            hint.set_text(spec['error'])
+            primary.set_label(spec['retry'])
+            buttons.set_visible(True)
+            return GLib.SOURCE_CONTINUE
+
+        def close_requested(_window):
+            if failed:
+                print('later', flush=True)
             return False
-        chunk = self.sock.recv(65536)
-        if not chunk:
-            raise ConnectionError('Wayland compositor closed the connection')
-        self.buffer += chunk
-        return True
 
-    def event(self, deadline):
-        """(object, opcode, payload), or None at the deadline."""
-        while True:
-            message = self._take()
-            if message is not None:
-                return message
-            left = deadline - time.monotonic()
-            if left <= 0 or not self._read(left):
-                return None
+        window.connect('close-request', close_requested)
+        GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IO_IN | GLib.IO_HUP, parent_message)
+        window.present()
 
-    def pending(self):
-        """Every message the compositor has sent so far, in order, without waiting."""
-        while self._read(0):
-            pass
-        messages = []
-        while (message := self._take()) is not None:
-            messages.append(message)
-        return messages
+    app.connect('activate', activate)
+    return app.run([])
 
 
-def parse_global(payload):
-    name, length = struct.unpack_from('<II', payload)
-    interface = payload[8:8 + length - 1].decode()
-    offset = 8 + length + (-length % 4)
-    return name, interface, struct.unpack_from('<I', payload, offset)[0]
-
-
-class AbsentWatch:
-    """Stands in for IdleWatch when the user is assumed absent: no idle wait."""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        pass
-
-    def wait(self, seconds):
-        return True
-
-    def still_idle(self):
-        return True
-
-
-class IdleWatch:
-    """An ext-idle-notify-v1 notification kept open for the whole quit, so input
-    at any moment counts. `idled`/`resumed` are applied strictly in order; the
-    user is idle only if the last event received so far is `idled`."""
-
-    def __init__(self, path, idle_ms, connect=Wayland):
-        self.wl = connect(path)
-        self.idle = False
+@contextlib.contextmanager
+def open_prompt(build, command=None):
+    if command is None:
+        command = [sys.executable, '-I', str(Path(__file__).resolve()), '--prompt-window']
+    child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
         try:
-            self.notification = self._subscribe(idle_ms)
-        except BaseException:
-            self.wl.close()
-            raise
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.wl.close()
-
-    def _subscribe(self, idle_ms):
-        wl = self.wl
-        registry, callback = wl.new_id(), wl.new_id()
-        wl.send(1, 1, struct.pack('<I', registry))      # wl_display.get_registry
-        wl.send(1, 0, struct.pack('<I', callback))      # wl_display.sync
-        globals_ = {}
-        deadline = time.monotonic() + 10
-        while True:
-            event = wl.event(deadline)
-            if event is None:
-                raise ConnectionError('Wayland registry did not answer')
-            obj, opcode, payload = event
-            if obj == registry and opcode == 0:
-                name, interface, version = parse_global(payload)
-                globals_.setdefault(interface, (name, version))
-            elif obj == callback and opcode == 0:
-                break
-        if 'ext_idle_notifier_v1' not in globals_ or 'wl_seat' not in globals_:
-            raise ConnectionError('the compositor offers no ext_idle_notifier_v1')
-        bound = {}
-        for interface, wanted in (('ext_idle_notifier_v1', 2), ('wl_seat', 1)):
-            name, version = globals_[interface]
-            version = min(version, wanted)
-            bound[interface] = (wl.new_id(), version)
-            wl.send(registry, 0, struct.pack('<I', name) + wl_string(interface)
-                    + struct.pack('<II', version, bound[interface][0]))
-        notifier, version = bound['ext_idle_notifier_v1']
-        notification = wl.new_id()
-        # get_input_idle_notification (v2) ignores idle inhibitors such as video.
-        wl.send(notifier, 2 if version >= 2 else 1,
-                struct.pack('<III', notification, idle_ms, bound['wl_seat'][0]))
-        return notification
-
-    def _apply(self, event):
-        obj, opcode, _ = event
-        if obj == self.notification and opcode in (0, 1):
-            self.idle = opcode == 0                      # 0 idled, 1 resumed
-
-    def still_idle(self):
-        """Apply everything received up to now; True only if still idle."""
-        for event in self.wl.pending():
-            self._apply(event)
-        return self.idle
-
-    def wait(self, seconds):
-        """True once idle with no later `resumed` already received; False at the deadline."""
-        deadline = time.monotonic() + seconds
-        while True:
-            if self.still_idle():
-                return True
-            event = self.wl.event(deadline)
-            if event is None:
-                return False
-            self._apply(event)
+            child.stdin.write((json.dumps(prompt_spec(build)) + '\n').encode('utf-8'))
+            child.stdin.flush()
+        except BrokenPipeError:
+            pass
+        yield child
+    finally:
+        # Only the overlay subprocess is terminated. Okilum has its own quit path.
+        child.terminate()
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        with contextlib.suppress(BrokenPipeError):
+            child.stdin.close()
+        child.stdout.close()
 
 
-def wait_idle(path, idle_ms, wait_seconds, connect=Wayland):
-    """One-shot form of IdleWatch.wait."""
-    with IdleWatch(path, idle_ms, connect) as watch:
-        return watch.wait(wait_seconds)
+def wait_for_prompt(child, running, interval=0.5):
+    """Watch for app exit even if the overlay never sends a response."""
+    reply = b''
+    while running():
+        if not select.select([child.stdout], [], [], interval)[0]:
+            continue
+        chunk = os.read(child.stdout.fileno(), 32)
+        if not chunk:
+            break
+        reply += chunk
+        if b'\n' in reply or len(reply) >= 32:
+            if reply in (b'install\n', b'later\n', b'retry\n'):
+                return reply.strip().decode('ascii')
+            break
+    return 'unavailable' if running() else 'closed'
 
 
 # ------------------------------------------------------------- the install
@@ -1235,62 +1175,106 @@ def deliver(settings, proc='/proc'):
         note_once(settings, f'gave-up-{build}', f'skipped build {build}: {settings.max_failures} failed attempts')
         return 'gave up on this build'
     seen = now()
-    payload = download_payload(settings, release)
     lock = str(settings.app_state / INSTANCE_LOCK)
     windows = gui_processes(proc, lock)
     foreign = [w for w in windows if w['appimage'] != str(settings.image)]
     windows = [w for w in windows if w['appimage'] == str(settings.image)]
     for window in foreign:
         log_line(settings, f'Okilum pid {window["pid"]} runs {window["appimage"] or window["exe"]}, not the managed AppImage: left running')
-    quit_how, idle_wait = 'not running', 'idle wait 0s'
-    if windows:
-        idle_started = time.monotonic()
-        if settings.assume_absent:
-            note_once(settings, 'assume-absent', 'user assumed absent (OKILUM_DELIVER_ASSUME_USER_ABSENT):'
-                      ' Okilum is closed without waiting for idleness; SIGTERM only, never killed')
-            watch = AbsentWatch()
-        elif not settings.wayland:
-            return 'no Wayland session to measure idleness'
-        else:
+    def running():
+        return any(w['appimage'] == str(settings.image) for w in gui_processes(proc, lock))
+
+    def install_closed(quit_how):
+        payload = download_payload(settings, release)
+        return install(settings, release, payload, [], published, seen, quit_how, proc, lock)
+
+    if not windows:
+        return install_closed('not running')
+
+    deferred = settings.own_state / f'deferred-{build}'
+    if deferred.exists():
+        return 'deferred while Okilum is open'
+
+    def defer():
+        atomic_write(deferred, f'{build}\n')
+        log_line(settings, f'deferred build {build} until Okilum closes')
+        return 'deferred by user'
+
+    # Keep the same overlay open through busy, error and retry states.
+    with contextlib.ExitStack() as stack:
+        try:
+            child = stack.enter_context(open_prompt(build))
+            choice = wait_for_prompt(child, running)
+        except OSError as error:
+            log_line(settings, f'build {build} waits: cannot show update prompt ({error})')
+            choice = 'unavailable' if running() else 'closed'
+        if choice == 'closed':
+            stack.close()
+            return install_closed('closed')
+        if choice == 'later':
+            return defer()
+        if choice != 'install':
+            note_once(settings, f'prompt-error-{build}', f'build {build} waits: update prompt unavailable')
+            return 'prompt unavailable'
+
+        while True:
             try:
-                watch = IdleWatch(settings.wayland, settings.idle_ms)
-            except (OSError, ConnectionError) as error:
-                note_once(settings, f'idle-error-{build}', f'build {build} waits: cannot measure idleness ({error})')
-                return 'idleness unknown'
-        with watch:
+                outcome = install_with_consent(settings, release, published, seen, proc, lock)
+            except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
+                log_line(settings, f'build {build} failed: {error}')
+                outcome = 'install failed'
+            else:
+                if outcome not in ('Okilum changed', 'Okilum did not quit', 'Okilum running',
+                                   'rolled back', 'unconfirmed', 'gave up on this build'):
+                    return outcome
             try:
-                idle = watch.wait(settings.idle_wait)
-            except (OSError, ConnectionError) as error:
-                note_once(settings, f'idle-error-{build}', f'build {build} waits: cannot measure idleness ({error})')
-                return 'idleness unknown'
-            if idle:
-                # An in-app update may have landed during the wait.
-                current = installed_build(settings.image, release)
-                if current is not None and current >= build:
-                    return f'up to date ({current})'
-                # So may a shared build.
-                if until := held(settings):
-                    return wait_for_hold(settings, build, until)
-                quit_how = quit_app(proc, lock, settings.image, watch, settings.term_wait)
-        if not idle:
-            note_once(settings, f'busy-{build}', f'build {build} waits: user active for {settings.idle_wait:.0f} s')
-            return 'user active'
-        if quit_how == 'user active':
-            note_once(settings, f'resumed-{build}', f'build {build} waits: input arrived just before quitting; nothing sent')
-            return 'user active'
-        if quit_how == 'changed':
-            note_once(settings, f'changed-{build}', f'build {build} waits: Okilum restarted while it was being quit; nothing sent')
-            return 'Okilum changed'
-        if quit_how == 'still running':
-            note_once(settings, f'noquit-{build}', f'build {build} waits: Okilum did not quit {settings.term_wait:.0f} s'
-                      ' after SIGTERM (a dialog?); left running, never killed')
-            return 'Okilum did not quit'
-        if quit_how == 'closed':
-            windows = []
-        idle_wait = ('no idle wait (user assumed absent)' if settings.assume_absent
-                     else f'idle wait {int(time.monotonic() - idle_started)}s')
+                choice = show_prompt_error(child)
+            except OSError:
+                choice = 'unavailable'
+            if choice == 'later':
+                return defer()
+            if choice != 'retry':
+                return outcome
+
+
+def show_prompt_error(child):
+    """Send only a state transition. Diagnostic text stays in the log."""
+    child.stdin.write(b'E')
+    child.stdin.flush()
+    return wait_for_prompt(child, lambda: True)
+
+
+def install_with_consent(settings, release, published, seen, proc, lock):
+    build = release['build']
+    # An in-app update or a shared build can land while the prompt is open.
+    current = installed_build(settings.image, release)
+    if current is not None and current >= build:
+        return f'up to date ({current})'
+    if until := held(settings):
+        return wait_for_hold(settings, build, until)
+    if failures(settings, build) >= settings.max_failures:
+        return 'gave up on this build'
+
+    payload = download_payload(settings, release)
+    windows = [w for w in gui_processes(proc, lock) if w['appimage'] == str(settings.image)]
+    if not windows:
+        return install(settings, release, payload, [], published, seen, 'closed', proc, lock)
+    quit_how = quit_app(proc, lock, settings.image, settings.term_wait)
+    if quit_how == 'changed':
+        note_once(settings, f'changed-{build}', f'build {build} waits: Okilum restarted while it was being quit; nothing sent')
+        return 'Okilum changed'
+    if quit_how == 'still running':
+        note_once(settings, f'noquit-{build}', f'build {build} waits: Okilum did not quit {settings.term_wait:.0f} s'
+                  ' after SIGTERM (a dialog?); left running, never killed')
+        return 'Okilum did not quit'
+    return install_after_quit(settings, release, payload, windows if quit_how == 'TERM' else [],
+                              published, seen, quit_how, proc, lock)
+
+
+def install_after_quit(settings, release, payload, windows, published, seen, quit_how, proc, lock):
+    build = release['build']
     try:
-        return install(settings, release, payload, windows, published, seen, idle_wait, quit_how, proc, lock)
+        return install(settings, release, payload, windows, published, seen, quit_how, proc, lock)
     except BaseException:
         # Okilum was quit for this install: never leave the user without it.
         if windows and not gui_processes(proc, lock):
@@ -1299,11 +1283,11 @@ def deliver(settings, proc='/proc'):
         raise
 
 
-def install(settings, release, payload, windows, published, seen, idle_wait, quit_how, proc='/proc', lock=None):
+def install(settings, release, payload, windows, published, seen, quit_how, proc='/proc', lock=None):
     build = release['build']
     lock = lock or str(settings.app_state / INSTANCE_LOCK)
     summary = (f'build {build} source {release["source"][:9]} · beta published {clock(published)}'
-               f' · seen {clock(seen)} · {idle_wait} · quit {quit_how}')
+               f' · seen {clock(seen)} · quit {quit_how}')
     restored, newer, until = False, None, None
     with install_locks(settings.image, settings.lock_wait) as release_install:
         # Under both locks: an in-app update made while this run waited is never
@@ -1314,7 +1298,7 @@ def install(settings, release, payload, windows, published, seen, idle_wait, qui
             newer = current
         elif running:
             # Opened (or restarted) after the quit: installing now would leave it on
-            # the old build with nobody to reopen it. The next idle quit takes it.
+            # the old build with nobody to reopen it. The next run can offer it again.
             pass
         elif until := held(settings):
             pass
@@ -1391,10 +1375,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
     parser.add_argument('--check', action='store_true', help='print feed and installed build, change nothing')
     parser.add_argument('--assume-user-absent', action='store_true',
-                        help='close Okilum without waiting for idleness (same as OKILUM_DELIVER_ASSUME_USER_ABSENT=1)')
+                        help='deprecated and ignored')
+    parser.add_argument('--prompt-window', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.prompt_window:
+        return prompt_window()
     settings = Settings()
-    settings.assume_absent = settings.assume_absent or args.assume_user_absent
     if args.check:
         with tempfile.TemporaryDirectory(prefix='okilum-deliver.') as scratch:
             release, published = descriptor(settings, scratch)
