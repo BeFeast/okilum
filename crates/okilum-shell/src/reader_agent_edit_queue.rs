@@ -67,7 +67,7 @@ pub(super) fn watch_editor(
             return;
         }
         let pending = &this.agent_queue_prompt.pending;
-        if this.pane.agent_edit_queue.items.is_empty() && pending.items.is_empty() {
+        if this.pane.agent_edit_queue.items().is_empty() && pending.items.is_empty() {
             return;
         }
         let Some(editing) = this.pane.editing.as_ref() else {
@@ -153,7 +153,7 @@ impl Reader {
             ("BETA", "Ripen for bread"),
             ("GAMMA", "Pit for pie"),
         ];
-        let index = self.pane.agent_edit_queue.items.len();
+        let index = self.pane.agent_edit_queue.items().len();
         let (word, instruction) = WORDS.get(index)?;
         let range = locate_quote_range(&self.pane.note_source, word)?;
         Some((range, word.to_string(), (*instruction).to_string()))
@@ -165,16 +165,14 @@ impl Reader {
         }
         if let Some((range, quote, instruction)) = self.verify_demo_queue_next() {
             let path = self.selected_file().to_owned();
-            match self
-                .pane
-                .agent_edit_queue
-                .push_anchor(&path, range, quote, instruction)
-            {
-                Ok(_) => {
-                    self.pane.agent_edit_queue_open = true;
-                    self.pane
-                        .agent_edit_queue
-                        .snapshot_text(&path, &self.pane.note_source);
+            match self.pane.agent_edit_queue.push(
+                &path,
+                &self.pane.note_source,
+                range,
+                quote,
+                instruction,
+            ) {
+                Ok(()) => {
                     reader_toast::transient("Queued for agent", window, cx);
                     cx.notify();
                 }
@@ -262,13 +260,14 @@ impl Reader {
             cx.notify();
             return;
         }
-        // Only the pending note's own text moves the selection.
         let (path, source) = (self.selected_file().to_owned(), self.queue_source(cx));
         let pending = &mut self.agent_queue_prompt.pending;
-        pending.note_text_changed(&path, &source);
-        match self.pane.agent_edit_queue.adopt(pending, &instruction) {
+        match self
+            .pane
+            .agent_edit_queue
+            .adopt(pending, &path, &source, &instruction)
+        {
             Ok(()) => {
-                self.pane.agent_edit_queue_open = true;
                 self.cancel_queue_prompt(window, cx);
                 reader_toast::transient("Queued for agent", window, cx);
             }
@@ -291,16 +290,11 @@ impl Reader {
 
     pub(super) fn remove_agent_queue_item(&mut self, id: String, cx: &mut Context<Self>) {
         self.pane.agent_edit_queue.remove(&id);
-        if self.pane.agent_edit_queue.items.is_empty() {
-            self.pane.agent_edit_queue.clear();
-            self.pane.agent_edit_queue_open = false;
-        }
         cx.notify();
     }
 
     pub(super) fn clear_agent_queue(&mut self, cx: &mut Context<Self>) {
         self.pane.agent_edit_queue.clear();
-        self.pane.agent_edit_queue_open = false;
         cx.notify();
     }
 
@@ -316,7 +310,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pane.agent_edit_queue.items.is_empty() || self.pane.agent_edit_queue.sending {
+        if !self.pane.agent_edit_queue.can_send() {
             return;
         }
         let path = self.selected_file().to_owned();
@@ -367,7 +361,6 @@ impl Reader {
             }) {
                 Ok(_) => {
                     self.pane.agent_edit_queue.clear();
-                    self.pane.agent_edit_queue_open = false;
                     self.refresh_agent_proposals(cx);
                     reader_toast::transient("Agent batch delivered (mock)", window, cx);
                 }
@@ -377,7 +370,7 @@ impl Reader {
         }
 
         let pane = self.pane.id();
-        self.pane.agent_edit_queue.sending = true;
+        self.pane.agent_edit_queue.begin_send();
         let vault = self.vault_root.clone();
         let sent = okilum_shell_project::reader_agent_batch::send(
             vault,
@@ -390,11 +383,9 @@ impl Reader {
             let result = sent.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Some(surface) = this.surface_mut(pane) {
-                    surface.agent_edit_queue.sending = false;
-                    if result.is_ok() {
-                        surface.agent_edit_queue.delivered(&packet);
-                        surface.agent_edit_queue_open &= !surface.agent_edit_queue.items.is_empty();
-                    }
+                    surface
+                        .agent_edit_queue
+                        .finish_send(result.is_ok().then_some(&packet));
                 }
                 match result {
                     Ok(_) => {
@@ -545,11 +536,11 @@ impl Reader {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.pane.agent_edit_queue_open || self.pane.agent_edit_queue.items.is_empty() {
+        let items = self.pane.agent_edit_queue.items();
+        if items.is_empty() {
             return None;
         }
         let p = brand::palette(cx);
-        let items = self.pane.agent_edit_queue.items.clone();
         Some(
             v_flex()
                 .flex_none()
@@ -579,7 +570,7 @@ impl Reader {
                                         .small()
                                         .outline()
                                         .label("Send batch")
-                                        .disabled(self.pane.agent_edit_queue.sending)
+                                        .disabled(!self.pane.agent_edit_queue.can_send())
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.send_agent_edit_batch(window, cx);
                                         })),

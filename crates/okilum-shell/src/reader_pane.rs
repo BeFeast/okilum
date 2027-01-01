@@ -126,9 +126,7 @@ pub(super) struct Surface {
     /// What this pane draws of its editor while another pane has the focus.
     pub typed: okilum_shell_text::typed_preview::TypedPreview,
     #[cfg(any(unix, windows))]
-    pub agent_edit_queue: okilum_core::agent_edit_queue::DocumentQueue,
-    #[cfg(any(unix, windows))]
-    pub agent_edit_queue_open: bool,
+    pub agent_edit_queue: okilum_shell_kit::reader_agent_edit_queue::AgentEditQueue,
     pub recovery_offer: bool,
     pub recovery_checked: bool,
     pub recovery_error: bool,
@@ -227,8 +225,6 @@ impl Surface {
             typed: Default::default(),
             #[cfg(any(unix, windows))]
             agent_edit_queue: Default::default(),
-            #[cfg(any(unix, windows))]
-            agent_edit_queue_open: false,
             recovery_offer: false,
             recovery_checked: false,
             recovery_error: false,
