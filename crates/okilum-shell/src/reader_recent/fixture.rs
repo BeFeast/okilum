@@ -1,17 +1,7 @@
-//! Exercise the private MRU state machine without exposing its session internals.
+//! Exercise the interaction between the gallery and the MRU gesture without exposing its session internals.
 use super::*;
 
 pub const HOLD_DELAY: Duration = super::HOLD_DELAY;
-
-fn document(path: &str) -> RecentDocument {
-    RecentDocument {
-        root: "/vault".into(),
-        path: path.into(),
-        title: Vault::title_of(path),
-        draft_name: None,
-        single_file: false,
-    }
-}
 
 #[derive(Default)]
 pub struct Switcher(super::Switcher);
@@ -23,30 +13,8 @@ impl Switcher {
             ..Default::default()
         })
     }
-    pub fn remember(&mut self, path: &str) {
-        self.0.state.remember(document(path));
-    }
-    pub fn begin_history(&mut self, current: &str) {
-        self.0.begin(
-            self.0
-                .state
-                .candidates_for(Path::new("/vault"), false, false, None, |_| true),
-            Some((Path::new("/vault"), current)),
-            1,
-        );
-    }
-    pub fn begin(&mut self, paths: &[&str], current: &str) {
-        self.0.begin(
-            paths.iter().map(|p| document(p)).collect(),
-            Some((Path::new("/vault"), current)),
-            1,
-        );
-    }
     pub fn step(&mut self, delta: isize) {
         self.0.step(delta);
-    }
-    pub fn selected(&self) -> &str {
-        &self.0.state.candidates()[self.0.state.selected()].path
     }
     pub fn take(&mut self) -> Option<String> {
         self.0.take().map(|doc| doc.path)

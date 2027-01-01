@@ -78,6 +78,7 @@ pub mod reader_project_navigation;
 pub mod reader_project_sections_ui;
 pub mod reader_projects_help;
 pub mod reader_reading_controls;
+pub mod reader_recent;
 pub mod reader_recent_clear;
 pub mod reader_recent_order;
 pub mod reader_recent_selection;
