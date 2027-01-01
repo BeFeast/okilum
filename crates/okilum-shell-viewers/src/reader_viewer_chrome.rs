@@ -4,7 +4,20 @@ use crate::prelude::*;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use std::rc::Rc;
 
-pub mod overflow;
+pub mod overflow {
+    pub use okilum_shell_kit::reader_viewer_chrome::overflow::*;
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn layout(
+        available: f32,
+        fixed: f32,
+        title_minimum: f32,
+        items: &[LayoutItem],
+    ) -> Vec<Disposition> {
+        layout_with_widths(available, fixed, title_minimum, items).0
+    }
+}
+pub use okilum_shell_kit::reader_viewer_chrome::{FindKey, HeaderLayout};
 pub use overflow::{layout_with_widths, Disposition, LayoutItem, Order as OverflowOrder};
 
 pub type Invoke = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -131,13 +144,6 @@ impl From<&ViewerAction> for ActionKey {
             live: action.live.as_ref().map(|slot| slot.view.entity_id()),
         }
     }
-}
-
-#[derive(PartialEq)]
-pub struct FindKey {
-    pub input: EntityId,
-    pub scope: SharedString,
-    pub large_file: bool,
 }
 
 /// Paint `element` into the slot bounds measured during the previous layout,
@@ -337,40 +343,6 @@ pub struct ViewerChrome {
     pub state: Option<ViewerAction>,
     pub badges: Vec<ViewerAction>,
     pub compact_menu_id: Option<&'static str>,
-}
-
-pub struct HeaderLayout {
-    pub items: Vec<LayoutItem>,
-    pub states: Vec<Disposition>,
-    pub widths: Vec<f32>,
-    pub labels: bool,
-    pub editable: bool,
-    pub editing: bool,
-    pub width_applies: bool,
-    pub collapse_parents: bool,
-    pub view_menu: bool,
-}
-
-impl HeaderLayout {
-    pub fn shows(&self, id: &str) -> bool {
-        self.items
-            .iter()
-            .zip(&self.states)
-            .any(|(item, state)| item.id == id && *state != Disposition::Menu)
-    }
-    pub fn width(&self, id: &str) -> f32 {
-        self.items
-            .iter()
-            .zip(&self.widths)
-            .find(|(item, _)| item.id == id)
-            .map_or(0., |(_, width)| *width)
-    }
-    pub fn collapsed(&self, id: &str) -> bool {
-        self.items
-            .iter()
-            .zip(&self.states)
-            .any(|(item, state)| item.id == id && *state == Disposition::Collapsed)
-    }
 }
 
 pub fn views_slot(chrome: &ViewerChrome, plan: &HeaderLayout, cx: &App) -> AnyElement {

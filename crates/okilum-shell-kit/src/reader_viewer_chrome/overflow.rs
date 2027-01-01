@@ -88,8 +88,8 @@ impl LayoutItem {
 /// `fixed` includes padding, navigation and separators. Each shown control has
 /// a 4 px gap; menu items take no row space. Steps are stable at equal priority.
 /// Impossible widths preserve mandatory items rather than silently dropping one.
-#[cfg(any(test, feature = "test-support"))]
-pub fn layout(
+#[cfg(test)]
+fn layout(
     available: f32,
     fixed: f32,
     title_minimum: f32,

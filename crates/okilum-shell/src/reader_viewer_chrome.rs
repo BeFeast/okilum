@@ -1,6 +1,7 @@
 //! Reader glue and header slot cache for viewer chrome (#3238).
 use super::*;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use okilum_shell_kit::reader_viewer_chrome::{name_minimum, HeaderLayoutInput};
 pub(crate) use okilum_shell_viewers::reader_viewer_chrome::*;
 /// Entry points for the file viewer integration harnesses (#3976, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
@@ -45,39 +46,18 @@ pub(crate) fn rendered_actions(reader: EntityId) -> Vec<RenderedAction> {
     RENDERED_ACTIONS.with(|states| states.borrow().get(&reader).cloned().unwrap_or_default())
 }
 
-/// Only presentation state invalidates the cached slot builders. A Reader
-/// notification may describe editor bookkeeping that has no header consequence.
-#[derive(PartialEq)]
-struct HeaderKey {
-    file: (PathBuf, String, String),
-    editing: Option<EntityId>,
-    viewers: Vec<EntityId>,
-    drawing_revision: Option<u64>,
-    overflow_order: OverflowOrder,
-    geometry: (f32, reader_layout::Panels, reader_layout::Widths),
-    navigation: (usize, usize, bool),
-    labels: bool,
-    full_width: bool,
-    editable: bool,
-    renaming: Option<(EntityId, Option<String>)>,
-    actions: Vec<ActionKey>,
-    views: Vec<bool>,
-    compact_views: bool,
-    find: Option<FindKey>,
-    action_text: Option<SharedString>,
-    action_text_after: Option<&'static str>,
-    deleted: bool,
-}
-impl HeaderKey {
-    fn new(reader: &Reader, _window: &Window, cx: &App) -> Self {
-        let chrome = reader.viewer_header_chrome(cx);
-        Self {
+type HeaderKey = okilum_shell_kit::reader_viewer_chrome::HeaderKey<ActionKey>;
+
+impl Reader {
+    fn viewer_header_key(&self, cx: &App) -> HeaderKey {
+        let chrome = self.viewer_header_chrome(cx);
+        HeaderKey {
             file: (
-                reader.vault_root.clone(),
-                reader.selected_file().to_owned(),
-                reader.selected_title(),
+                self.vault_root.clone(),
+                self.selected_file().to_owned(),
+                self.selected_title(),
             ),
-            viewers: reader
+            viewers: self
                 .pane
                 .file_preview
                 .as_ref()
@@ -101,31 +81,31 @@ impl HeaderKey {
                 })
                 .unwrap_or_default(),
             overflow_order: chrome.overflow_order,
-            drawing_revision: reader
+            drawing_revision: self
                 .pane
                 .file_preview
                 .as_ref()
                 .and_then(|preview| preview.drawing.as_ref())
                 .map(|drawing| drawing.read(cx).revision()),
-            editing: reader
+            editing: self
                 .pane
                 .editing
                 .as_ref()
                 .map(|editing| editing.input().entity_id()),
             geometry: (
-                reader.body_bounds.size.width.as_f32(),
-                reader.panels.clone(),
-                reader.panel_widths.clone(),
+                self.body_bounds.size.width.as_f32(),
+                self.panels.clone(),
+                self.panel_widths.clone(),
             ),
             navigation: (
-                reader.pane.navigation.history.index(),
-                reader.pane.navigation.history.paths().len(),
-                reader.tree.can_reveal(reader.selected_file()),
+                self.pane.navigation.history.index(),
+                self.pane.navigation.history.paths().len(),
+                self.tree.can_reveal(self.selected_file()),
             ),
             labels: reader_ui_state::toolbar_labels(cx),
             full_width: reader_ui_state::full_note_width(cx),
-            editable: reader.code_file_editable(cx),
-            renaming: reader
+            editable: self.code_file_editable(cx),
+            renaming: self
                 .renaming
                 .as_ref()
                 .filter(|rename| rename.in_header)
@@ -147,7 +127,7 @@ impl HeaderKey {
             }),
             action_text: chrome.action_text.clone(),
             action_text_after: chrome.action_text_after,
-            deleted: reader
+            deleted: self
                 .deleted_current()
                 .is_some_and(|deleted| deleted.disk == reader_deleted_note::Disk::Missing),
         }
@@ -310,7 +290,7 @@ impl Reader {
     #[inline(never)]
     pub(crate) fn render_file_header_viewport(
         &self,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chrome = self.viewer_header_chrome(cx);
@@ -347,7 +327,7 @@ impl Reader {
             None
         };
         let reader = cx.entity();
-        let key = HeaderKey::new(self, window, cx);
+        let key = self.viewer_header_key(cx);
         let mut cached = self.viewer_header.borrow_mut();
         if cached
             .as_ref()
@@ -572,149 +552,45 @@ impl Reader {
         window: &Window,
         cx: &App,
     ) -> HeaderLayout {
-        let editing = self.pane.editing.is_some();
-        let editable = self.file_is_source() && self.code_file_editable(cx);
-        let width_applies = self
-            .pane
-            .file_preview
-            .as_ref()
-            .is_some_and(|p| p.log.is_none() && (p.code.is_some() || p.text.is_some()));
-        let labels = reader_ui_state::toolbar_labels(cx) && width >= 1400.;
-        let order = chrome.overflow_order;
-        let mut items = vec![LayoutItem::optional("reveal", 28., 28., order.reveal)];
-        let view_menu = chrome.compact_views && width < 900.;
-        if view_menu && chrome.views.len() > 1 {
-            items.push(LayoutItem::pinned("views", 68., 68.));
-        } else {
-            items.extend(reader_segmented::layout(&chrome.views, window));
+        let file = self.selected_file();
+        let parent_width = file.rsplit_once('/').map_or(0., |(dir, _)| {
+            dir.split('/')
+                .map(|part| toolbar_text_width(part, FontWeight::NORMAL, window) + 24.)
+                .sum()
+        });
+        HeaderLayoutInput {
+            width,
+            title_width: toolbar_text_width(&self.selected_title(), FontWeight::MEDIUM, window),
+            nested: file.contains('/'),
+            parent_width,
+            toolbar_labels: reader_ui_state::toolbar_labels(cx),
+            editing: self.pane.editing.is_some(),
+            editable: self.file_is_source() && self.code_file_editable(cx),
+            width_applies: self
+                .pane
+                .file_preview
+                .as_ref()
+                .is_some_and(|p| p.log.is_none() && (p.code.is_some() || p.text.is_some())),
+            order: chrome.overflow_order,
+            compact_views: chrome.compact_views,
+            view_count: chrome.views.len(),
+            action_text: chrome.action_text.is_some(),
+            find_large_file: chrome.find.as_ref().map(|find| find.large_file),
+            copy_in_menu: chrome.copy_in_menu,
+            open_in_widths: open_in::toolbar_widths(cx, window),
+            has_state: chrome.state.is_some(),
+            badge_count: chrome.badges.len(),
         }
-        items.extend(
-            chrome
-                .actions
-                .iter()
-                .map(|action| action.layout_item(labels, window)),
-        );
-        if chrome.action_text.is_some() {
-            items.push(LayoutItem::optional(
-                "viewer-action-text",
-                44.,
-                44.,
-                order.viewer_text,
-            ));
-        }
-        if let Some(find) = &chrome.find {
-            let mut item =
-                LayoutItem::pinned("find", 200., if find.large_file { 128. } else { 28. });
-            item.steps = vec![overflow::OverflowStep {
-                priority: order.find_narrow,
-                width: 128.,
-                disposition: Disposition::Collapsed,
-            }];
-            if !find.large_file {
-                item.steps.push(overflow::OverflowStep {
-                    priority: order.find_icon,
-                    width: 28.,
-                    disposition: Disposition::Collapsed,
-                });
-            }
-            items.push(item);
-        }
-        if !chrome.copy_in_menu {
-            items.push(LayoutItem::optional(
-                "copy",
-                if labels { 90. } else { 40. },
-                40.,
-                order.copy,
-            ));
-        }
-        if editable {
-            items.push(LayoutItem::pinned(
-                "edit",
-                if labels { 74. } else { 28. },
-                28.,
-            ));
-        }
-        if editing {
-            items.push(LayoutItem::pinned("save", 44., 44.));
-        }
-        // «Open in <Editor>» (#1400) yields before «Open with», which still
-        // lists the editors in its «Open in ▸».
-        if let Some((wide, narrow)) = open_in::toolbar_widths(cx, window) {
-            items.push(LayoutItem::optional(
-                "open-in",
-                if labels { wide } else { narrow },
-                narrow,
-                order.open_with,
-            ));
-        }
-        items.push(LayoutItem::optional(
-            "open-with",
-            if labels { 120. } else { 40. },
-            40.,
-            order.open_with,
-        ));
-        if width_applies {
-            items.push(LayoutItem::optional("width", 28., 28., order.width));
-        }
-        items.push(LayoutItem::optional("maximize", 28., 28., order.maximize));
-        items.push(LayoutItem::pinned("more", 28., 28.));
-        // Padding + navigation + group separators. The title owns the remaining
-        // space, with 120 px protected before any optional control is admitted.
-        let title_minimum =
-            136. + if self.selected_file().contains('/') {
-                32.
-            } else {
-                0.
-            } + if chrome.state.is_some() { 32. } else { 0. }
-                + 32. * chrome.badges.len() as f32;
-        // Optional controls yield before the name truncates. Once they have
-        // yielded, the flex name slot may shrink down to its protected minimum.
-        let title_budget = title_minimum
-            + (toolbar_text_width(&self.selected_title(), FontWeight::MEDIUM, window) - 120.)
-                .max(0.);
-        let (states, widths) = layout_with_widths(width, 128., title_budget, &items);
-        let parent_width = self
-            .selected_file()
-            .rsplit_once('/')
-            .map_or(0., |(dir, _)| {
-                dir.split('/')
-                    .map(|part| toolbar_text_width(part, FontWeight::NORMAL, window) + 24.)
-                    .sum::<f32>()
-            });
-        let compact_parent = if parent_width > 0. { 32. } else { 0. };
-        let controls: f32 = states
-            .iter()
-            .zip(&widths)
-            .map(|(state, width)| {
-                if *state == Disposition::Menu {
-                    0.
-                } else {
-                    width + 4.
-                }
-            })
-            .sum();
-        let title_width = toolbar_text_width(&self.selected_title(), FontWeight::MEDIUM, window);
-        let spare = width
-            - 128.
-            - controls
-            - title_width
-            - 16.
-            - compact_parent
-            - if chrome.state.is_some() { 32. } else { 0. }
-            - 32. * chrome.badges.len() as f32;
-        let collapse_parents = parent_width > compact_parent + spare.max(0.);
-
-        HeaderLayout {
-            items,
-            states,
-            widths,
-            labels,
-            editable,
-            editing,
-            width_applies,
-            collapse_parents,
-            view_menu,
-        }
+        .layout(
+            || reader_segmented::layout(&chrome.views, window),
+            |labels| {
+                chrome
+                    .actions
+                    .iter()
+                    .map(|action| action.layout_item(labels, window))
+                    .collect()
+            },
+        )
     }
 
     fn file_save_controls(&self, cx: &mut Context<Self>) -> Entity<SaveControls> {
@@ -805,14 +681,14 @@ fn name_slot(
     plan: &HeaderLayout,
     cx: &mut Context<Reader>,
 ) -> AnyElement {
-    let nested = reader.selected_file().contains('/');
     h_flex()
         .debug_selector(|| "viewer-name-slot".into())
         .flex_1()
-        .min_w(px(136.
-            + if nested { 32. } else { 0. }
-            + if chrome.state.is_some() { 32. } else { 0. }
-            + 32. * chrome.badges.len() as f32))
+        .min_w(px(name_minimum(
+            reader.selected_file().contains('/'),
+            chrome.state.is_some(),
+            chrome.badges.len(),
+        )))
         .overflow_hidden()
         .child(reader.render_breadcrumbs_with_state(
             plan.collapse_parents,
