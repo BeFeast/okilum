@@ -19,6 +19,7 @@ pub use okilum_shell_kit::reader_actions::{
     QuickLookFile, RevealFile, ToggleBacklinks, COPY_AS_JIRA_KEY, COPY_WITH_FORMATTING_KEY,
     OPEN_VAULT_DASHBOARD_KEY, PASTE_FROM_JIRA_KEY, REVEAL_FILE_KEY_WINDOWS,
 };
+pub use okilum_shell_kit::reader_shortcuts::Entry;
 pub use okilum_shell_platform::platform::labels::Os;
 pub use okilum_shell_platform::{note_paste, reader_welcome};
 pub use okilum_shell_project::project_terminal;
@@ -95,25 +96,9 @@ pub fn set_test_session_directory(dir: PathBuf, cx: &mut App) {
     cx.set_global(reader_history::TestSessionDirectory(dir));
 }
 
-/// One shortcut sheet catalog entry.
-pub struct Entry {
-    pub action: &'static str,
-    pub label: &'static str,
-    pub group: Group,
-    pub default_binding: bool,
-}
-
 /// The shortcut sheet catalog, in sheet order.
 pub fn catalog() -> Vec<Entry> {
     super::catalog()
-        .into_iter()
-        .map(|entry| Entry {
-            action: entry.action,
-            label: entry.label,
-            group: entry.group,
-            default_binding: entry.default_binding,
-        })
-        .collect()
 }
 
 /// Sheet rows for `keymap` on `os`.

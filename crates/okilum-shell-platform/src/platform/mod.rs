@@ -9,7 +9,7 @@ pub mod wayland_note_clipboard;
 #[cfg(any(windows, test, feature = "test-support"))]
 pub mod windows_note_clipboard;
 
-pub mod labels;
+pub use okilum_shell_kit::platform_labels as labels;
 pub mod rich_clipboard;
 
 // Tests of `okilum-text-platform`, here because CI runs this crate's tests and
