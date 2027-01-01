@@ -1,0 +1,31 @@
+# A Tasks result opens its source note in Read and highlights the task text.
+note: |
+  # Task dashboard
+
+  ```tasks
+  not done
+  ```
+generate:
+  - path: Work.md
+    kind: text
+    text: |
+      # Work journal
+
+      Unmarked text.
+
+      - [ ] File receipts
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [292, 70, 782, 620]
+ready_text: File receipts
+steps:
+  - id: open-task-source
+    click_word: {word: receipts}
+    wait: 0.6
+    text: [Work journal, File receipts]
+    word_pixels:
+      - {word: receipts, expression: &highlight 'abs(r-0.98)<0.025 && abs(g-0.84)<0.025 && abs(b-0.38)<0.04 ? 1 : 0', min: 250}
+      - {word: Unmarked, expression: *highlight, max: 5}

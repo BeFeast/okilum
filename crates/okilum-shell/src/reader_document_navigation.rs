@@ -750,7 +750,9 @@ impl Reader {
         if !self.pane.owns(ticket) {
             return true;
         }
-        if landing != self.pane.navigation.landing_generation {
+        if landing != self.pane.navigation.landing_generation
+            || self.pane.navigation.pending_landing.is_none()
+        {
             return true;
         }
         if !self.pane.holds_navigation(ticket) || content != self.pane.content.entity_id() {
@@ -816,8 +818,8 @@ impl Reader {
                     self.pane.query_navigation.landed(place, &visible, cx);
                 }
                 self.pane.navigation.pending_landing = None;
-                self.pane.navigation.landing_generation =
-                    self.pane.navigation.landing_generation.wrapping_add(1);
+                // Task text highlighting shares this request and runs after
+                // the position is applied. Keep its generation valid.
                 let flash = self.pane.navigation.flash_pending.take();
                 if query.is_some() {
                     cx.notify();

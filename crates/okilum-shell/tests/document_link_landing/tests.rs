@@ -3864,6 +3864,45 @@ fn user_scroll_cancels_pending_heading_landing(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn pending_task_landing_highlights_text_after_preparation(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("Work.md"), "# Work\n\n- [ ] File receipts\n").unwrap();
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("Work.md".into()),
+            index_dir: Some(dir.path().join("index")),
+            session_directory: Some(dir.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.run_until_parked();
+    reader.update(visual, |v| {
+        v.hold_content_pending();
+        v.scroll_to_block(1);
+        v.land_task_text("File receipts");
+    });
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.run_until_parked();
+    assert!(reader.read_with(visual, |v| v.has_pending_landing()));
+    let content = reader.read_with(visual, |v| v.content());
+    assert_eq!(content.read_with(visual, |s, _| s.search_status().1), 0);
+
+    reader.update(visual, |v| v.finish_held_content());
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.run_until_parked();
+    assert!(!reader.read_with(visual, |v| v.has_pending_landing()));
+    assert_eq!(content.read_with(visual, |s, _| s.search_status().1), 1);
+}
+
+#[gpui::test]
 fn loading_indicator_skips_quick_notes_and_appears_after_250ms_for_slow_notes(
     cx: &mut gpui::TestAppContext,
 ) {

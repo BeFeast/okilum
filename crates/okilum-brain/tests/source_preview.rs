@@ -650,7 +650,19 @@ fn invalid_adjacent_image_never_redirects_and_ambiguous_images_explain_scope() {
     .unwrap();
     let preview = source_preview(&runner, "notes/current.md", None).unwrap();
     assert!(preview["assets"].as_array().unwrap().is_empty());
-    assert_eq!(candidate(&preview, "blocked.png")["status"], "unresolved");
+    // A Markdown link can reveal the adjacent directory, while the image
+    // embed cannot load it or fall back to the root image of the same name.
+    let blocked = candidate(&preview, "blocked.png");
+    assert_eq!(blocked["status"], "folder");
+    assert_eq!(blocked["url"], "okilum://folder/notes/blocked.png");
+    assert_eq!(
+        preview["markdown"]
+            .as_str()
+            .unwrap()
+            .matches("okilum-asset://unavailable")
+            .count(),
+        2
+    );
     assert_eq!(candidate(&preview, "shared.png")["status"], "unsupported");
     assert!(candidate(&preview, "shared.png")["reason"]
         .as_str()

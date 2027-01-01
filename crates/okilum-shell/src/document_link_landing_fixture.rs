@@ -533,6 +533,9 @@ impl ReaderMut<'_, '_> {
     pub fn scroll_to_block(&mut self, block: usize) {
         self.reader.scroll_to_block(block, self.cx);
     }
+    pub fn land_task_text(&mut self, text: &str) {
+        self.reader.land_task_text(text.into(), self.cx);
+    }
     /// Hold the current `TextViewState` as still preparing and arm the 250 ms
     /// loading indicator timer, as a slow note parse does (#4582).
     pub fn hold_content_pending(&mut self) {
