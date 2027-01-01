@@ -10,7 +10,7 @@ pub use okilum_shell_kit::reader_recent_vaults::{Status, Unavailable, LIMIT};
 pub use okilum_shell_kit::reader_sidebar::{LeftMode, State as SidebarState};
 pub use okilum_shell_viewers::reader_open_intent::OpenIntent;
 pub use okilum_shell_viewers::reader_startup_data::{
-    history, recorded_slots, restorable_windows, restore_order, Listing,
+    history, read_listing, recorded_slots, restorable_windows, restore_order,
 };
 
 pub const DIAGNOSTICS_LOG_FILE: &str = crate::reader_diagnostics::LOG_FILE;

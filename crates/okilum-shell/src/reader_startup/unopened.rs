@@ -4,19 +4,7 @@
 use super::*;
 use crate::reader_open_windows as list;
 
-#[derive(Default)]
-struct Unopened {
-    windows: Vec<AnyWindowHandle>,
-    /// Folders the next window has to name.
-    untold: Vec<PathBuf>,
-    /// Windows that loaded again, by Retry or for another request.
-    again: Vec<AnyWindowHandle>,
-    /// The one pending close request of a window, by number. Retry or a note
-    /// that has opened ends it, and a late answer to it changes nothing.
-    closing: Vec<(AnyWindowHandle, usize)>,
-    requests: usize,
-}
-impl Global for Unopened {}
+use okilum_shell_kit::reader_startup::Unopened;
 
 /// Holds back the folder check of a close, as a dead disk does.
 #[cfg(any(test, feature = "reader-test-support"))]
@@ -26,9 +14,7 @@ impl Global for CloseCheckHold {}
 
 /// The user's close request that this window still waits with.
 fn asked(window: AnyWindowHandle, cx: &App) -> Option<usize> {
-    let closing = &cx.try_global::<Unopened>()?.closing;
-    let found = closing.iter().find(|(other, _)| *other == window);
-    found.map(|(_, id)| *id)
+    cx.try_global::<Unopened>()?.asked(window)
 }
 
 /// A macOS reopen starts over; nothing asked before it counts.
@@ -45,11 +31,7 @@ pub(super) fn ended_empty(window: AnyWindowHandle, cx: &App) -> bool {
 }
 
 pub(crate) fn loads_again(window: AnyWindowHandle, cx: &mut App) {
-    let state = cx.default_global::<Unopened>();
-    state.closing.retain(|(other, _)| *other != window);
-    if !state.again.contains(&window) {
-        state.again.push(window);
-    }
+    cx.default_global::<Unopened>().loads_again(window);
 }
 
 /// The window shows its folder: one that was to close stays, for the user may
@@ -64,36 +46,26 @@ pub(crate) fn has_opened(window: AnyWindowHandle, cx: &mut App) {
 /// since, or is loading one.
 pub(super) fn moved_on(window: AnyWindowHandle, cx: &App) -> bool {
     cx.try_global::<Unopened>()
-        .is_some_and(|state| state.again.contains(&window))
-        && asked(window, cx).is_none()
+        .is_some_and(|state| state.reloading(window))
         && reader_in(window, cx).is_some()
         && !ended_empty(window, cx)
 }
 
 pub(super) fn add(window: AnyWindowHandle, cx: &mut App) {
-    let windows = &mut cx.default_global::<Unopened>().windows;
-    if !windows.contains(&window) {
-        windows.push(window);
-    }
+    cx.default_global::<Unopened>().add(window);
 }
 
 pub(super) fn tell(roots: Vec<PathBuf>, cx: &mut App) {
-    let untold = &mut cx.default_global::<Unopened>().untold;
-    for root in roots {
-        if !untold.contains(&root) {
-            untold.push(root);
-        }
-    }
+    cx.default_global::<Unopened>().tell(roots);
 }
 
 pub(super) fn untold(cx: &App) -> &[PathBuf] {
-    cx.try_global::<Unopened>()
-        .map_or(&[], |state| &state.untold)
+    cx.try_global::<Unopened>().map_or(&[], Unopened::untold)
 }
 
 pub(crate) fn contains(window: AnyWindowHandle, cx: &App) -> bool {
     cx.try_global::<Unopened>()
-        .is_some_and(|state| state.windows.contains(&window))
+        .is_some_and(|state| state.contains(window))
         && !moved_on(window, cx)
 }
 
@@ -106,7 +78,7 @@ pub(crate) fn nothing_else(cx: &App) -> bool {
 /// ends the app everywhere but on macOS. A reopen starts again.
 pub(super) fn all_closed(cx: &App) -> bool {
     let state = cx.try_global::<Unopened>();
-    cx.windows().is_empty() && state.is_some_and(|state| !state.closing.is_empty())
+    cx.windows().is_empty() && state.is_some_and(Unopened::has_close_requests)
 }
 
 /// Another window may be up now: close these and let it name their folders.
@@ -121,9 +93,8 @@ fn replace_now(cx: &mut App) {
     let Some(window) = windows.into_iter().find(|window| !contains(*window, cx)) else {
         return;
     };
-    let state = cx.default_global::<Unopened>();
-    let mut untold = std::mem::take(&mut state.untold);
-    for unopened in std::mem::take(&mut state.windows) {
+    let (windows, mut untold) = cx.default_global::<Unopened>().take_for_replacement();
+    for unopened in windows {
         let Some(reader) = reader_in(unopened, cx) else {
             continue;
         };
@@ -295,10 +266,7 @@ impl crate::Reader {
         }
         let mut others = cx.windows().into_iter().filter(|other| *other != window);
         let alone = others.all(|other| contains(other, cx));
-        let state = cx.default_global::<Unopened>();
-        state.requests += 1;
-        let request = (window, state.requests);
-        state.closing.push(request);
+        let request = cx.default_global::<Unopened>().request_close(window);
         let base = Opts {
             session_directory: self.session_directory.clone(),
             #[cfg(any(test, feature = "reader-test-support"))]

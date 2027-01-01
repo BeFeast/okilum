@@ -66,13 +66,7 @@ actions!(
 #[action(namespace = reader_entry, no_json, no_register)]
 pub struct OpenRecent(pub usize);
 
-/// One row of the recents list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Row {
-    /// An unsaved untitled draft: its file.
-    Draft(PathBuf),
-    Vault(PathBuf),
-}
+pub use okilum_shell_kit::reader_startup::Row;
 
 /// One action of the launcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

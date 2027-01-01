@@ -85,6 +85,7 @@ pub mod reader_settings_vaults;
 pub mod reader_sidebar;
 pub mod reader_sidebar_header_ui;
 pub mod reader_sidebar_shell_ui;
+pub mod reader_startup;
 pub mod reader_startup_saved_target;
 pub mod reader_stignore_ui;
 pub mod reader_sync_help;

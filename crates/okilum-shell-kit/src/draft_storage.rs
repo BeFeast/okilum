@@ -36,3 +36,12 @@ impl<'a> Storage<'a> {
         matches(self.session) || self.canonical_session.as_deref().is_some_and(matches)
     }
 }
+
+/// One unsaved draft, as Recent lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub file: PathBuf,
+    pub label: String,
+    pub default_label: String,
+    pub modified: u64,
+}
