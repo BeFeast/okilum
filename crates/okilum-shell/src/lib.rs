@@ -167,7 +167,6 @@ mod reader_workbench;
 use okilum_shell_platform::t3_sign_in_cli;
 mod vault_name;
 mod version_info;
-pub(crate) use okilum_shell_kit::reader_agent_search;
 use reader_link_navigation::handle_link;
 mod reader_agents_offer;
 mod reader_document_decorations;
