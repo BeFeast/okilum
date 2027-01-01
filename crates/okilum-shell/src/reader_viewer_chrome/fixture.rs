@@ -215,7 +215,7 @@ impl FileReader {
     /// The header's presentation key, built as the header cache builds it.
     pub fn header_key(&self, visual: &mut VisualTestContext) -> HeaderKeyProbe {
         let entity = self.entity.clone();
-        visual.update(|window, cx| HeaderKeyProbe(HeaderKey::new(entity.read(cx), window, cx)))
+        visual.update(|_, cx| HeaderKeyProbe(entity.read(cx).viewer_header_key(cx)))
     }
 
     /// Calls `notified(i)` whenever side panel `i` notifies, while the

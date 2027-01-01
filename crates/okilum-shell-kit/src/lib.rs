@@ -96,6 +96,7 @@ pub mod reader_tree_breadcrumbs;
 pub mod reader_tree_header_toolbar_ui;
 pub mod reader_ui_state;
 pub mod reader_vault_color_settings;
+pub mod reader_viewer_chrome;
 pub mod reader_welcome;
 pub mod reader_window_chrome;
 pub mod reading_density;
