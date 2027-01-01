@@ -144,7 +144,7 @@ fn latency_fence_fixture_forces_raw_tail_after_local_remap_refuses() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[gpui::test]
 fn latency_diagnostics_require_opt_in_and_trace(cx: &mut TestAppContext) {
     let fixture = tempfile::tempdir().unwrap();
@@ -219,6 +219,33 @@ fn latency_diagnostics_require_opt_in_and_trace(cx: &mut TestAppContext) {
                         && event["details"]["outcome"] == "painted"
                 })
                 .unwrap();
+            // The probes read these fields by name on every platform.
+            let fields: std::collections::BTreeSet<&str> = measured["details"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                fields,
+                std::collections::BTreeSet::from([
+                    "current_document",
+                    "current_generation",
+                    "document",
+                    "frame_start_ns",
+                    "generation",
+                    "key_boundary",
+                    "key_received_ns",
+                    "limited",
+                    "live",
+                    "monotonic_ns",
+                    "mutation_ns",
+                    "outcome",
+                    "presentation_epoch",
+                    "presented_ns",
+                    "purpose",
+                ])
+            );
             let key_ns = measured["details"]["key_received_ns"].as_u64().unwrap();
             let mutation_ns = measured["details"]["mutation_ns"].as_u64().unwrap();
             assert!(
@@ -253,7 +280,7 @@ fn latency_diagnostics_require_opt_in_and_trace(cx: &mut TestAppContext) {
 /// Preview has classified the note. Classification finishes on a
 /// background task and only updates the host, so the trace must not
 /// depend on the source input being notified again afterwards.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[gpui::test]
 fn latency_live_frame_follows_background_classification(cx: &mut TestAppContext) {
     let fixture = tempfile::tempdir().unwrap();
