@@ -1,6 +1,10 @@
 //! Read-only archive UI labels, successor note lookup, and path-map helpers (VD2).
+use crate::{reader_history::resolve_known_vault_roots, vault_name};
 use gpui::Global;
-use okilum_core::vault_descriptor::PathMap;
+use okilum_core::vault::{canonical_root, note_path};
+use okilum_core::vault_descriptor::{
+    find_enclosing_marked_vault, ArchiveState, PathMap, Successor,
+};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,16 +51,106 @@ pub struct PathMapFallback {
     pub vault_name: String,
 }
 
+impl QuickViewerVault {
+    pub fn discover(
+        target: &Path,
+        open_roots: Vec<PathBuf>,
+        session_directory: Option<&Path>,
+    ) -> Option<Self> {
+        let known_roots = resolve_known_vault_roots(open_roots, session_directory);
+        let root = find_enclosing_marked_vault(target, &known_roots)?;
+        let name = vault_name::read(&root).unwrap_or_else(|| vault_name::folder_name(&root));
+        Some(Self { root, name })
+    }
+
+    pub fn verify_open(&self, file_path: &Path) -> Result<(PathBuf, Option<String>), String> {
+        let root = canonical_root(&self.root)
+            .map_err(|_| "The vault folder is no longer accessible.".to_owned())?;
+        if !root.is_dir() {
+            return Err("The vault folder is no longer accessible.".to_owned());
+        }
+        let file = canonical_root(file_path)
+            .map_err(|_| "The displayed file is no longer accessible.".to_owned())?;
+        let relative = file
+            .strip_prefix(&root)
+            .map_err(|_| "The displayed file is outside that vault.".to_owned())?;
+        let note = (!relative.as_os_str().is_empty()).then(|| note_path(relative));
+        Ok((root, note))
+    }
+}
+
+impl PathMapFallback {
+    pub fn verify_open(self) -> Result<(PathBuf, String), String> {
+        verify_successor_identity(&self.successor_root, &self.expected_vault_id)?;
+        let note = verify_target_file(&self.successor_root, &self.note)?;
+        Ok((self.successor_root, note))
+    }
+}
+
 /// Successor vaults explicitly located by the user via "Locate vault …" in this session.
 #[derive(Default)]
 pub struct LocatedSuccessors(pub BTreeMap<String, PathBuf>);
 impl Global for LocatedSuccessors {}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SuccessorMatch {
     Found(PathBuf),
+    #[default]
     NotFound,
     Ambiguous(Vec<PathBuf>),
+}
+
+impl SuccessorMatch {
+    pub fn root(&self) -> Option<&Path> {
+        match self {
+            Self::Found(root) => Some(root),
+            _ => None,
+        }
+    }
+}
+
+/// Read the archive descriptor and resolve its successor off the UI thread.
+pub fn load_archive_refresh(
+    root: &Path,
+    open_roots: Vec<PathBuf>,
+    session_directory: Option<&Path>,
+    located: &BTreeMap<String, PathBuf>,
+) -> (ArchiveState, bool, SuccessorMatch) {
+    let (state, explicit_active) = ArchiveState::load_refresh(root);
+    let successor_match = if let Some(successor) = state.successor() {
+        let known_roots = resolve_known_vault_roots(open_roots.clone(), session_directory);
+        resolve_successor_root(
+            root,
+            &successor.vault_id,
+            &open_roots,
+            &known_roots,
+            located.get(&successor.vault_id).map(PathBuf::as_path),
+        )
+    } else {
+        SuccessorMatch::NotFound
+    };
+    (state, explicit_active, successor_match)
+}
+
+pub fn verify_located_successor(chosen: &Path, successor: &Successor) -> Result<PathBuf, String> {
+    let canonical = canonical_root(chosen)
+        .map_err(|_| "The selected folder could not be opened.".to_owned())?;
+    if !canonical.is_dir() {
+        return Err("Please select a vault folder.".to_owned());
+    }
+    let name = &successor.name;
+    match okilum_core::vault_link_identity::read(&canonical) {
+        Ok(Some(id)) if id == successor.vault_id => Ok(canonical),
+        Ok(Some(_)) => Err(format!(
+            "That folder does not match vault \"{name}\" (different vault identity).",
+        )),
+        Ok(None) => Err(format!(
+            "That folder has no link identity matching vault \"{name}\".",
+        )),
+        Err(error) => Err(format!(
+            "Cannot read link identity in that folder: {error:#}"
+        )),
+    }
 }
 
 /// Resolve a successor vault strictly by its canonical `vault_id` UUID.
@@ -352,6 +446,56 @@ pub fn lookup_in_jsonl(
     LookupOutcome::Unresolved
 }
 
+pub enum ArchiveLookup {
+    Open(String),
+    Notice(ArchiveLookupNotice),
+}
+
+/// Prepare a note to open or a notice with the path map when it is available.
+pub fn lookup_archive_note(
+    successor_root: &Path,
+    expected_vault_id: &str,
+    path_map: &PathMap,
+    source_path: &str,
+    vault_name: &str,
+) -> ArchiveLookup {
+    let message =
+        match lookup_successor_note(successor_root, expected_vault_id, path_map, source_path) {
+            LookupOutcome::Resolved { target } => return ArchiveLookup::Open(target),
+            LookupOutcome::Retired {
+                reason: Some(reason),
+            } => {
+                format!("This note was retired in vault \"{vault_name}\": {reason}")
+            }
+            LookupOutcome::Retired { reason: None } => {
+                format!("This note was retired in vault \"{vault_name}\".")
+            }
+            LookupOutcome::Ambiguous { candidates } => {
+                let detail = if candidates.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", candidates.join(", "))
+                };
+                format!("Multiple destinations match in vault \"{vault_name}\"{detail}.")
+            }
+            LookupOutcome::Unresolved => {
+                format!("No mapped note was found in vault \"{vault_name}\".")
+            }
+            LookupOutcome::Error(error) => error,
+        };
+    let path_map_available = verify_successor_identity(successor_root, expected_vault_id).is_ok()
+        && checked_path(successor_root, &path_map.note).is_ok_and(|path| path.is_file());
+    ArchiveLookup::Notice(ArchiveLookupNotice {
+        message,
+        path_map: path_map_available.then(|| PathMapFallback {
+            successor_root: successor_root.to_owned(),
+            expected_vault_id: expected_vault_id.to_owned(),
+            note: path_map.note.clone(),
+            vault_name: vault_name.to_owned(),
+        }),
+    })
+}
+
 pub struct ArchiveAction {
     pub id: &'static str,
     pub label: String,
@@ -410,7 +554,7 @@ pub fn render_archive_lookup_banner(
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
-    use okilum_core::vault_descriptor::{find_enclosing_marked_vault, has_vault_marker};
+    use okilum_core::vault_descriptor::has_vault_marker;
 
     const ARCHIVE_ID: &str = "cc480ea3-0b98-4783-960f-3a64fa4c274c";
     const GROVE_ID: &str = "550e8400-e29b-41d4-a716-446655440000";

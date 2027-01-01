@@ -8,18 +8,13 @@ use std::path::PathBuf;
 
 impl Reader {
     pub(super) fn refresh_archive_state(&mut self, reset: bool, cx: &mut Context<Self>) {
-        if self.single_file {
+        if self.single_file || reset {
             self.archive_state = ArchiveState::Active;
-            self.archive_successor_root = None;
-            self.archive_successor_ambiguous.clear();
+            self.archive_successor = SuccessorMatch::NotFound;
             self.archive_lookup_notice = None;
-            return;
         }
-        if reset {
-            self.archive_state = ArchiveState::Active;
-            self.archive_successor_root = None;
-            self.archive_successor_ambiguous.clear();
-            self.archive_lookup_notice = None;
+        if self.single_file {
+            return;
         }
         let root = self.vault_root.clone();
         let self_id = Some(cx.entity_id());
@@ -34,29 +29,12 @@ impl Reader {
             let (next_state, explicit_active, resolved) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (state, explicit_active) = ArchiveState::load_refresh(&probe_root);
-                    let resolved = state.successor().map(|successor| {
-                        let known_roots = reader_history::resolve_known_vault_roots(
-                            open_roots.clone(),
-                            session_directory.as_deref(),
-                        );
-                        let located_root = located.get(&successor.vault_id).map(PathBuf::as_path);
-                        let matched = resolve_successor_root(
-                            &probe_root,
-                            &successor.vault_id,
-                            &open_roots,
-                            &known_roots,
-                            located_root,
-                        );
-                        let display_name = match &matched {
-                            SuccessorMatch::Found(path) => {
-                                vault_name::read(path).unwrap_or_else(|| successor.name.clone())
-                            }
-                            _ => successor.name.clone(),
-                        };
-                        (matched, display_name)
-                    });
-                    (state, explicit_active, resolved)
+                    load_archive_refresh(
+                        &probe_root,
+                        open_roots,
+                        session_directory.as_deref(),
+                        &located,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -66,19 +44,9 @@ impl Reader {
                 let merged = this
                     .archive_state
                     .merge_refresh(next_state, explicit_active);
-                let changed = this.archive_state != merged;
-                this.archive_state = merged;
-                let (next_root, next_ambiguous) = match resolved {
-                    Some((SuccessorMatch::Found(path), _)) => (Some(path), Vec::new()),
-                    Some((SuccessorMatch::Ambiguous(paths), _)) => (None, paths),
-                    _ => (None, Vec::new()),
-                };
-                if changed
-                    || this.archive_successor_root != next_root
-                    || this.archive_successor_ambiguous != next_ambiguous
-                {
-                    this.archive_successor_root = next_root;
-                    this.archive_successor_ambiguous = next_ambiguous;
+                if this.archive_state != merged || this.archive_successor != resolved {
+                    this.archive_state = merged;
+                    this.archive_successor = resolved;
                     cx.notify();
                 }
             });
@@ -104,17 +72,11 @@ impl Reader {
             let discovered = cx
                 .background_executor()
                 .spawn(async move {
-                    let known_roots = reader_history::resolve_known_vault_roots(
+                    QuickViewerVault::discover(
+                        &target_path,
                         open_roots,
                         session_directory.as_deref(),
-                    );
-                    let root = okilum_core::vault_descriptor::find_enclosing_marked_vault(
-                        &target_path,
-                        &known_roots,
-                    )?;
-                    let name =
-                        vault_name::read(&root).unwrap_or_else(|| vault_name::folder_name(&root));
-                    Some(QuickViewerVault { root, name })
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -145,7 +107,7 @@ impl Reader {
         }
         let successor = self.archive_state.successor()?;
         self.archive_state.path_map()?;
-        if let Some(root) = &self.archive_successor_root {
+        if let Some(root) = self.archive_successor.root() {
             let name = vault_name::stored(root, cx).unwrap_or_else(|| successor.name.clone());
             Some(ArchiveAction {
                 id: "archive-open-in-vault",
@@ -176,7 +138,7 @@ impl Reader {
         if source_path.is_empty() {
             return;
         }
-        if !self.archive_successor_ambiguous.is_empty() {
+        if matches!(self.archive_successor, SuccessorMatch::Ambiguous(_)) {
             self.archive_lookup_notice = Some(ArchiveLookupNotice {
                 message: format!(
                     "Multiple local folders match vault \"{}\". Close or remove duplicate copies to choose one.",
@@ -187,8 +149,14 @@ impl Reader {
             cx.notify();
             return;
         }
-        if let Some(root) = self.archive_successor_root.clone() {
-            self.run_archive_successor_lookup(root, successor, path_map, source_path, cx);
+        if let Some(root) = self.archive_successor.root() {
+            self.run_archive_successor_lookup(
+                root.to_path_buf(),
+                successor,
+                path_map,
+                source_path,
+                cx,
+            );
             return;
         }
         // Not yet known locally: prompt user to locate the successor vault folder.
@@ -207,28 +175,11 @@ impl Reader {
             let Some(chosen) = picked else {
                 return;
             };
-            let expected_id = successor.vault_id.clone();
-            let expected_name = successor.name.clone();
             let verified = cx
                 .background_executor()
-                .spawn(async move {
-                    let canonical = okilum_core::vault::canonical_root(&chosen)
-                        .map_err(|_| "The selected folder could not be opened.".to_owned())?;
-                    if !canonical.is_dir() {
-                        return Err("Please select a vault folder.".to_owned());
-                    }
-                    match okilum_core::vault_link_identity::read(&canonical) {
-                        Ok(Some(id)) if id == expected_id => Ok(canonical),
-                        Ok(Some(_)) => Err(format!(
-                            "That folder does not match vault \"{expected_name}\" (different vault identity).",
-                        )),
-                        Ok(None) => Err(format!(
-                            "That folder has no link identity matching vault \"{expected_name}\".",
-                        )),
-                        Err(error) => Err(format!(
-                            "Cannot read link identity in that folder: {error:#}"
-                        )),
-                    }
+                .spawn({
+                    let successor = successor.clone();
+                    async move { verify_located_successor(&chosen, &successor) }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match verified {
@@ -236,8 +187,7 @@ impl Reader {
                     cx.default_global::<LocatedSuccessors>()
                         .0
                         .insert(successor.vault_id.clone(), root.clone());
-                    this.archive_successor_root = Some(root.clone());
-                    this.archive_successor_ambiguous.clear();
+                    this.archive_successor = SuccessorMatch::Found(root.clone());
                     this.archive_lookup_notice = None;
                     cx.notify();
                     this.run_archive_successor_lookup(root, successor, path_map, source_path, cx);
@@ -267,24 +217,20 @@ impl Reader {
         let session_dir = self.session_directory.clone();
         let archive_root = self.vault_root.clone();
         cx.spawn(async move |this, cx| {
-            let (outcome, path_map_available) = cx
+            let lookup = cx
                 .background_executor()
                 .spawn({
                     let successor_root = successor_root.clone();
-                    let expected_id = successor.vault_id.clone();
-                    let path_map = path_map.clone();
-                    let source_path = source_path.clone();
+                    let expected_id = successor.vault_id;
+                    let lookup_source = source_path.clone();
                     async move {
-                        let outcome = lookup_successor_note(
+                        lookup_archive_note(
                             &successor_root,
                             &expected_id,
                             &path_map,
-                            &source_path,
-                        );
-                        let map_ok = verify_successor_identity(&successor_root, &expected_id).is_ok()
-                            && reader_files::checked_path(&successor_root, &path_map.note)
-                                .is_ok_and(|path| path.is_file());
-                        (outcome, map_ok)
+                            &lookup_source,
+                            &vault_name_shown,
+                        )
                     }
                 })
                 .await;
@@ -292,14 +238,8 @@ impl Reader {
                 if this.vault_root != archive_root || this.selected_file() != source_path {
                     return;
                 }
-                let fallback = path_map_available.then(|| PathMapFallback {
-                    successor_root: successor_root.clone(),
-                    expected_vault_id: successor.vault_id.clone(),
-                    note: path_map.note.clone(),
-                    vault_name: vault_name_shown.clone(),
-                });
-                match outcome {
-                    LookupOutcome::Resolved { target } => {
+                match lookup {
+                    ArchiveLookup::Open(target) => {
                         this.archive_lookup_notice = None;
                         cx.notify();
                         cx.defer(move |cx| {
@@ -311,49 +251,8 @@ impl Reader {
                             );
                         });
                     }
-                    LookupOutcome::Retired { reason } => {
-                        let message = match reason {
-                            Some(reason) => format!(
-                                "This note was retired in vault \"{vault_name_shown}\": {reason}"
-                            ),
-                            None => {
-                                format!("This note was retired in vault \"{vault_name_shown}\".")
-                            }
-                        };
-                        this.archive_lookup_notice = Some(ArchiveLookupNotice {
-                            message,
-                            path_map: fallback,
-                        });
-                        cx.notify();
-                    }
-                    LookupOutcome::Ambiguous { candidates } => {
-                        let detail = if candidates.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", candidates.join(", "))
-                        };
-                        this.archive_lookup_notice = Some(ArchiveLookupNotice {
-                            message: format!(
-                                "Multiple destinations match in vault \"{vault_name_shown}\"{detail}."
-                            ),
-                            path_map: fallback,
-                        });
-                        cx.notify();
-                    }
-                    LookupOutcome::Unresolved => {
-                        this.archive_lookup_notice = Some(ArchiveLookupNotice {
-                            message: format!(
-                                "No mapped note was found in vault \"{vault_name_shown}\"."
-                            ),
-                            path_map: fallback,
-                        });
-                        cx.notify();
-                    }
-                    LookupOutcome::Error(error) => {
-                        this.archive_lookup_notice = Some(ArchiveLookupNotice {
-                            message: error,
-                            path_map: fallback,
-                        });
+                    ArchiveLookup::Notice(notice) => {
+                        this.archive_lookup_notice = Some(notice);
                         cx.notify();
                     }
                 }
@@ -371,16 +270,7 @@ impl Reader {
         cx.spawn(async move |this, cx| {
             let checked = cx
                 .background_executor()
-                .spawn({
-                    let root = fallback.successor_root.clone();
-                    let id = fallback.expected_vault_id.clone();
-                    let note = fallback.note.clone();
-                    async move {
-                        verify_successor_identity(&root, &id)?;
-                        verify_target_file(&root, &note)?;
-                        Ok::<_, String>((root, note))
-                    }
-                })
+                .spawn(async move { fallback.verify_open() })
                 .await;
             let _ = this.update(cx, |this, cx| match checked {
                 Ok((root, note)) => {
@@ -427,21 +317,7 @@ impl Reader {
         cx.spawn(async move |this, cx| {
             let verified = cx
                 .background_executor()
-                .spawn(async move {
-                    let canonical_root = okilum_core::vault::canonical_root(&target.root)
-                        .map_err(|_| "The vault folder is no longer accessible.".to_owned())?;
-                    if !canonical_root.is_dir() {
-                        return Err("The vault folder is no longer accessible.".to_owned());
-                    }
-                    let canonical_file = okilum_core::vault::canonical_root(&file_path)
-                        .map_err(|_| "The displayed file is no longer accessible.".to_owned())?;
-                    let relative = canonical_file
-                        .strip_prefix(&canonical_root)
-                        .map_err(|_| "The displayed file is outside that vault.".to_owned())?;
-                    let note = (!relative.as_os_str().is_empty())
-                        .then(|| okilum_core::vault::note_path(relative));
-                    Ok::<_, String>((canonical_root, note))
-                })
+                .spawn(async move { target.verify_open(&file_path) })
                 .await;
             let _ = this.update(cx, |this, cx| match verified {
                 Ok((root, note)) => {

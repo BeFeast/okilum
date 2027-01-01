@@ -2029,8 +2029,7 @@ impl Reader {
             self.shared_session = None;
             self.shared_version = 0;
             self.archive_state = Default::default();
-            self.archive_successor_root = None;
-            self.archive_successor_ambiguous.clear();
+            self.archive_successor = Default::default();
             self.archive_lookup_notice = None;
         } else {
             self.quick_viewer_vault = None;

@@ -564,8 +564,7 @@ struct Reader {
     /// mutations, or conversion to a vault.
     read_only: bool,
     archive_state: okilum_core::vault_descriptor::ArchiveState,
-    archive_successor_root: Option<PathBuf>,
-    archive_successor_ambiguous: Vec<PathBuf>,
+    archive_successor: reader_archive_vault::SuccessorMatch,
     archive_lookup_notice: Option<reader_archive_vault::ArchiveLookupNotice>,
     quick_viewer_vault: Option<reader_archive_vault::QuickViewerVault>,
     tree_preview: reader_tree_preview::Session,
