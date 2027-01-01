@@ -15,24 +15,29 @@ pub(super) fn render_file(
     cx: &mut Context<Reader>,
 ) -> AnyElement {
     file_outline::bind(&outline, reader, cx);
-    let service = service_file(reader) && reader.pane.backlinks.is_empty();
     let har = reader
         .pane
         .file_preview
         .as_ref()
         .and_then(|preview| preview.har.clone());
-    let has_contents = har.is_none() && outline.read(cx).has_entries();
-    let stale_tooltip = (har.is_none() && (has_contents || service))
+    let vis = kit::file_right_panel_visibility(
+        service_file(reader),
+        reader.pane.backlinks.is_empty(),
+        har.is_some(),
+        outline.read(cx).has_entries(),
+    );
+    let stale_tooltip = vis
+        .show_stale_tooltip
         .then(|| outline.read(cx).last_valid_tooltip())
         .flatten();
     let har_overview = har
         .as_ref()
         .and_then(|har| reader_har::overview::render(har, cx));
-    let contents = has_contents.then(|| outline.into_any_element());
-    let backlinks = (!service).then(|| reader.render_backlinks(cx));
+    let contents = vis.has_contents.then(|| outline.into_any_element());
+    let backlinks = vis.show_backlinks.then(|| reader.render_backlinks(cx));
     okilum_shell_viewers::reader_right_panel_file::render_file_panel(
         okilum_shell_viewers::reader_right_panel_file::FileRightPanelProps {
-            service,
+            service: vis.service,
             has_har: har.is_some(),
             har_overview,
             contents,
@@ -48,14 +53,18 @@ pub(super) fn render_file(
 /// viewer shows: data and service files.
 pub(super) fn service_file(reader: &Reader) -> bool {
     reader.pane.file_preview.as_ref().is_some_and(|preview| {
-        preview.code.is_some()
-            || preview.har.is_some()
-            || preview.log.is_some()
-            || preview.text.is_some()
+        kit::FilePreviewKinds {
+            code: preview.code.is_some(),
+            har: preview.har.is_some(),
+            log: preview.log.is_some(),
+            text: preview.text.is_some(),
+        }
+        .is_service_file()
     })
 }
 
 use okilum_core::document_links::HeadingEntry;
+use okilum_shell_kit::reader_right_panel as kit;
 #[allow(unused_imports)]
 pub(super) use okilum_shell_kit::reader_right_panel::{
     contents_empty, link_counts, linked_from_empty, linked_from_title, NO_NOTE,
@@ -70,30 +79,20 @@ impl Reader {
     /// the inventory was reconciled) keeps the scroll position and only measures the cards
     /// again; opening another note (`new_note`) or a changed set starts from the top.
     pub(super) fn set_backlinks(&mut self, backlinks: Vec<Backlink>, new_note: bool) {
-        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
-        for (ix, b) in backlinks.iter().enumerate() {
-            match groups.last_mut() {
-                Some(group) if backlinks[group.start].path == b.path => group.end = ix + 1,
-                _ => groups.push(ix..ix + 1),
-            }
-        }
-        let same_cards = !new_note
-            && groups.len() == self.pane.backlink_groups.len()
-            && groups
-                .iter()
-                .zip(&self.pane.backlink_groups)
-                .all(|(new, old)| {
-                    new.len() == old.len()
-                        && backlinks[new.start].path == self.pane.backlinks[old.start].path
-                });
+        let groups = kit::group_backlinks(&backlinks);
+        let same_cards = kit::same_backlink_cards(
+            &self.pane.backlinks,
+            &self.pane.backlink_groups,
+            &backlinks,
+            &groups,
+            new_note,
+        );
         self.pane.backlinks = backlinks;
         if same_cards {
             self.backlinks_list.remeasure();
         } else {
-            // About one source note with a place or two: a first estimate for the scroll extent;
-            // the real height replaces it once a card has been in view.
             self.backlinks_list
-                .reset_with_uniform_height(groups.len(), px(58.));
+                .reset_with_uniform_height(groups.len(), px(kit::BACKLINK_CARD_ESTIMATE_HEIGHT));
         }
         self.pane.backlink_groups = groups;
     }
@@ -102,60 +101,21 @@ impl Reader {
     /// title, then file name) and, as secondary text, its folder path. Index
     /// notes (`@index`, `index`, `README`) take their folder's name.
     pub(super) fn backlink_title(&self, path: &str) -> (String, Option<String>) {
-        let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
-        let stem = file
-            .rsplit_once('.')
-            .filter(|(_, extension)| extension.eq_ignore_ascii_case("md"))
-            .map_or(file, |(stem, _)| stem);
-        let location = (!folder.is_empty()).then(|| folder.replace('/', " / "));
-        let is_index = matches!(stem.to_lowercase().as_str(), "@index" | "index" | "readme");
-        if is_index && !folder.is_empty() {
-            let name = folder.rsplit('/').next().unwrap_or(folder).to_owned();
-            return (name, location);
-        }
-        let title = self
-            .backlink_titles
-            .get(path)
-            .cloned()
-            .unwrap_or_else(|| stem.to_owned());
-        (title, location)
+        kit::backlink_title(path, self.backlink_titles.get(path).map(String::as_str))
     }
 
     /// Provisional labels use filenames. Ready supplies titles from sources
     /// already read by reconcile, never another round of cloud hydration.
     pub(super) fn sync_backlink_titles(&mut self) {
-        let missing: Vec<String> = self
-            .pane
-            .backlinks
-            .iter()
-            .map(|b| b.path.clone())
-            .filter(|p| !self.backlink_titles.contains_key(p))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        // Placeholders keep this from re-spawning while the read runs.
-        let titles = Arc::make_mut(&mut self.backlink_titles);
-        for path in &missing {
-            let stem = path
-                .rsplit('/')
-                .next()
-                .unwrap_or(path)
-                .trim_end_matches(".md")
-                .to_owned();
-            titles.insert(path.clone(), stem);
-        }
+        kit::sync_backlink_title_placeholders(&self.pane.backlinks, &mut self.backlink_titles);
     }
 
     /// «Linked from» with counts only when something links here (#646).
     fn linked_from_title(&self) -> String {
         // Files count their real backlinks too (a note can link or embed a
         // CSV, JSON, HAR or text file, #2885).
-        let (notes, places) =
-            reader_right_panel::link_counts(self.pane.backlinks.iter().map(|b| b.path.as_str()));
-        reader_right_panel::linked_from_title(
+        let (notes, places) = kit::link_counts(self.pane.backlinks.iter().map(|b| b.path.as_str()));
+        kit::linked_from_title(
             self.vault.inventory_scanned,
             notes,
             places,
@@ -180,14 +140,7 @@ impl Reader {
     }
 
     fn has_properties_in(surface: &reader_pane::Surface) -> bool {
-        // A previewed file has no frontmatter; `properties` still holds the last note's.
-        if surface.file_preview.is_some() {
-            return false;
-        }
-        match &surface.properties {
-            Ok(props) => !props.is_empty(),
-            Err(_) => true,
-        }
+        kit::has_properties(surface.file_preview.is_some(), &surface.properties)
     }
 
     /// Right panel closed (or compact): one summary line above the document
@@ -217,24 +170,19 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         use okilum_core::vault::Resolution;
-        let (path, heading) = match target.split_once('#') {
-            Some((path, heading)) => (path, Some(heading.to_owned())),
-            None => (target, None),
-        };
+        let (path, heading) = kit::split_property_link_target(target);
         match self.vault.resolve_from(path, &self.pane.current_rel) {
-            Resolution::Resolved { path } => {
-                self.open_note_at(&path, None, heading.as_deref(), window, cx)
-            }
+            Resolution::Resolved { path } => self.open_note_at(&path, None, heading, window, cx),
             Resolution::Ambiguous { candidates } => {
-                self.set_link_click_notice(format!("«{path}» names several notes:"));
+                self.set_link_click_notice(kit::ambiguous_property_link_notice(path));
                 self.pane.link_choices = candidates
                     .into_iter()
-                    .map(|c| (c, heading.clone()))
+                    .map(|c| (c, heading.map(str::to_owned)))
                     .collect();
                 cx.notify();
             }
             Resolution::Unresolved => {
-                self.set_link_click_notice(format!("No note named «{path}»."));
+                self.set_link_click_notice(kit::unresolved_property_link_notice(path));
                 cx.notify();
             }
         }
@@ -254,11 +202,7 @@ impl Reader {
             .list_state()
             .logical_scroll_top()
             .item_ix;
-        let after = self
-            .pane
-            .outline
-            .partition_point(|heading| heading.target.block <= top);
-        after.checked_sub(1)
+        kit::current_outline_section(&self.pane.outline, top)
     }
 }
 
@@ -296,11 +240,13 @@ impl RightPanelHost for Reader {
         entry: reader_title_nav::Entry,
     ) -> AnyElement {
         let body = self.body_bounds;
-        let widths = self
-            .workspace_panels()
-            .widths(&self.panel_widths, f32::from(body.size.width));
+        let width = kit::right_panel_width(
+            &self.workspace_panels(),
+            &self.panel_widths,
+            f32::from(body.size.width),
+        );
         reader_recent::list_hover(element, &self.vault_root, entry)
-            .beside_panel(body.right() - px(widths.backlinks), &self.backlink_hover)
+            .beside_panel(body.right() - px(width), &self.backlink_hover)
             .escape_dismissible(&self.preview_escape)
             .into_any_element()
     }
@@ -345,8 +291,10 @@ impl RightPanelHost for Reader {
     }
 
     fn active_timeline_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        (self.visible_right_dock_panel() == reader_layout::DockPanelId::NoteHistory
-            && self.active_timeline().is_some())
+        kit::timeline_panel_visible(
+            self.visible_right_dock_panel(),
+            self.active_timeline().is_some(),
+        )
         .then(|| self.render_timeline(cx))
     }
 
@@ -376,10 +324,7 @@ impl RightPanelHost for Reader {
     }
 
     fn properties_strip_visible(&self) -> bool {
-        let available = f32::from(self.body_bounds.size.width);
-        !self
-            .panels
-            .visible(reader_layout::Panel::Backlinks, available)
+        kit::properties_strip_visible(&self.panels, f32::from(self.body_bounds.size.width))
     }
 
     fn properties_open(&self) -> bool {
