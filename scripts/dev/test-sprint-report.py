@@ -222,6 +222,56 @@ class SprintTests(unittest.TestCase):
             self.assertEqual(list(outside.iterdir()), [])
             self.assertEqual(requests, [])
 
+    def run_preflight(self, home, url, branch='fix/test'):
+        commands = home / 'bin'
+        commands.mkdir()
+        uname = commands / 'uname'
+        uname.write_text('#!/bin/bash\nif [[ $1 == -s ]]; then echo Darwin; else echo arm64; fi\n')
+        uname.chmod(0o755)
+        for name in ('codesign', 'log'):
+            tool = commands / name
+            tool.write_text('#!/bin/bash\nexit 0\n')
+            tool.chmod(0o755)
+        script = home / 'sprint.sh'
+        script.write_text(sprint_fixture_script(script_source().replace(MODULE['ENDPOINT'], url), home, commands))
+        env = fixture_env(home, commands, OKILUM_SPRINT_HOME=str(home / 'sprint'),
+                          OKILUM_CHECKOUT=str(home / 'checkout'),
+                          OKILUM_SPRINT_APP=str(home / 'Applications/Okilum.app'))
+        return fixture_run(home, ['bash', str(script), branch], env=env,
+                           capture_output=True, text=True, timeout=30)
+
+    def test_busy_build_lock_defers_without_reporting(self):
+        with tempfile.TemporaryDirectory() as directory, endpoint() as (url, requests):
+            home = Path(directory).resolve()
+            lock = home / 'sprint/build.lock'
+            lock.mkdir(parents=True)
+            pid = os.getpid()
+            since = subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(pid)], text=True).strip()
+            owner = f'{pid} {since}\n'
+            (lock / 'owner').write_text(owner)
+
+            result = self.run_preflight(home, url)
+            output = result.stdout + result.stderr
+            self.assertIn(f'A build is already running (pid {pid}, lock {lock}).', output)
+            self.assertEqual(requests, [], output)
+            self.assertNotIn('Sprint report:', output)
+            self.assertFalse((home / 'Library/Logs/OkilumSprint/last-sprint-report.txt').exists())
+            self.assertEqual(result.returncode, 75, output)
+            self.assertIn('Sprint DEFERRED at stage preflight (exit 75)', output)
+            self.assertEqual((lock / 'owner').read_text(), owner)
+
+    def test_preflight_failure_still_reports(self):
+        with tempfile.TemporaryDirectory() as directory, endpoint() as (url, requests):
+            home = Path(directory).resolve()
+            result = self.run_preflight(home, url, branch='invalid..branch')
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 128, output)
+            self.assertIn('Sprint FAILED at stage preflight (exit 128)', output)
+            self.assertEqual(len(requests), 1)
+            self.assertIn(b'[Sprint report] invalid..branch unknown preflight FAILED', requests[0])
+            self.assertIn(b'filename="sprint-report.txt"', requests[0])
+            self.assertIn('https://git.oklabs.uk/BeFeast/okilum/issues/42', output)
+
     def test_fetch_failure_trap_uploads_once_without_checkout_helper(self):
         self.fetch_failure_trap()
 
