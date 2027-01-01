@@ -106,6 +106,7 @@ pub mod reader_settings_ui;
 pub mod reader_settings_updates_ui;
 pub mod reader_settings_vaults;
 pub mod reader_shortcuts;
+pub mod reader_side_panel;
 pub mod reader_sidebar;
 pub mod reader_sidebar_header_ui;
 pub mod reader_sidebar_shell_ui;
