@@ -17,6 +17,35 @@ fn reader_keymap(cx: &mut TestAppContext) -> gpui::Keymap {
 }
 
 #[gpui::test]
+fn ui_zoom_reset_alias_has_no_reader_or_toolkit_collision(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let keymap = reader_keymap(cx);
+    let reset = okilum_shell_kit::ui_zoom::Reset;
+    let alias = gpui::key_binding("ctrl-shift-f9", reset.clone(), None);
+    let bound: Vec<_> = keymap
+        .bindings()
+        .filter(|binding| binding.keystrokes().starts_with(alias.keystrokes()))
+        .map(|binding| binding.action().name())
+        .collect();
+    if cfg!(windows) {
+        assert_eq!(bound, [reset.name()]);
+        let displayed = keys_for(&keymap, reset.name(), Os::Windows);
+        assert_eq!(
+            displayed.first(),
+            Some(&Os::Windows.shortcut("ctrl-shift-f9"))
+        );
+    } else {
+        assert!(bound.is_empty(), "{bound:?}");
+    }
+
+    let text_reset = okilum_shell_text::reader_text_zoom::Reset;
+    let zero = gpui::key_binding("secondary-0", text_reset.clone(), None);
+    let contexts = [KeyContext::parse("Reader").unwrap()];
+    let (resolved, _) = keymap.bindings_for_input(zero.keystrokes(), &contexts);
+    assert_eq!(resolved[0].action().name(), text_reset.name());
+}
+
+#[gpui::test]
 fn grove3582_vault_dashboard_shortcut_is_bound_without_collision(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let keymap = reader_keymap(cx);
