@@ -106,7 +106,9 @@ fn hud_value_button(zoom: f32, on_open: HudWindowAction) -> AnyElement {
     Button::new("note-zoom-hud-value")
         .ghost()
         .tab_stop(false)
-        .label(format!("{:.0}%", zoom * 100.))
+        .label(okilum_shell_kit::reader_text_zoom::format_percent_label(
+            zoom,
+        ))
         .tooltip("Set exact zoom")
         .w(px(56.))
         .h(px(28.))
@@ -142,7 +144,7 @@ fn hud_reset_button(zoom: f32, tip: SharedString, on_reset: HudWindowAction) -> 
         .tab_stop(false)
         .label("Reset")
         .tooltip(tip)
-        .disabled(zoom == 1.)
+        .disabled(okilum_shell_kit::reader_text_zoom::is_default_zoom(zoom))
         .h(px(28.))
         .rounded(px(6.))
         .debug_selector(|| "note-zoom-hud-reset".into())

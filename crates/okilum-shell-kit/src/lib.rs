@@ -115,6 +115,7 @@ pub mod reader_sync_help;
 pub mod reader_sync_offer_ui;
 pub mod reader_task_actions;
 pub mod reader_template_settings;
+pub mod reader_text_zoom;
 pub mod reader_timeline;
 pub mod reader_timeline_ui;
 pub mod reader_tree;
