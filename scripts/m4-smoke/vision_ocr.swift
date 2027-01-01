@@ -8,7 +8,7 @@ import Vision
 // Modes:
 //   --check-permissions
 //   --find-window <bundle_id_or_name>
-//   --ocr <image_path> [--crop x,y,w,h]
+//   --ocr <image_path> [--crop x,y,w,h] [--max-edge pixels]
 //   --input-source
 //   --select-input-source <id|ascii>
 
@@ -177,7 +177,7 @@ func findWindow(target: String) {
     }
 }
 
-func runOCR(path: String, crop: [Double]?) {
+func runOCR(path: String, crop: [Double]?, maxEdge: Int?) {
     let url = URL(fileURLWithPath: path)
     guard let nsImage = NSImage(contentsOf: url) else {
         fputs("Failed to load image: \(path)\n", stderr)
@@ -200,6 +200,27 @@ func runOCR(path: String, crop: [Double]?) {
         if let cropped = cgImage.cropping(to: cropRect) {
             cgImage = cropped
         }
+    }
+
+    if let maxEdge = maxEdge, max(cgImage.width, cgImage.height) > maxEdge {
+        let scale = Double(maxEdge) / Double(max(cgImage.width, cgImage.height))
+        let width = max(1, Int((Double(cgImage.width) * scale).rounded()))
+        let height = max(1, Int((Double(cgImage.height) * scale).rounded()))
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            fputs("Failed to allocate OCR resize context\n", stderr)
+            exit(2)
+        }
+        context.interpolationQuality = .high
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+        guard let resized = context.makeImage() else {
+            fputs("Failed to resize OCR image\n", stderr)
+            exit(2)
+        }
+        cgImage = resized
     }
 
     var results: [OCRLine] = []
@@ -424,7 +445,15 @@ case "--ocr":
         let parts = args[4].split(separator: ",").compactMap { Double($0) }
         if parts.count == 4 { crop = parts }
     }
-    runOCR(path: imgPath, crop: crop)
+    var maxEdge: Int? = nil
+    if let index = args.dropFirst(3).firstIndex(of: "--max-edge") {
+        guard index + 1 < args.count, let limit = Int(args[index + 1]), limit > 0 else {
+            fputs("Invalid OCR max edge\n", stderr)
+            exit(1)
+        }
+        maxEdge = limit
+    }
+    runOCR(path: imgPath, crop: crop, maxEdge: maxEdge)
 case "--crop-save":
     guard args.count > 4 else { exit(1) }
     let parts = args[4].split(separator: ",").compactMap { Double($0) }
