@@ -95,6 +95,7 @@ pub mod reader_reminder;
 pub mod reader_reminder_notify;
 pub mod reader_right_panel;
 pub mod reader_service_storage;
+pub mod reader_session;
 pub mod reader_settings;
 pub mod reader_settings_body_ui;
 pub mod reader_settings_ui;
