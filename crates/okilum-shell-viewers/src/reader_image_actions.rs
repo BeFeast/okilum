@@ -6,18 +6,7 @@ use okilum_shell_text::reader_document::checked_path;
 use std::io::Read;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command {
-    Reveal,
-    Open,
-    Sidebar,
-    CopyPath,
-    CopyRelative,
-    CopyImage,
-    CopyAddress,
-    SaveAs,
-    Download,
-}
+pub use okilum_shell_kit::reader_image_actions::Command;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {

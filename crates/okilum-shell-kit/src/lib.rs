@@ -69,6 +69,7 @@ pub mod reader_file_selection;
 pub mod reader_help_assets;
 pub mod reader_history;
 pub mod reader_hover;
+pub mod reader_image_actions;
 pub mod reader_inbox_action_buttons_ui;
 pub mod reader_inbox_actions_ui;
 pub mod reader_layout;

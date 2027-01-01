@@ -17,7 +17,7 @@ impl SourceFacts {
         self.0.refresh(reader.reader, input, markdown);
     }
     pub fn selected(&self) -> Option<Target> {
-        self.0 .0.borrow().selected.clone()
+        self.0 .0.borrow().selected().cloned()
     }
     pub fn menu(&self, menu: NativeMenu) -> NativeMenu {
         self.0.menu(menu)

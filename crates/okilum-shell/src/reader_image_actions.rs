@@ -5,6 +5,7 @@ use gpui_component::{
     menu::{PopupMenu, PopupMenuItem},
     native_menu::NativeMenu,
 };
+use okilum_shell_kit::reader_image_actions::{self as image_actions, CapturedPaths, Dispatch};
 
 pub(crate) mod metadata;
 #[cfg(feature = "embed-native-harness")]
@@ -40,31 +41,19 @@ pub(super) trait TargetExt {
 
 impl TargetExt for Target {
     fn captured(reader: &Reader, url: Option<&str>) -> Self {
-        let parsed = url.and_then(|url| url::Url::parse(url).ok());
-        let local = parsed.as_ref().and_then(|url| url.to_file_path().ok());
-        let relative = parsed
-            .as_ref()
-            .and_then(|url| {
-                okilum_core::render::image_reference::local_path(&reader.vault_root, url)
-            })
-            .as_ref()
-            .and_then(|path| path.strip_prefix(&reader.vault_root).ok())
-            .map(okilum_core::vault::note_path);
-        let missing = url.and_then(okilum_core::render::unavailable_target);
-        let remote = parsed
-            .as_ref()
-            .is_some_and(|url| matches!(url.scheme(), "https" | "http"));
-        let placeholder = relative.is_some()
-            && local
-                .as_ref()
-                .is_some_and(|path| reader.vault.cloud_placeholders.contains(path));
+        let CapturedPaths {
+            url,
+            local,
+            relative,
+            placeholder,
+        } = CapturedPaths::capture(&reader.vault_root, &reader.vault.cloud_placeholders, url);
         Self {
             root: reader.vault_root.clone(),
             note: reader.pane.current_rel.clone(),
             generation: reader.pane.navigation.preparation_generation,
-            url: (relative.is_some() || remote).then(|| url.unwrap().to_owned()),
+            url,
             local,
-            relative: relative.or(missing),
+            relative,
             placeholder,
             accepted_source: None,
         }
@@ -87,15 +76,7 @@ impl TargetExt for Target {
         reader: &Reader,
         image: &okilum_core::render::image_reference::ImageReference,
     ) -> Self {
-        Self::captured(
-            reader,
-            Some(
-                &image
-                    .url
-                    .clone()
-                    .unwrap_or_else(|| okilum_core::render::unavailable_file(&image.target)),
-            ),
-        )
+        Self::captured(reader, Some(&image_actions::reference_url(image)))
     }
 }
 
@@ -318,27 +299,24 @@ impl Reader {
             );
             return;
         }
-        if command == Command::CopyRelative {
-            if let Some(path) = &target.relative {
-                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+        match command.dispatch(target.relative.as_deref(), target.url.as_deref()) {
+            Dispatch::CopyText(text) => {
+                if let Some(text) = text {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                }
+                return;
             }
-            return;
-        }
-        if command == Command::CopyAddress {
-            if let Some(address) = &target.url {
-                cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+            Dispatch::Sidebar(relative) => {
+                if let Some(relative) = relative {
+                    self.reveal_in_tree(relative, window, cx);
+                }
+                return;
             }
-            return;
-        }
-        if command == Command::SaveAs {
-            self.save_image_as(target, window, cx);
-            return;
-        }
-        if command == Command::Sidebar {
-            if let Some(relative) = &target.relative {
-                self.reveal_in_tree(relative, window, cx);
+            Dispatch::SaveAs => {
+                self.save_image_as(target, window, cx);
+                return;
             }
-            return;
+            Dispatch::Prepare => {}
         }
         cx.spawn_in(window, async move |this, cx| {
             let work = target.clone();
@@ -392,16 +370,7 @@ impl Reader {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct SourceFacts(Rc<std::cell::RefCell<SourceSnapshot>>);
-#[derive(Default)]
-struct SourceSnapshot {
-    stamp: Option<okilum_shell_editor::projection::SourceStamp>,
-    ranges: Vec<okilum_core::render::image_reference::ImageReference>,
-    selected: Option<Target>,
-    root: PathBuf,
-    note: String,
-    generation: u64,
-}
+pub(super) struct SourceFacts(Rc<std::cell::RefCell<image_actions::SourceFacts<Target>>>);
 impl SourceFacts {
     #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(super) fn refresh(
@@ -419,39 +388,21 @@ impl SourceFacts {
         cursor: usize,
         markdown: bool,
     ) {
-        let mut snapshot = self.0.borrow_mut();
-        if !markdown {
-            snapshot.selected = None;
-            return;
-        }
-        let stamp = source.stamp;
-        if snapshot.stamp != Some(stamp)
-            || snapshot.root != reader.vault_root
-            || snapshot.note != reader.pane.current_rel
-            || snapshot.generation != reader.pane.navigation.preparation_generation
-        {
-            snapshot.ranges = if source.text.len() <= okilum_core::source_classifier::MAX_BYTES {
-                okilum_core::render::image_reference::references(
-                    &source.text,
-                    &reader.vault,
-                    &reader.pane.current_rel,
-                )
-            } else {
-                Vec::new()
-            };
-            snapshot.stamp = Some(stamp);
-            snapshot.root = reader.vault_root.clone();
-            snapshot.note = reader.pane.current_rel.clone();
-            snapshot.generation = reader.pane.navigation.preparation_generation;
-        }
-        snapshot.selected = snapshot
-            .ranges
-            .iter()
-            .find(|image| image.range.contains(&cursor))
-            .map(|image| Target::reference(reader, image));
+        self.0.borrow_mut().refresh(
+            image_actions::SourceLocation {
+                root: &reader.vault_root,
+                vault: &reader.vault,
+                note: &reader.pane.current_rel,
+                generation: reader.pane.navigation.preparation_generation,
+            },
+            source,
+            cursor,
+            markdown,
+            |image| Target::reference(reader, image),
+        );
     }
     pub(super) fn menu(&self, mut menu: NativeMenu) -> NativeMenu {
-        let selected = self.0.borrow().selected.clone();
+        let selected = self.0.borrow().selected().cloned();
         if let Some(target) = selected {
             menu = menu.separator();
             if let Some(notice) = target.notice() {
