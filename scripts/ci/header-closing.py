@@ -82,7 +82,7 @@ pub mod hooks;''', crate='okilum-shell-viewers')
          '                action.labelled = !crate::close2813_control("fold-unlabelled");\n                if let Availability::Disabled(reason) = &folding {', crate='okilum-shell-viewers')
     edit('reader_actions.rs', 'pub(super) fn bind_keys(cx: &mut App) {', 'pub(super) fn bind_keys(cx: &mut App) {' + INJECT)
     edit('reader_viewer_chrome.rs', '                step.priority = self.collapse_priority;', '                step.priority = if crate::close2813_control("labels-after-overflow") { 60_000 } else { self.collapse_priority };', crate='okilum-shell-viewers')
-    edit('reader_viewer_chrome/overflow.rs', '            steps.push(OverflowStep {\n                priority: 0,\n                width: minimum,', '            steps.push(OverflowStep {\n                priority: if crate::close2813_control("labels-after-overflow") { 60_000 } else { 0 },\n                width: minimum,', crate='okilum-shell-viewers')
+    edit('reader_viewer_chrome/overflow.rs', '            steps.push(OverflowStep {\n                priority: 0,\n                width: minimum,', '            steps.push(OverflowStep {\n                priority: if std::env::var("OKILUM_CLOSE2813_CONTROL").is_ok_and(|v| v == "labels-after-overflow") { 60_000 } else { 0 },\n                width: minimum,', crate='okilum-shell-kit')
     (OUT / 'mutations.diff').write_text('\n'.join(patches))
     if '--audit' in sys.argv:
         print('CLOSE2813_MUTATION_ANCHORS_PASS', flush=True)
