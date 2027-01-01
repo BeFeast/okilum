@@ -107,6 +107,7 @@ suite reader-editor-lists-key-tests 120 cargo test --locked -p okilum-shell --fe
 suite reader-outline-tests-draft-1320 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader reader_outline::tests::draft_1320_ -- --nocapture
 # #2518: explicit non-empty real-socket/paint timing regression before shell-full.
 suite manager-ttfm 120 cargo test --locked -p okilum-shell-project --lib manager_ttfm_ -- --nocapture
+suite reader-timeline-model 120 cargo test --locked -p okilum-shell-kit --lib reader_timeline::tests:: -- --nocapture
 # #2045: require the native retention and restore regressions (#3981).
 suite issue2045 120 cargo test --locked -p okilum-shell --lib --test reader --features okilum-shell/reader-test-support issue2045_ -- --nocapture --skip reader_timeline::
 # #2568: Restore of an archived old path names a possible rename and waits for confirmation.

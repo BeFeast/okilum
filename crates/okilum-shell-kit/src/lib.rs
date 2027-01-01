@@ -99,6 +99,7 @@ pub mod reader_stignore_ui;
 pub mod reader_sync_help;
 pub mod reader_sync_offer_ui;
 pub mod reader_template_settings;
+pub mod reader_timeline;
 pub mod reader_timeline_ui;
 pub mod reader_tree;
 pub mod reader_tree_breadcrumbs;
