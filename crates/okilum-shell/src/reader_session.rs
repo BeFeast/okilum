@@ -2,23 +2,20 @@
 //! search index. Workers belong to the session, so closing a window cannot
 //! abandon an in-flight batch or its watcher.
 use super::*;
+use okilum_shell_kit::reader_session::{merge_changes, persist_checkpoint, PublishedNotes};
 use std::sync::Mutex;
 
 type Baseline = okilum_core::vault::warm::incremental::State;
 
 #[derive(Clone)]
 struct Published {
-    vault: Arc<Vault>,
-    searcher: Arc<Searcher>,
-    tasks: Arc<okilum_core::tasks::Index>,
+    notes: PublishedNotes,
     view_query: Option<reader_view_query::Index>,
     workbench: Arc<okilum_core::workbench::Index>,
     #[cfg(any(unix, windows))]
     candidates: Option<Arc<okilum_core::link_rewrite::CandidateIndex>>,
-    titles: Arc<std::collections::HashMap<String, String>>,
     version: u64,
     service_version: u64,
-    sources: Arc<reader_publication::Sources>,
     reconciled: bool,
     path_moves: reader_path_moves::Plan,
     warnings: Vec<okilum_core::vault::UnreadableEntry>,
@@ -58,15 +55,6 @@ pub(crate) fn with_worker_baseline_detached(session: &Shared, f: impl FnOnce()) 
     session.lock().unwrap().state = Some(state);
 }
 
-fn merge(into: &mut okilum_core::Changes, changes: okilum_core::Changes) {
-    into.metadata.extend(changes.metadata);
-    into.changed.extend(changes.changed);
-    into.removed.extend(changes.removed);
-    into.directories.extend(changes.directories);
-    into.rescan |= changes.rescan;
-    into.language_policy |= changes.language_policy;
-}
-
 impl Reader {
     pub(crate) fn share_session(&mut self) -> Option<Shared> {
         if let Some(session) = &self.shared_session {
@@ -89,17 +77,19 @@ impl Reader {
                     .loading
                     .as_ref()
                     .is_some_and(|load| load.limited_external_refresh),
-                vault: self.vault.clone(),
-                searcher,
-                tasks: self.tasks_index.clone().unwrap_or_default(),
+                notes: PublishedNotes {
+                    vault: self.vault.clone(),
+                    searcher,
+                    tasks: self.tasks_index.clone().unwrap_or_default(),
+                    titles: self.backlink_titles.clone(),
+                    sources: Arc::default(),
+                },
                 view_query: self.view_query_index.clone(),
                 workbench: self.workbench.clone(),
                 #[cfg(any(unix, windows))]
                 candidates: self.move_index.clone(),
-                titles: self.backlink_titles.clone(),
                 version: 1,
                 service_version: 0,
-                sources: Arc::default(),
                 reconciled: false,
                 path_moves: Default::default(),
                 warnings: self
@@ -140,7 +130,7 @@ impl Reader {
     ) {
         {
             let shared = session.lock().unwrap();
-            self.vault_root = shared.published.vault.root.clone();
+            self.vault_root = shared.published.notes.vault.root.clone();
             self.index_dir = shared.index.clone();
             self.cache_lease = shared.lease.clone();
             self.outside_notes = shared.outside_notes.clone();
@@ -221,12 +211,12 @@ impl Reader {
         self.source_publication_epoch = self.source_publication_epoch.wrapping_add(1);
         let previous_version = self.shared_version;
         self.shared_version = published.version;
-        let graph_changed = !Arc::ptr_eq(&self.vault, &published.vault)
-            || self.vault_publication_revision != published.vault.publication_identity();
-        self.vault_publication_revision = published.vault.publication_identity();
-        self.vault = published.vault;
-        self.searcher = Some(published.searcher);
-        self.tasks_index = Some(published.tasks);
+        let graph_changed = !Arc::ptr_eq(&self.vault, &published.notes.vault)
+            || self.vault_publication_revision != published.notes.vault.publication_identity();
+        self.vault_publication_revision = published.notes.vault.publication_identity();
+        self.vault = published.notes.vault;
+        self.searcher = Some(published.notes.searcher);
+        self.tasks_index = Some(published.notes.tasks);
         if let Some(view_query) = published.view_query {
             self.publish_view_query(view_query, cx);
         }
@@ -239,12 +229,12 @@ impl Reader {
         self.set_backlinks(self.vault.backlinks(self.selected_file()), false);
         self.quick_open.inventory = Some(Arc::new(self.vault.notes.clone()));
         self.sync_tree();
-        self.backlink_titles = published.titles.clone();
+        self.backlink_titles = published.notes.titles.clone();
         reader_drawing::invalidate(&self.vault_root, cx);
         self.invalidate_links();
         self.sync_layout_search(window, cx);
         self.refresh_quick_open(cx);
-        let source = published.sources.get(&self.pane.current_rel);
+        let source = published.notes.sources.get(&self.pane.current_rel);
         let source_changed =
             published.reconciled || source.is_some_and(|source| source.version > previous_version);
         if !self.apply_live_moves(&published.path_moves, window, cx)
@@ -252,7 +242,7 @@ impl Reader {
             && (source_changed || graph_changed)
         {
             self.reconcile_source_publication(
-                published.sources.get(&self.pane.current_rel),
+                published.notes.sources.get(&self.pane.current_rel),
                 graph_changed,
                 window,
                 cx,
@@ -296,17 +286,19 @@ impl Reader {
                 .loading
                 .as_ref()
                 .is_some_and(|load| load.limited_external_refresh),
-            vault: self.vault.clone(),
-            searcher,
-            tasks: self.tasks_index.clone().unwrap_or_default(),
+            notes: PublishedNotes {
+                vault: self.vault.clone(),
+                searcher,
+                tasks: self.tasks_index.clone().unwrap_or_default(),
+                titles: self.backlink_titles.clone(),
+                sources,
+            },
             view_query: self.view_query_index.clone(),
             workbench: self.workbench.clone(),
             #[cfg(any(unix, windows))]
             candidates: self.move_index.clone(),
-            titles: self.backlink_titles.clone(),
             version: shared.published.version.wrapping_add(1),
             service_version: shared.published.service_version,
-            sources,
             reconciled: true,
             path_moves,
             warnings: self
@@ -336,7 +328,7 @@ impl Reader {
         force_source_read: bool,
     ) {
         let mut shared = self.shared_session.as_ref().unwrap().lock().unwrap();
-        merge(&mut shared.pending, changes);
+        merge_changes(&mut shared.pending, changes);
         shared.pending.rescan = true;
         shared.force_source_read |= force_source_read;
     }
@@ -346,7 +338,7 @@ impl Reader {
         let session = self.shared_session.as_ref().unwrap().clone();
         let mut shared = session.lock().unwrap();
         self.update_network_poll_availability(shared.network_poll_unavailable, cx);
-        merge(
+        merge_changes(
             &mut shared.pending,
             std::mem::take(&mut self.deferred_vault_changes),
         );
@@ -412,7 +404,7 @@ impl Reader {
                     let _ = hold.recv().await;
                 }
                 if let Some(observed) = watcher.as_mut().and_then(VaultWatcher::poll) {
-                    merge(&mut changes, observed);
+                    merge_changes(&mut changes, observed);
                 }
                 let poll_unavailable = watcher
                     .as_ref()
@@ -446,7 +438,7 @@ impl Reader {
                     Err(error) => {
                         diagnostic_error!("Shared vault needs reconciliation: {error:#}");
                         shared.reload = true;
-                        merge(&mut shared.pending, changes);
+                        merge_changes(&mut shared.pending, changes);
                     }
                 }
                 shared.busy = false;
@@ -489,89 +481,26 @@ fn update(
         &note_changes,
     );
     published.reconciled = false;
-    let mut tasks = (*published.tasks).clone();
-    for path in &batch.removed {
-        tasks.remove(path);
-        Arc::make_mut(&mut published.titles).remove(path);
-    }
-    for path in &batch.changed {
-        if let Some(raw) = state.snapshot.source(path) {
-            tasks.replace(path, &raw);
-        } else {
-            tasks.remove(path);
-        }
-    }
-    let mut documents = Vec::new();
-    let mut removed: Vec<_> = batch.removed.iter().cloned().collect();
-    for path in &batch.affected {
-        if let Some(raw) = state.snapshot.source(path) {
-            let title = state.vault.note_title(path);
-            Arc::make_mut(&mut published.titles).insert(
-                path.clone(),
-                display_title_source(&raw).unwrap_or_else(|| title.clone()),
-            );
-            documents.push(okilum_core::search::SearchDocument {
-                path: path.clone(),
-                title,
-                text: raw,
-            });
-        } else {
-            removed.push(path.clone());
-        }
-    }
-    if !batch.affected.is_empty() {
-        if !published.searcher.is_session() {
-            // Under the cache, not the system temp folder (#933).
-            let forked = match index {
-                Some(index) => published.searcher.fork_session_in(&index.join("sessions")),
-                None => published.searcher.fork_session(),
-            };
-            published.searcher =
-                Arc::new(forked.map_err(|error| error.context("Fork the search session"))?);
-        }
-        published
-            .searcher
-            .update_snapshot_batch(&state.vault, &documents, &removed)?;
-    }
+    published.notes.update_indexes(state, &batch, index)?;
     // Cache failures never discard a valid in-memory update. Startup validates
     // the canonical source revisions before reusing an older checkpoint.
     if let Some(index) = index {
-        if let Err(error) = persist(
-            state,
-            &published.searcher,
-            index,
-            !batch.affected.is_empty(),
-        ) {
+        let checkpoint = reader_loading::validate_external_cache(index, &state.vault.root)
+            .and_then(|()| {
+                persist_checkpoint(
+                    state,
+                    &published.notes.searcher,
+                    index,
+                    !batch.affected.is_empty(),
+                )
+            });
+        if let Err(error) = checkpoint {
             diagnostic_error!("Shared vault cache checkpoint failed: {error:#}");
         }
     }
-    if !published.vault.publish_semantics(&state.vault) {
-        published.vault = Arc::new(state.vault.clone());
-    }
-    let sources = Arc::make_mut(&mut published.sources);
-    for path in &batch.removed {
-        sources.remove(path);
-    }
-    for path in &batch.affected {
-        if let Some(raw) = state.snapshot.source(path) {
-            let verified = !state.vault.note_encoding(path).read_only()
-                && !state
-                    .vault
-                    .unreadable
-                    .iter()
-                    .any(|entry| entry.path == state.vault.root.join(path))
-                && !state
-                    .vault
-                    .cloud_placeholders
-                    .iter()
-                    .any(|entry| *entry == state.vault.root.join(path));
-            sources.insert(
-                path.clone(),
-                reader_publication::Source::new(raw, verified, published.version.wrapping_add(1)),
-            );
-        }
-    }
-    published.tasks = Arc::new(tasks);
+    published
+        .notes
+        .publish_sources(state, &batch, published.version.wrapping_add(1));
     let mut workbench = (*published.workbench).clone();
     reader_workbench::update_index(
         &mut workbench,
@@ -587,31 +516,6 @@ fn update(
         published.candidates = Some(state.candidates.clone());
     }
     Ok(published)
-}
-
-fn persist(
-    state: &mut Baseline,
-    searcher: &Searcher,
-    index: &Path,
-    search_changed: bool,
-) -> anyhow::Result<()> {
-    reader_loading::validate_external_cache(index, &state.vault.root)?;
-    if search_changed {
-        use sha2::{Digest, Sha256};
-        let generation = format!("{:x}", Sha256::digest(uuid::Uuid::new_v4().as_bytes()));
-        let repairs = index
-            .join("generations")
-            .join(format!("{generation}.repairs"));
-        std::fs::create_dir_all(&repairs)?;
-        let owned = tempfile::Builder::new()
-            .prefix("session-")
-            .tempdir_in(&repairs)?;
-        searcher.copy_committed_to(owned.path())?;
-        std::fs::write(owned.path().join("complete"), b"1")?;
-        let _ = owned.keep();
-        state.set_search_generation(Some(generation));
-    }
-    state.persist_delta(index)
 }
 
 #[cfg(all(feature = "reader-test-support", not(test)))]
