@@ -348,33 +348,32 @@ impl SettingsHandle {
 
     #[cfg(any(unix, windows))]
     pub fn template_missing(&self, cx: &App) -> bool {
-        self.0.read(cx).template_missing
+        self.0.read(cx).templates.missing()
     }
 
     pub fn vault_color_rejected(&self, cx: &App) -> bool {
-        self.0.read(cx).vault_color_rejected.is_some()
+        self.0
+            .read(cx)
+            .vault_color
+            .as_ref()
+            .is_some_and(|colors| colors.read(cx).rejected())
+    }
+
+    fn vault_color(&self, cx: &App) -> Entity<VaultColorSettings> {
+        self.0.read(cx).vault_color.clone().unwrap()
     }
 
     pub fn vault_color_input_value(&self, cx: &App) -> String {
-        self.0
+        self.vault_color(cx)
             .read(cx)
-            .vault_color_input
-            .as_ref()
-            .unwrap()
-            .0
+            .input()
             .read(cx)
             .value()
             .to_string()
     }
 
     pub fn vault_color_picker(&self, cx: &App) -> Entity<ColorPickerState> {
-        self.0
-            .read(cx)
-            .vault_color_picker
-            .as_ref()
-            .unwrap()
-            .0
-            .clone()
+        self.vault_color(cx).read(cx).picker().clone()
     }
 
     #[cfg(all(target_os = "linux", feature = "settings-ui-harness"))]
