@@ -2283,6 +2283,22 @@ run_sprint_build() {
     fi
     return "$build_rc"
 }
+emit_sprint_event() {
+    [[ -n ${OKILUM_SPRINT_EVENT_CMD:-} ]] || return 0
+    if ! python3 - "${OKILUM_SPRINT_EVENT_CMD}" "$1" "$build" <<'PYHOOK'
+import subprocess
+import sys
+
+try:
+    subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=10, check=True)
+except (OSError, ValueError, subprocess.SubprocessError):
+    sys.exit(1)
+PYHOOK
+    then
+        printf 'WARNING: Sprint event hook failed for %s (build %s).\n' "$1" "$build" >&2
+    fi
+}
 sprint_exit() {
     result=$?
     trap - EXIT INT TERM
@@ -2310,6 +2326,7 @@ sprint_exit() {
             rm -rf "$staged_next" || true
         fi
         if (( lock_owned )) && [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
+        if (( ${install_ready:-0} )); then emit_sprint_event failed; fi
     fi
     if (( ${waiting_for_close:-0} && CLOSED_BY_SPRINT )); then await_sparkle_exit || true; fi
     # Before the locks go: another Sprint must not replace the bundle as it opens.
@@ -2617,9 +2634,12 @@ else
     fi
     reserve_build_number
     run_sprint_build
+    install_ready=1
     check_target_writable "$app" || exit 1
     stage_next_bundle
 fi
+install_ready=1
+emit_sprint_event ready
 # Everything between the finished build and the swap. Returns SPRINT_DEFERRED
 # when Okilum cannot be replaced now. Called with ||, so set -e is off inside:
 # every step checks its own status.
@@ -2742,11 +2762,13 @@ else
     fi
     finalize_sprint_launch "$launch_outcome"
 fi
+install_ready=0
 # Only now: rollback is disarmed. || also keeps set -e out of it, so nothing in
 # here can fail a Sprint that is already installed.
 restart_old_sync_helper "$old_sync_helper" ||
     echo 'WARNING: Sync helper: the restart did not finish; Okilum stays installed.'
 write_context
 cp "$context" "$root/sprint-context.json"
+if ! sprint_no_launch; then emit_sprint_event installed; fi
 printf 'Sprint ready: %s %s · Okilum 0.1.%s (build %s) · %ss · %s · %s\n' \
     "$branch" "$sha" "$build" "$build" "$(($(date +%s) - started))" "$start_result" "$app"

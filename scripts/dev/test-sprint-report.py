@@ -1557,7 +1557,7 @@ class SprintTargetAndSwapTests(ProcessFixtures, unittest.TestCase):
         return fixture_run(state, ['bash', '-c', script], env=run_env, capture_output=True, text=True, timeout=30)
 
     @contextlib.contextmanager
-    def sprint_flow(self, lease_rc=None, worker_rc=None, idle_needed='600'):
+    def sprint_flow(self, lease_rc=None, worker_rc=None, idle_needed='600', hook_exit=None):
         # Execute the actual entry point while modeling the signed build and Mac commands.
         with tempfile.TemporaryDirectory() as directory, endpoint() as (url, _):
             home = Path(directory).resolve()
@@ -1741,6 +1741,9 @@ case "$*" in
 esac
 ''',
                 'python3': f'''
+if [[ ${{2:-}} == --confirm-launch && -e $HOME/reject-build-info ]]; then
+    exit 1
+fi
 if [[ ${{2:-}} == --wait-for-sparkle ]]; then
     exec {shlex.quote(sys.executable)} "$HOME/fast-sparkle.py" "$@"
 fi
@@ -1787,6 +1790,13 @@ exec {shlex.quote(sys.executable)} "$@"
             if idle_needed is not None:
                 env['OKILUM_SPRINT_IDLE_NEEDED'] = idle_needed
 
+            if hook_exit is not None:
+                hook = tools / 'delivery event hook'
+                hook.write_text('#!/bin/bash\nprintf "%s %s\\n" "$1" "$2" >> "$HOME/delivery-events"\n'
+                                f'exit {hook_exit}\n')
+                hook.chmod(0o755)
+                env['OKILUM_SPRINT_EVENT_CMD'] = str(hook)
+
             def run(wrapped=False, no_launch=False, wait=False, start=fixture_run, **options):
                 command = ['bash', str(script), 'fix/test']
                 if wrapped:
@@ -1795,6 +1805,31 @@ exec {shlex.quote(sys.executable)} "$@"
                 return start(home, command, text=True, env=dict(env, OKILUM_SPRINT_NO_LAUNCH=str(int(no_launch)),
                                                                 OKILUM_SPRINT_WAIT_FOR_CLOSE=str(int(wait))), **options)
             yield home, app, work / 'next-Okilum.app', run
+
+    def test_delivery_events_on_success_even_when_the_hook_fails(self):
+        for code in (0, 42):
+            with self.subTest(code=code), self.sprint_flow(idle_needed=None, hook_exit=code) as (home, app, _, run):
+                result = run()
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertEqual((home / 'delivery-events').read_text().splitlines(), ['ready 101', 'installed 101'])
+                self.assertEqual((app / 'Contents/marker').read_text(), 'built-101')
+                self.assertEqual('WARNING: Sprint event hook failed' in output, bool(code))
+
+    def test_delivery_events_on_verification_failure(self):
+        with self.sprint_flow(idle_needed=None, hook_exit=0) as (home, app, _, run):
+            (home / 'reject-build-info').touch()
+            result = run()
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual((home / 'delivery-events').read_text().splitlines(), ['ready 101', 'failed 101'])
+            self.assertEqual((app / 'Contents/marker').read_text(), 'installed-100')
+
+    def test_delivery_events_on_idle_deferral(self):
+        with self.sprint_flow(hook_exit=0) as (home, app, _, run):
+            result = run()
+            self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+            self.assertEqual((home / 'delivery-events').read_text().splitlines(), ['ready 101'])
+            self.assertEqual((app / 'Contents/marker').read_text(), 'installed-100')
 
     def test_default_replaces_an_open_okilum_on_an_active_mac_and_reopens_it(self):
         with self.sprint_flow(idle_needed=None) as (home, app, _, run):
