@@ -7,9 +7,9 @@ use gpui_component::native_menu::NativeMenu;
 use gpui_component::{notification::Notification, WindowExt};
 #[cfg(any(unix, windows))]
 use okilum_core::reminder_append::write::{self, Receipt};
-#[cfg(any(test, feature = "reader-test-support"))]
-use okilum_core::reminder_task;
-use okilum_core::{reminder_context, reminder_dates};
+#[cfg(any(unix, windows))]
+use okilum_shell_kit::reader_reminder::selected_date as parse_selection;
+use okilum_shell_kit::reader_reminder::MAX_DATE_BYTES;
 
 gpui::actions!(reader_reminder, [CopyLinkToLine]);
 
@@ -35,7 +35,8 @@ fn today() -> time::Date {
         .date()
 }
 
-pub(super) use okilum_shell_text::reader_reminder_menu::date_label;
+#[cfg(any(unix, windows))]
+use okilum_shell_kit::reader_reminder::date_label;
 use okilum_shell_text::reader_reminder_menu::{editor_entries, Command, Entry};
 
 /// The Read background menu: a selected date, or with nothing selected the
@@ -76,8 +77,6 @@ thread_local! {
     /// callback was reached, or "no panic" would prove nothing.
     pub(super) static MENU_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-
-use okilum_shell_text::reader_reminder_dates::MAX_DATE_BYTES;
 
 /// Plain `Copy` data on purpose: the builder reads it with `Cell::get` and holds
 /// no borrow. Keep it that way; a `RefCell` borrow held across the menu's
@@ -319,8 +318,7 @@ pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> Nati
 #[cfg_attr(test, allow(dead_code))]
 pub fn selected_date(state: &Entity<EditorState>, cx: &App) -> Option<(String, time::Date)> {
     let selection = state.read(cx).selected_text().to_string();
-    let date = reminder_dates::parse(&selection, today())?;
-    Some((selection, date))
+    parse_selection(selection, today())
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -366,8 +364,7 @@ impl Reader {
             return None;
         }
         let selection = self.pane.content.read(cx).selected_text();
-        let date = reminder_dates::parse(&selection, today())?;
-        Some((selection, date))
+        parse_selection(selection, today())
     }
 
     /// The menu action carries the original owner, source stamp and date.
@@ -406,8 +403,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let receipt = Arc::new(receipt);
-        self.reminder_undo = Some(receipt.clone());
+        let receipt = self.reminder_undo.record(receipt);
         let reader = cx.weak_entity();
         let announced = receipt.clone();
         window.push_notification(
@@ -441,11 +437,7 @@ impl Reader {
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(8)).await;
             let _ = this.update_in_own_window(cx, |this, window, cx| {
-                if this
-                    .reminder_undo
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &receipt))
-                {
+                if this.reminder_undo.is_current(&receipt) {
                     window.remove_notification::<ReminderToast>(cx);
                 }
             });
@@ -477,17 +469,12 @@ impl Reader {
             return;
         }
         // Only the most recent toast may undo; an older one is already stale.
-        if !self
-            .reminder_undo
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, announced))
-        {
+        let Some(receipt) = self.reminder_undo.take_current(announced) else {
             return;
-        }
-        self.reminder_undo = None;
+        };
         window.remove_notification::<ReminderToast>(cx);
         let owner = selection::Owner::capture(self);
-        let (receipt, root, drafts) = (announced.clone(), root.to_owned(), drafts.to_owned());
+        let (root, drafts) = (root.to_owned(), drafts.to_owned());
         let path = receipt.path().to_owned();
         let valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let expected = owner.clone();

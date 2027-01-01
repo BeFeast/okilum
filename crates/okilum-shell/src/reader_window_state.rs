@@ -187,7 +187,7 @@ impl Reader {
             #[cfg(any(unix, windows))]
             creation_undo: None,
             #[cfg(any(unix, windows))]
-            reminder_undo: None,
+            reminder_undo: Default::default(),
             #[cfg(any(unix, windows))]
             reminder_notifier: Default::default(),
             #[cfg(any(unix, windows))]

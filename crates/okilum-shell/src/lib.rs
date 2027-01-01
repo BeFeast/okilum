@@ -595,9 +595,9 @@ struct Reader {
     #[cfg(any(unix, windows))]
     creation_undo: Option<Arc<reader_create::CreatedUndo>>,
     #[cfg(any(unix, windows))]
-    reminder_undo: Option<Arc<okilum_core::reminder_append::write::Receipt>>,
+    reminder_undo: okilum_shell_kit::reader_reminder::Undo,
     #[cfg(any(unix, windows))]
-    reminder_notifier: reader_reminder_notify::Notifier,
+    reminder_notifier: okilum_shell_kit::reader_reminder_notify::Notifier,
     #[cfg(any(unix, windows))]
     reminder_prefs: reader_reminder_settings::Preferences,
     #[cfg(any(unix, windows))]
