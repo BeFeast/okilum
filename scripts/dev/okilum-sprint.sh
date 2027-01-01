@@ -1867,17 +1867,13 @@ acquire_lock() {
         printf '%s %s\n' "$$" "$(process_start $$)" > "$lock/owner"
         return 0
     fi
-    if [[ ! -d $lock ]]; then
-        echo "Could not create lock directory $lock." >&2
-        return 1
-    fi
     owner=$(cat "$lock/owner" 2>/dev/null || true)
     pid=${owner%% *}
     since=${owner#* }
     if [[ -n $owner ]]; then
         if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && [[ $(process_start "$pid") == "$since" ]]; then
             echo "A build is already running (pid $pid, lock $lock)." >&2
-            return "$SPRINT_DEFERRED"
+            return 1
         fi
     else
         # No owner record: a lock from an older script version, or one created
@@ -1885,7 +1881,7 @@ acquire_lock() {
         age=$(($(date +%s) - $(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || date +%s)))
         if ((age < 7200)); then
             echo "A build may be running (lock $lock without an owner, ${age}s old). Remove it if none is." >&2
-            return "$SPRINT_DEFERRED"
+            return 1
         fi
     fi
     # Rename first: of two builds that both saw a stale lock, only one wins.
@@ -1897,16 +1893,28 @@ acquire_lock() {
 }
 # Defer for a busy build.lock or a Sprint waiting for Okilum to close.
 acquire_sprint_lock() {
-    local waiting status=0
-    acquire_lock "$1" || status=$?
-    if (( status == 0 )); then return 0; fi
-    if waiting=$(cat "$1/waiting" 2>/dev/null); then
+    local lock=$1 waiting owner pid since age
+    if acquire_lock "$lock"; then return 0; fi
+    if waiting=$(cat "$lock/waiting" 2>/dev/null); then
         printf 'Sprint deferred: %s waits for Okilum to close.\n' "$waiting" >&2
         return "$SPRINT_DEFERRED"
     fi
-    if [[ $1 == "$root/build.lock" ]] && (( status == SPRINT_DEFERRED )); then
-        sprint_deferred_reason='build.lock is busy'
-        return "$SPRINT_DEFERRED"
+    if [[ $lock == "$root/build.lock" && -d $lock ]]; then
+        owner=$(cat "$lock/owner" 2>/dev/null || true)
+        pid=${owner%% *}
+        since=${owner#* }
+        if [[ -n $owner ]]; then
+            if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && [[ $(process_start "$pid") == "$since" ]]; then
+                sprint_deferred_reason='build.lock is busy'
+                return "$SPRINT_DEFERRED"
+            fi
+        else
+            age=$(($(date +%s) - $(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || date +%s)))
+            if ((age < 7200)); then
+                sprint_deferred_reason='build.lock is busy'
+                return "$SPRINT_DEFERRED"
+            fi
+        fi
     fi
     return 1
 }
