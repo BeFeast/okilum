@@ -12,15 +12,10 @@ use std::rc::Rc;
 
 use crate::{brand, reader_chrome::reader_icon_button};
 
+pub use crate::reader_timeline::TimelineRowItem;
+
 pub type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type SelectVersionFn = Rc<dyn Fn(usize, &mut Window, &mut App)>;
-
-pub struct TimelineRowItem {
-    pub age: String,
-    pub details: String,
-    pub protected: bool,
-    pub selected: bool,
-}
 
 pub fn render_timeline_sidebar(
     loading: bool,

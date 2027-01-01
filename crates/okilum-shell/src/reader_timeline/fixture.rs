@@ -2,6 +2,7 @@
 use super::*;
 use crate::reader_open::fixture::{ReaderMut, ReaderView};
 use gpui_component::WindowExt;
+use okilum_core::source_history::Version;
 
 pub struct History<'a> {
     pub versions: &'a [Version],
@@ -17,7 +18,7 @@ pub struct History<'a> {
 impl<'a> ReaderView<'a> {
     pub fn timeline(&self) -> Option<History<'a>> {
         self.reader.active_timeline().map(|t| History {
-            versions: &t.versions,
+            versions: t.entries.versions(),
             selected: t.selected,
             current: t.current.as_deref(),
             content: t.content.as_ref(),

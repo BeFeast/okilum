@@ -4,13 +4,15 @@ use gpui_component::{
     input::{Editor, EditorState},
     notification::Notification,
 };
-use okilum_core::source_history::{self, Version};
+use okilum_core::source_history;
+use okilum_shell_kit::reader_timeline::{age, changes, TimelineEntries};
+pub(super) use okilum_shell_kit::reader_timeline::{age_at, date, now_secs};
 
 pub(super) struct Timeline {
     pub(super) id: uuid::Uuid,
     root: PathBuf,
     rel: String,
-    versions: Vec<Version>,
+    entries: TimelineEntries,
     pub(super) selected: Option<usize>,
     current: Option<String>,
     current_bytes: Option<Vec<u8>>,
@@ -24,9 +26,6 @@ pub(super) struct Timeline {
     pub(super) selection: uuid::Uuid,
     _subscription: Option<Subscription>,
 }
-
-use okilum_shell_text::reader_timeline::{age, changes, delta};
-pub(super) use okilum_shell_text::reader_timeline::{age_at, date, now_secs};
 
 impl Reader {
     pub(super) fn active_timeline(&self) -> Option<&Timeline> {
@@ -51,7 +50,7 @@ impl Reader {
             id,
             root: root.clone(),
             rel: rel.clone(),
-            versions: Vec::new(),
+            entries: TimelineEntries::default(),
             selected: None,
             current: None,
             current_bytes: None,
@@ -91,13 +90,10 @@ impl Reader {
                     }
                     let path = root.canonicalize()?.join(&rel);
                     let path = path.canonicalize().unwrap_or(path);
-                    listing.versions.retain(|v| v.note == path);
-                    listing
-                        .versions
-                        .sort_by_key(|v| std::cmp::Reverse(v.created));
+                    let entries = TimelineEntries::for_note(listing.versions, &path);
                     let current_bytes = std::fs::read(path).ok();
                     let current = current_bytes.as_ref().map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-                    Ok::<_, anyhow::Error>((listing, current, current_bytes))
+                    Ok::<_, anyhow::Error>((entries, listing.warnings, current, current_bytes))
                 })
                 .await;
             let _ = this.update_in_own_window(cx, |r, _, cx| {
@@ -107,12 +103,12 @@ impl Reader {
                 let t = r.pane.timeline.as_mut().unwrap();
                 t.loading = false;
                 match loaded {
-                    Ok((listing, current, current_bytes)) => {
-                        t.versions = listing.versions;
+                    Ok((entries, warnings, current, current_bytes)) => {
+                        t.entries = entries;
                         t.current = current;
                         t.current_bytes = current_bytes;
-                        if !listing.warnings.is_empty() {
-                            t.message = Some(listing.warnings.join("\n"));
+                        if !warnings.is_empty() {
+                            t.message = Some(warnings.join("\n"));
                         }
                     }
                     Err(e) => t.message = Some(format!("Cannot open history: {e:#}")),
@@ -146,7 +142,7 @@ impl Reader {
         let Some(t) = self.active_timeline() else {
             return;
         };
-        let Some(version) = t.versions.get(index).cloned() else {
+        let Some(version) = t.entries.versions().get(index).cloned() else {
             return;
         };
         let id = t.id;
@@ -267,14 +263,14 @@ impl Reader {
         let Some(t) = self.active_timeline() else {
             return;
         };
-        if t.versions.is_empty() {
+        if t.entries.versions().is_empty() {
             return;
         }
         let index = t
             .selected
             .map(|i| {
                 if forward {
-                    (i + 1).min(t.versions.len() - 1)
+                    (i + 1).min(t.entries.versions().len() - 1)
                 } else {
                     i.saturating_sub(1)
                 }
@@ -289,7 +285,7 @@ impl Reader {
             if t.changes {
                 if let (Some(source), Some(index)) = (&t.source, t.selected) {
                     source.update(cx, |s, cx| {
-                        s.set_value(t.versions[index].text.clone(), window, cx)
+                        s.set_value(t.entries.versions()[index].text.clone(), window, cx)
                     });
                 }
             }
@@ -310,9 +306,12 @@ impl Reader {
         }
         let enabled = !t.changes;
         let text = if enabled {
-            changes(&t.versions[index].text, t.current.as_deref().unwrap_or(""))
+            changes(
+                &t.entries.versions()[index].text,
+                t.current.as_deref().unwrap_or(""),
+            )
         } else {
-            t.versions[index].text.clone()
+            t.entries.versions()[index].text.clone()
         };
         if let Some(source) = &t.source {
             source.update(cx, |s, cx| s.set_value(text, window, cx));
@@ -333,7 +332,7 @@ impl Reader {
         let Some(index) = t.selected else {
             return;
         };
-        let version = t.versions[index].clone();
+        let version = t.entries.versions()[index].clone();
         let Some(reviewed) = t.current.clone() else {
             let root = t.root.clone();
             self.preview_source_version(version, root, window, cx);
@@ -403,33 +402,7 @@ impl Reader {
 
     pub(super) fn render_timeline(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.active_timeline().unwrap();
-        let rows = t
-            .versions
-            .iter()
-            .enumerate()
-            .map(|(index, v)| {
-                let details = format!(
-                    "{} · {}{} · {}",
-                    date(v.created),
-                    v.label,
-                    if v.protected { " · Protected" } else { "" },
-                    t.current
-                        .as_deref()
-                        .map(|current| delta(&v.text, current))
-                        .unwrap_or_else(|| format!(
-                            "{} B · {} L",
-                            v.text.len(),
-                            v.text.lines().count()
-                        ))
-                );
-                okilum_shell_kit::reader_timeline_ui::TimelineRowItem {
-                    age: age(v.created),
-                    details,
-                    protected: v.protected,
-                    selected: t.selected == Some(index),
-                }
-            })
-            .collect();
+        let rows = t.entries.rows(t.selected, t.current.as_deref(), now_secs());
         let close_reader = cx.entity().downgrade();
         let select_reader = close_reader.clone();
         okilum_shell_kit::reader_timeline_ui::render_timeline_sidebar(
@@ -465,7 +438,7 @@ impl Reader {
     /// `render_timeline_preview` draws a version in place of the document.
     pub(super) fn timeline_preview_shown(&self) -> bool {
         self.active_timeline()
-            .is_some_and(|t| t.selected.is_some_and(|ix| ix < t.versions.len()))
+            .is_some_and(|t| t.selected.is_some_and(|ix| ix < t.entries.versions().len()))
     }
 
     pub(super) fn render_timeline_preview(
@@ -474,7 +447,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let t = self.active_timeline()?;
-        let version = t.versions.get(t.selected?)?;
+        let version = t.entries.versions().get(t.selected?)?;
         let mut style = reader_text_style(cx.theme());
         style.bottom_padding = reader_toast::bottom_space(window, cx);
         let timeline_id = t.id;
@@ -550,7 +523,8 @@ impl Reader {
                                 .active_timeline()
                                 .filter(|t| t.id == timeline_id)
                                 .and_then(|t| {
-                                    t.versions
+                                    t.entries
+                                        .versions()
                                         .get(selected)
                                         .map(|v| (v.clone(), t.root.clone()))
                                 });
