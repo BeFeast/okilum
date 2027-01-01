@@ -1,6 +1,9 @@
 //! A transient, target-bound preview. Hover never changes reading history or focus.
 use super::*;
 use okilum_core::document_links;
+use okilum_shell_kit::reader_hover::{
+    allows_hover, preview_target, CloseToken, Enter, PreviewState, Show, CLOSE_DELAY,
+};
 use okilum_shell_text::reader_hover::command;
 pub(super) use okilum_shell_text::reader_hover::{link_presentation, resolved_target, Target};
 #[cfg(any(unix, windows))]
@@ -9,29 +12,25 @@ use okilum_shell_text::reader_hover_preview_ui as hover_ui;
 
 #[derive(Default)]
 pub(super) struct HoverPreview {
-    generation: u64,
-    leave_generation: u64,
-    source: Option<String>,
-    target: Option<Target>,
+    state: PreviewState,
+    view: PreviewView,
+}
+
+#[derive(Default)]
+struct PreviewView {
     anchor: Point<Pixels>,
-    over_source: bool,
-    over_preview: bool,
-    loading: bool,
-    missing: bool,
-    visible: bool,
     content: Option<Entity<TextViewState>>,
     states: prepared_links::States,
-    message: Option<String>,
     _subscription: Option<Subscription>,
     bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 }
 
 impl HoverPreview {
     pub(super) fn contains(&self, position: Point<Pixels>) -> bool {
-        self.visible && self.bounds.get().contains(&position)
+        self.state.visible() && self.view.bounds.get().contains(&position)
     }
     pub(super) fn is_active(&self) -> bool {
-        self.source.is_some()
+        self.state.source().is_some()
     }
 }
 
@@ -42,11 +41,12 @@ impl Reader {
     }
 
     pub(super) fn clear_hover(&mut self, cx: &mut Context<Self>) {
-        let generation = self.pane.hover_preview.generation.wrapping_add(1);
-        self.pane.hover_preview = HoverPreview {
-            generation,
-            ..Default::default()
-        };
+        self.pane.hover_preview.state.clear();
+        self.clear_hover_view(cx);
+    }
+
+    fn clear_hover_view(&mut self, cx: &mut Context<Self>) {
+        self.pane.hover_preview.view = PreviewView::default();
         self.pane.link_card.clear();
         cx.notify();
     }
@@ -77,28 +77,24 @@ impl Reader {
             self.track_link_card(url, false, position, cx);
             return;
         }
-        if self.quick_open.open || self.pane.editing.is_some() || self.file_menu.is_some() {
+        if !allows_hover(
+            self.quick_open.open,
+            self.pane.editing.is_some(),
+            self.file_menu.is_some(),
+        ) {
             return;
         }
-        if let Some(target) =
-            resolved_target(url, &self.pane.prepared_links, &self.pane.current_rel)
-        {
-            self.hover_note(url.to_owned(), target, position, window, cx);
-        }
-        #[cfg(any(unix, windows))]
-        if let Some(path) = self.missing_note_path(url) {
-            self.hover_note(
-                url.to_owned(),
-                Target {
-                    path,
-                    heading: None,
-                },
-                position,
-                window,
-                cx,
-            );
-            self.pane.hover_preview.missing = true;
-            return;
+        if let Some((target, missing)) = preview_target(
+            url,
+            &self.pane.prepared_links,
+            &self.pane.current_rel,
+            #[cfg(any(unix, windows))]
+            &self.pane.link_identities,
+        ) {
+            self.hover_note(url.to_owned(), target, missing, position, window, cx);
+            if missing {
+                return;
+            }
         }
         self.track_link_card(url, active, position, cx);
     }
@@ -140,76 +136,54 @@ impl Reader {
         )
     }
 
-    pub(super) fn hover_note(
+    fn hover_note(
         &mut self,
         source: String,
         target: Target,
+        missing: bool,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !target.path.to_lowercase().ends_with(".md") {
-            return;
-        }
-        let immediate = command(window.modifiers());
-        if self.pane.hover_preview.source.as_ref() == Some(&source)
-            && self.pane.hover_preview.target.as_ref() == Some(&target)
-        {
-            self.pane.hover_preview.over_source = true;
-            if immediate && !self.pane.hover_preview.loading && !self.pane.hover_preview.visible {
-                self.schedule_hover(Duration::ZERO, window, cx);
+        match self.pane.hover_preview.state.enter(
+            source,
+            target,
+            missing,
+            command(window.modifiers()),
+        ) {
+            Enter::Unchanged => {}
+            Enter::Expedite => self.schedule_hover(Duration::ZERO, window, cx),
+            Enter::Replace(delay) => {
+                self.clear_hover_view(cx);
+                self.pane.hover_preview.view.anchor = position;
+                self.schedule_hover(delay, window, cx);
             }
-            return;
         }
-        self.clear_hover(cx);
-        self.pane.hover_preview.source = Some(source);
-        self.pane.hover_preview.target = Some(target);
-        self.pane.hover_preview.anchor = position;
-        self.pane.hover_preview.over_source = true;
-        let delay = if immediate {
-            Duration::ZERO
-        } else {
-            Duration::from_millis(350)
-        };
-        self.schedule_hover(delay, window, cx);
     }
 
     pub(super) fn hover_modifiers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if command(window.modifiers())
-            && self.pane.hover_preview.over_source
-            && !self.pane.hover_preview.visible
-            && !self.pane.hover_preview.loading
+        if self
+            .pane
+            .hover_preview
+            .state
+            .should_expedite(command(window.modifiers()))
         {
             self.schedule_hover(Duration::ZERO, window, cx);
         }
     }
 
     pub(super) fn leave_hover(&mut self, source: &str, cx: &mut Context<Self>) {
-        if self.pane.hover_preview.source.as_deref() != Some(source) {
-            return;
+        if let Some(token) = self.pane.hover_preview.state.leave_source(source) {
+            self.defer_hover_close(token, cx);
         }
-        self.pane.hover_preview.over_source = false;
-        self.defer_hover_close(cx);
     }
 
-    fn defer_hover_close(&mut self, cx: &mut Context<Self>) {
-        self.pane.hover_preview.leave_generation =
-            self.pane.hover_preview.leave_generation.wrapping_add(1);
-        let leave = self.pane.hover_preview.leave_generation;
-        let generation = self.pane.hover_preview.generation;
+    fn defer_hover_close(&mut self, token: CloseToken, cx: &mut Context<Self>) {
         let pane = self.pane.id();
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(220))
-                .await;
+            cx.background_executor().timer(CLOSE_DELAY).await;
             let _ = this.update(cx, |this, cx| {
-                let h = &this.pane.hover_preview;
-                if this.is_active_pane(pane)
-                    && h.generation == generation
-                    && h.leave_generation == leave
-                    && !h.over_source
-                    && !h.over_preview
-                {
+                if this.is_active_pane(pane) && this.pane.hover_preview.state.should_close(&token) {
                     this.clear_hover(cx);
                 }
             });
@@ -218,9 +192,7 @@ impl Reader {
     }
 
     fn schedule_hover(&mut self, delay: Duration, window: &mut Window, cx: &mut Context<Self>) {
-        self.pane.hover_preview.generation = self.pane.hover_preview.generation.wrapping_add(1);
-        let generation = self.pane.hover_preview.generation;
-        let Some(target) = self.pane.hover_preview.target.clone() else {
+        let Some((generation, target)) = self.pane.hover_preview.state.schedule() else {
             return;
         };
         let vault = self.vault.clone();
@@ -230,22 +202,14 @@ impl Reader {
             cx.background_executor().timer(delay).await;
             let proceed = this
                 .update_in_own_window(cx, |this, _, cx| {
-                    if !this.pane.owns(ticket)
-                        || this.pane.hover_preview.generation != generation
-                        || !this.pane.hover_preview.over_source
-                    {
+                    if !this.pane.owns(ticket) {
                         return false;
                     }
-                    this.pane.hover_preview.visible = true;
-                    if this.pane.hover_preview.missing {
-                        this.pane.hover_preview.message =
-                            Some("This note does not exist yet.".into());
-                        cx.notify();
+                    let Some(show) = this.pane.hover_preview.state.show(generation) else {
                         return false;
-                    }
-                    this.pane.hover_preview.loading = true;
+                    };
                     cx.notify();
-                    true
+                    matches!(show, Show::Load)
                 })
                 .unwrap_or(false);
             if !proceed {
@@ -285,18 +249,19 @@ impl Reader {
                 })
                 .await;
             let _ = this.update_in_own_window(cx, |this, _, cx| {
-                if this.pane.hover_preview.generation != generation
+                if !this.pane.hover_preview.state.is_current(generation)
                     || !this.pane.holds_navigation(ticket)
                     || this.vault_root != root
                 {
                     return;
                 }
-                this.pane.hover_preview.loading = false;
+                this.pane.hover_preview.state.finish_loading();
                 match loaded {
-                    Err(error) => {
-                        this.pane.hover_preview.message =
-                            Some(format!("Preview unavailable: {error}"))
-                    }
+                    Err(error) => this
+                        .pane
+                        .hover_preview
+                        .state
+                        .set_message(format!("Preview unavailable: {error}")),
                     Ok((document, states, heading)) => {
                         let configured = preview_plugins(
                             TextView::markdown("hover-config", ""),
@@ -315,10 +280,10 @@ impl Reader {
                             );
                             state
                         });
-                        this.pane.hover_preview._subscription =
+                        this.pane.hover_preview.view._subscription =
                             Some(cx.observe(&state, |_, _, cx| cx.notify()));
-                        this.pane.hover_preview.states = states;
-                        this.pane.hover_preview.content = Some(state);
+                        this.pane.hover_preview.view.states = states;
+                        this.pane.hover_preview.view.content = Some(state);
                         if let Some(block) = heading {
                             this.land_hover(block, generation, ticket, cx);
                         }
@@ -345,11 +310,11 @@ impl Reader {
                 let done = this
                     .update(cx, |this, cx| {
                         if !this.pane.owns(ticket)
-                            || this.pane.hover_preview.generation != generation
+                            || !this.pane.hover_preview.state.is_current(generation)
                         {
                             return true;
                         }
-                        let Some(state) = this.pane.hover_preview.content.clone() else {
+                        let Some(state) = this.pane.hover_preview.view.content.clone() else {
                             return true;
                         };
                         if state
@@ -373,9 +338,10 @@ impl Reader {
                                 .preparation_status()
                                 .is_some_and(|r| r.is_err())
                         {
-                            this.pane.hover_preview.content = None;
-                            this.pane.hover_preview.message =
-                                Some("The preview could not render the requested heading.".into());
+                            this.pane.hover_preview.view.content = None;
+                            this.pane.hover_preview.state.set_message(
+                                "The preview could not render the requested heading.".into(),
+                            );
                             cx.notify();
                             return true;
                         }
@@ -397,14 +363,11 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let h = &self.pane.hover_preview;
-        if !h.visible || self.file_menu.is_some() {
-            return None;
-        }
-        let target = h.target.clone()?;
+        let target = h.state.render_target(self.file_menu.is_some())?.clone();
         let size = window.viewport_size();
         let width = px(520.).min((size.width - px(24.)).max(px(120.)));
-        let height =
-            px(if h.missing { 112. } else { 420. }).min((size.height - px(64.)).max(px(120.)));
+        let height = px(if h.state.missing() { 112. } else { 420. })
+            .min((size.height - px(64.)).max(px(120.)));
         let entity = cx.entity().downgrade();
         let title = self
             .vault
@@ -413,7 +376,7 @@ impl Reader {
             .find(|n| n.path == target.path)
             .map(|n| n.title.clone())
             .unwrap_or_else(|| target.path.clone());
-        let body = if let Some(state) = &h.content {
+        let body = if let Some(state) = &h.view.content {
             preview_plugins(
                 TextView::new(state)
                     .style(reader_fonts::text_style(cx))
@@ -426,7 +389,7 @@ impl Reader {
                     .flex_1()
                     .min_h_0(),
                 entity,
-                h.states.clone(),
+                h.view.states.clone(),
             )
             .into_any_element()
         } else {
@@ -439,15 +402,16 @@ impl Reader {
                 .p_3()
                 .text_sm()
                 .child(
-                    h.message
-                        .clone()
+                    h.state
+                        .message()
+                        .map(str::to_owned)
                         .unwrap_or_else(|| "Loading preview…".into()),
                 )
                 .into_any_element()
         };
         #[cfg(any(unix, windows))]
-        let create = h.missing.then(|| {
-            let source = h.source.clone().unwrap_or_default();
+        let create = h.state.missing().then(|| {
+            let source = h.state.source().unwrap_or_default().to_owned();
             Button::new("create-hover-note")
                 .debug_selector(|| "create-hover-note".into())
                 .label("Create note")
@@ -459,7 +423,7 @@ impl Reader {
         });
         #[cfg(not(any(unix, windows)))]
         let create = None;
-        let on_open: Option<hover_ui::Click> = (!h.missing).then(|| {
+        let on_open: Option<hover_ui::Click> = (!h.state.missing()).then(|| {
             Rc::new(cx.listener(move |this, _, window, cx| {
                 this.clear_hover(cx);
                 if this.quick_open.open {
@@ -470,18 +434,17 @@ impl Reader {
         });
         Some(hover_ui::render_hover_preview(
             hover_ui::HoverPreviewProps {
-                anchor: h.anchor,
+                anchor: h.view.anchor,
                 width,
                 height,
-                bounds: h.bounds.clone(),
+                bounds: h.view.bounds.clone(),
                 title,
-                missing: h.missing,
+                missing: h.state.missing(),
                 create,
                 on_open,
                 on_hover: Rc::new(cx.listener(|this, active: &bool, _, cx| {
-                    this.pane.hover_preview.over_preview = *active;
-                    if !active {
-                        this.defer_hover_close(cx);
+                    if let Some(token) = this.pane.hover_preview.state.hover_preview(*active) {
+                        this.defer_hover_close(token, cx);
                     }
                 })),
                 body,
@@ -504,8 +467,8 @@ fn preview_plugins(
                 let current = this
                     .pane
                     .hover_preview
-                    .target
-                    .as_ref()
+                    .state
+                    .target()
                     .map(|t| t.path.as_str())
                     .unwrap_or("");
                 if let Some(target) = resolved_target(url, &states, current) {
@@ -517,8 +480,10 @@ fn preview_plugins(
                 } else if prepared_links::external_tooltip(url).is_some() {
                     cx.open_url(url);
                 } else {
-                    this.pane.hover_preview.message =
-                        Some("This link cannot be resolved unambiguously.".into());
+                    this.pane
+                        .hover_preview
+                        .state
+                        .set_message("This link cannot be resolved unambiguously.".into());
                     cx.notify();
                 }
             });
