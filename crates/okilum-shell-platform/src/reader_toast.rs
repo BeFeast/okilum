@@ -6,59 +6,11 @@ use gpui_component::{
     button::Button, notification::Notification, IconName, Sizable as _, Theme, WindowExt,
 };
 use okilum_shell_kit::reader_chrome::reader_icon_button;
+pub use okilum_shell_kit::reader_toast::{Notice, ToastKey};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 struct Toast;
-static NEXT_TOAST: AtomicU64 = AtomicU64::new(1);
-static NEXT_NOTICE: AtomicU64 = AtomicU64::new(1);
-
-/// One occurrence of a persistent reader notice.
-///
-/// Every producer assignment mints a fresh occurrence, so two notices with the
-/// same text published by different operations stay distinguishable. Equality
-/// includes the occurrence: closing an older toast never clears a newer
-/// occurrence of the same message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Notice {
-    pub text: String,
-    occurrence: u64,
-}
-
-impl Notice {
-    pub fn new(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            occurrence: NEXT_NOTICE.fetch_add(1, Ordering::Relaxed),
-        }
-    }
-}
-
-impl std::ops::Deref for Notice {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.text
-    }
-}
-
-impl std::fmt::Display for Notice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.text)
-    }
-}
-
-impl From<String> for Notice {
-    fn from(text: String) -> Self {
-        Self::new(text)
-    }
-}
-
-impl From<&str> for Notice {
-    fn from(text: &str) -> Self {
-        Self::new(text)
-    }
-}
 
 /// Gap between the toast stack and what it stands on (the toolkit's default).
 const TOAST_GAP: Pixels = px(16.);
@@ -128,7 +80,7 @@ pub fn missing_file(path: String, window: &mut Window, cx: &mut App) {
 }
 
 pub fn error(message: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
-    let key = ("reader-error", NEXT_TOAST.fetch_add(1, Ordering::Relaxed));
+    let key = okilum_shell_kit::reader_toast::next_toast_key("reader-error");
     let message = message.into();
     let label_id = ("reader-error-toast-text", key.1);
     window.push_notification(
@@ -151,8 +103,6 @@ pub fn error(message: impl Into<SharedString>, window: &mut Window, cx: &mut App
     );
 }
 
-pub type ToastKey = (&'static str, u64);
-
 pub fn remove(key: ToastKey, window: &mut Window, cx: &mut App) {
     window.remove_notification1::<Toast>(key, cx);
 }
@@ -163,7 +113,7 @@ pub fn push(
     window: &mut Window,
     cx: &mut App,
 ) -> ToastKey {
-    let key = ("reader-toast", NEXT_TOAST.fetch_add(1, Ordering::Relaxed));
+    let key = okilum_shell_kit::reader_toast::next_toast_key("reader-toast");
     window.push_notification(
         notification
             .id1::<Toast>(key)

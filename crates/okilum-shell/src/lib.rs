@@ -705,26 +705,13 @@ struct Reader {
     deleted_notice_generation: u64,
     /// «Save the deleted note?» is open; a second navigation does not stack another.
     deleted_note_asking: bool,
-    /// The active pane's notice and the other pane's, as last shown.
-    displayed_notice: [Option<reader_toast::Notice>; 2],
-    displayed_link_click_notice: Option<reader_toast::Notice>,
-    displayed_choices: Vec<(String, Option<String>)>,
-    displayed_recovery: Option<(String, u64)>,
-    /// The «Restore unsaved edits» notice on screen, removed as soon as the
-    /// offer no longer applies (#930).
-    recovery_toast: Option<reader_toast::ToastKey>,
-    /// Bumped on every offer change; a deferred push only shows the offer it
-    /// was queued for (A → B → A cannot push A twice).
-    recovery_toast_generation: u64,
+    /// Displayed toast slots and generation guards (model in `okilum_shell_kit::reader_toast`).
+    toasts: reader_toast::ToastState,
     /// The link under the pointer, from every link hover event, stamped with
     /// the document generation so a link left behind by navigation is stale:
     /// a right-click there opens only the link's menu (#943).
     pointer_link: Option<(String, u64)>,
     read_press: Option<reader_context_menu::ReadPress>,
-    displayed_history_notice: Option<(uuid::Uuid, uuid::Uuid, String)>,
-    history_notice_generation: u64,
-    notice_generation: u64,
-    link_click_generation: u64,
     #[allow(dead_code)]
     toast_subscription: Option<Subscription>,
     /// The active document's pane-owned state (#773).

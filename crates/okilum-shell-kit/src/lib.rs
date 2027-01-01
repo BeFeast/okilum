@@ -118,6 +118,7 @@ pub mod reader_template_settings;
 pub mod reader_text_zoom;
 pub mod reader_timeline;
 pub mod reader_timeline_ui;
+pub mod reader_toast;
 pub mod reader_tree;
 pub mod reader_tree_breadcrumbs;
 pub mod reader_tree_header_toolbar_ui;
