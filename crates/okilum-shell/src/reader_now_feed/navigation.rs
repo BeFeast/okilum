@@ -1,7 +1,5 @@
 use super::*;
-pub(super) use okilum_shell_kit::now_feed_navigation::{
-    entries, group_key, Entry, Key, KeyOutcome, Navigation, RowId,
-};
+pub(super) use okilum_shell_kit::now_feed_navigation::{Key, KeyOutcome, Navigation};
 
 impl Reader {
     pub(super) fn select_feed_row(

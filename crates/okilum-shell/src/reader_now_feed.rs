@@ -6,126 +6,34 @@ mod frame_probe;
 mod navigation;
 use super::*;
 use gpui_component::WindowExt as _;
-use navigation::{Entry, Key, Navigation, RowId};
-use okilum_core::now_feed::{self, FeedOpen, LoadOutcome, PresentedItem};
-use okilum_shell_kit::{now_feed_widgets as widgets, now_ideas as ideas};
-use std::collections::BTreeMap;
+use navigation::{Key, Navigation};
+use okilum_core::now_feed::{self, FeedOpen, PresentedItem};
+use okilum_shell_kit::{
+    now_feed::{entries, group_key, Entry, RowId, State},
+    now_feed_widgets as widgets, now_ideas as ideas,
+};
 
 const FRESHNESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct Cache {
-    root: PathBuf,
-    generation: u64,
-    inflight: bool,
-    phase: Phase,
-    areas: BTreeMap<String, String>,
-    role_names: BTreeMap<String, String>,
-    freshness: Option<now_feed::SnapshotFreshness>,
+    state: State,
     freshness_timer: Option<gpui::Task<()>>,
     /// The vault whose first painted feed `frame_probe` already stamped.
     frame_traced: Option<PathBuf>,
-    warnings_open: bool,
-    targets: okilum_core::now_actions::Targets,
-    actions: actions::Actions,
     navigation: Navigation,
     pub(super) ideas: ideas::Panel,
 }
 
-#[derive(Clone, Debug, Default)]
-enum Phase {
-    #[default]
-    Idle,
-    Absent,
-    Invalid(String),
-    Ready(now_feed::NowFeed),
-}
-
-impl Cache {
-    fn covers(&self, root: &Path) -> bool {
-        self.root == root && (self.inflight || !matches!(self.phase, Phase::Idle))
-    }
-
-    fn begin(&mut self, root: &Path) -> u64 {
-        if self.root != root {
-            self.phase = Phase::Idle;
-            self.areas.clear();
-            self.role_names.clear();
-            self.freshness = None;
-            self.freshness_timer = None;
-            self.warnings_open = false;
-            self.targets = Default::default();
-            self.actions = Default::default();
-            self.navigation = Default::default();
-            self.ideas = Default::default();
-            self.root = root.to_owned();
-        }
-        self.inflight = true;
-        self.generation = self.generation.wrapping_add(1);
-        self.generation
-    }
-
-    fn accept(
-        &mut self,
-        root: &Path,
-        generation: u64,
-        loaded: now_feed::LoadedSnapshot,
-        targets: okilum_core::now_actions::Targets,
-        ideas: Option<ideas::Loaded>,
-    ) -> bool {
-        if self.root != root || self.generation != generation {
-            return false;
-        }
-        self.inflight = false;
-        self.areas = loaded.areas;
-        self.role_names = loaded.role_names;
-        self.targets = targets;
-        self.ideas.loaded = ideas;
-        if !matches!((&self.phase, &loaded.outcome),
-            (Phase::Ready(old), LoadOutcome::Ready(new)) if old == new)
-        {
-            self.actions.accept_snapshot();
-        }
-        self.freshness = match &loaded.outcome {
-            LoadOutcome::Ready(feed) => Some(now_feed::snapshot_freshness(
-                &feed.generated_at,
-                chrono::Local::now(),
-            )),
-            _ => None,
-        };
-        if !matches!(&loaded.outcome, LoadOutcome::Ready(feed) if !feed.warnings.is_empty()) {
-            self.warnings_open = false;
-        }
-        self.phase = match loaded.outcome {
-            LoadOutcome::Absent => Phase::Absent,
-            LoadOutcome::Invalid(error) => Phase::Invalid(error),
-            LoadOutcome::Ready(feed) => Phase::Ready(feed),
-        };
-        true
-    }
-
-    fn refresh_freshness(&mut self, now: chrono::DateTime<chrono::Local>) -> bool {
-        let Phase::Ready(feed) = &self.phase else {
-            return false;
-        };
-        let next = Some(now_feed::snapshot_freshness(&feed.generated_at, now));
-        if self.freshness == next {
-            return false;
-        }
-        self.freshness = next;
-        true
-    }
-}
-
 impl Reader {
     pub(super) fn now_ideas_button(&self, cx: &mut Context<Self>) -> Button {
-        let open = self.now_feed.root == self.vault_root && self.now_feed.ideas.open;
+        let open = self.now_feed.state.is_for(&self.vault_root) && self.now_feed.ideas.open;
         Button::new("now-ideas-toggle")
             .ghost()
             .xsmall()
             .label(if open { "Back to Now" } else { "Ideas" })
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.now_feed.root != this.vault_root {
+                if !this.now_feed.state.is_for(&this.vault_root) {
                     this.refresh_now_feed(cx);
                 }
                 this.now_feed.ideas.open = !open;
@@ -137,7 +45,7 @@ impl Reader {
 
     pub(super) fn render_now_ideas(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let panel = &self.now_feed.ideas;
-        if self.now_feed.root != self.vault_root || !panel.open {
+        if !self.now_feed.state.is_for(&self.vault_root) || !panel.open {
             return None;
         }
         let select = std::rc::Rc::new(cx.listener(|this, id: &Option<String>, _, cx| {
@@ -151,8 +59,8 @@ impl Reader {
         let root = self.vault_root.clone();
         let toolbar = self.now_toolbar("Ideas".into(), false, cx);
         Some(panel.render(
-            self.now_feed.inflight,
-            &self.now_feed.actions.pending_notes,
+            self.now_feed.state.inflight(),
+            &self.now_feed.state.actions.pending_notes,
             std::rc::Rc::new(move |id, window, cx| select(&id, window, cx)),
             std::rc::Rc::new(move |id, proposal, choice, window, cx| {
                 let _ = reader.update(cx, |this, cx| {
@@ -203,7 +111,7 @@ impl Reader {
                     this.now_feed.freshness_timer = None;
                     return false;
                 }
-                if this.now_feed.refresh_freshness(chrono::Local::now()) {
+                if this.now_feed.state.refresh_freshness(chrono::Local::now()) {
                     cx.notify();
                 }
                 true
@@ -219,11 +127,16 @@ impl Reader {
             self.now_feed.freshness_timer = None;
             return;
         }
-        if !force && self.now_feed.covers(&self.vault_root) {
+        if !force && self.now_feed.state.covers(&self.vault_root) {
             self.ensure_now_feed_freshness_timer(cx);
             return;
         }
-        let generation = self.now_feed.begin(&self.vault_root);
+        if !self.now_feed.state.is_for(&self.vault_root) {
+            self.now_feed.freshness_timer = None;
+            self.now_feed.navigation = Navigation::default();
+            self.now_feed.ideas = ideas::Panel::default();
+        }
+        let generation = self.now_feed.state.begin(&self.vault_root);
         let root = self.vault_root.clone();
         let ideas_selection = self
             .now_feed
@@ -244,10 +157,14 @@ impl Reader {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this
-                    .now_feed
-                    .accept(&root, generation, loaded, targets, ideas)
-                {
+                if this.now_feed.state.accept(
+                    &root,
+                    generation,
+                    loaded,
+                    targets,
+                    chrono::Local::now(),
+                ) {
+                    this.now_feed.ideas.loaded = ideas;
                     this.ensure_now_feed_freshness_timer(cx);
                     cx.notify();
                 }
@@ -257,14 +174,14 @@ impl Reader {
     }
 
     pub(super) fn now_feed_ready(&self) -> bool {
-        self.now_feed.root == self.vault_root && matches!(self.now_feed.phase, Phase::Ready(_))
+        self.now_feed.state.is_ready(&self.vault_root)
     }
 
     pub(super) fn now_feed_warning(&self) -> Option<String> {
-        match &self.now_feed.phase {
-            Phase::Invalid(error) if self.now_feed.root == self.vault_root => Some(error.clone()),
-            _ => None,
-        }
+        self.now_feed
+            .state
+            .warning(&self.vault_root)
+            .map(str::to_owned)
     }
 
     pub(super) fn can_focus_now_feed(&self) -> bool {
@@ -276,20 +193,10 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Phase::Ready(feed) = &self.now_feed.phase else {
+        let Some(presented) = self.now_feed.state.present(|| self.feed_live()) else {
             return div().into_any_element();
         };
-        let feed = feed
-            .without_answered_cases(&self.now_feed.actions.answered, &self.now_feed.actions.sent);
-        let (questions, problems) = self.feed_live();
-        let presented = now_feed::build_feed(
-            &feed,
-            &questions,
-            &problems,
-            &self.now_feed.areas,
-            &self.now_feed.role_names,
-        );
-        let (stamp, stale_warning) = match &self.now_feed.freshness {
+        let (stamp, stale_warning) = match self.now_feed.state.freshness() {
             Some(freshness) if !freshness.stamp.is_empty() => {
                 (freshness.stamp.as_str(), freshness.warning.as_ref())
             }
@@ -325,7 +232,11 @@ impl Reader {
             banners.push(self.feed_empty_state(message, stamp, cx));
             vec![Entry::Intention]
         } else {
-            navigation::entries(&presented.groups, &self.sidebar)
+            entries(
+                &presented.groups,
+                &self.sidebar.now_collapsed,
+                &self.sidebar.now_expanded,
+            )
         };
         let toolbar = self.now_toolbar(format!("Feed · snapshot {stamp}"), true, cx);
         self.trace_first_now_feed_frame(entries.len(), window, cx);
@@ -430,9 +341,9 @@ impl Reader {
         widgets::snapshot_warnings(
             banner.summary.clone(),
             banner.tooltip.clone(),
-            self.now_feed.warnings_open,
+            self.now_feed.state.warnings_open,
             cx.listener(|this, _, _, cx| {
-                this.now_feed.warnings_open = !this.now_feed.warnings_open;
+                this.now_feed.state.warnings_open = !this.now_feed.state.warnings_open;
                 cx.notify();
             }),
             cx,
@@ -462,7 +373,7 @@ impl Reader {
         let (row, expanded_store) = match entry {
             Entry::Heading(group, open) => (
                 Self::now_heading_row(
-                    &navigation::group_key(group),
+                    &group_key(group),
                     group.title.to_owned(),
                     group.count,
                     open,

@@ -9,31 +9,10 @@ use okilum_core::{
     now_actions::{Action, IdeaChoice, Receipt, Submission, Target},
 };
 use okilum_t3::projects::waiting::{Answers, Row, Source};
-use std::collections::BTreeSet;
 
 pub(super) struct InlineForm {
     pub(super) element: AnyElement,
     pub(super) field: Option<FocusHandle>,
-}
-
-#[derive(Default)]
-pub(super) struct Actions {
-    area: Option<String>,
-    pub(super) pending_notes: BTreeSet<String>,
-    pending_requests: BTreeSet<(Source, String)>,
-    pub(super) answered: BTreeSet<String>,
-    /// Feed item ids whose reply a manager accepted (#3492). Kept across
-    /// snapshots for the session: the manager, not the generator, retires them.
-    pub(super) sent: BTreeSet<String>,
-    pending_manager: BTreeSet<String>,
-    intentions: Vec<(String, String, String)>,
-}
-
-impl Actions {
-    pub(super) fn accept_snapshot(&mut self) {
-        self.answered.clear();
-        self.intentions.clear();
-    }
 }
 
 fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
@@ -62,7 +41,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<InlineForm> {
-        let target = self.now_feed.targets.cases.get(path)?;
+        let target = self.now_feed.state.targets.cases.get(path)?;
         Some(self.now_note_form(target, Action::DecideCase, item_id, window, cx))
     }
 
@@ -71,18 +50,14 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let state = &self.now_feed.actions;
+        let state = &self.now_feed.state.actions;
         let areas: Vec<_> = self
             .now_feed
+            .state
             .targets
             .areas
             .keys()
-            .map(|area| {
-                (
-                    area.clone(),
-                    now_feed::area_label(area, &self.now_feed.areas),
-                )
-            })
+            .map(|area| (area.clone(), self.now_feed.state.area_label(area)))
             .collect();
         let mut form = v_flex().id("now-intention-form").px_3().items_start();
         if !areas.is_empty() {
@@ -90,12 +65,7 @@ impl Reader {
             let root = self.vault_root.clone();
             let label = state.area.as_ref().map_or_else(
                 || "+ Intention".to_owned(),
-                |area| {
-                    format!(
-                        "+ Intention · {}",
-                        now_feed::area_label(area, &self.now_feed.areas)
-                    )
-                },
+                |area| format!("+ Intention · {}", self.now_feed.state.area_label(area)),
             );
             form = form.child(button("now-add-intention", label).dropdown_menu(
                 move |mut menu, _, _| {
@@ -105,7 +75,7 @@ impl Reader {
                             move |_, _, cx| {
                                 let _ = reader.update(cx, |this, cx| {
                                     if this.vault_root == root {
-                                        this.now_feed.actions.area = Some(area.clone());
+                                        this.now_feed.state.actions.area = Some(area.clone());
                                         cx.notify();
                                     }
                                 });
@@ -119,7 +89,7 @@ impl Reader {
         if let Some(target) = state
             .area
             .as_ref()
-            .and_then(|area| self.now_feed.targets.areas.get(area))
+            .and_then(|area| self.now_feed.state.targets.areas.get(area))
         {
             form = form.child(
                 self.now_note_form(target, Action::AddIntention, target.path(), window, cx)
@@ -149,7 +119,7 @@ impl Reader {
         };
         let root = self.vault_root.clone();
         let path = target.path().to_owned();
-        let busy = self.now_feed.actions.pending_notes.contains(&path);
+        let busy = self.now_feed.state.actions.pending_notes.contains(&path);
         let input = input(&root, &format!("{path}:{input_id}"), hint, window, cx);
         let field = input.clone();
         let reader = cx.weak_entity();
@@ -227,7 +197,13 @@ impl Reader {
             return;
         };
         let path = submission.path().to_owned();
-        if !self.now_feed.actions.pending_notes.insert(path.clone()) {
+        if !self
+            .now_feed
+            .state
+            .actions
+            .pending_notes
+            .insert(path.clone())
+        {
             return;
         }
         cx.notify();
@@ -246,13 +222,13 @@ impl Reader {
                 if this.vault_root != root || this.session_directory.as_ref() != Some(&state) {
                     return;
                 }
-                this.now_feed.actions.pending_notes.remove(&path);
+                this.now_feed.state.actions.pending_notes.remove(&path);
                 match result {
                     Ok(receipt) => {
                         if let Some(input) = input {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                         }
-                        let actions = &mut this.now_feed.actions;
+                        let actions = &mut this.now_feed.state.actions;
                         let message = match submission {
                             Submission::Standard {
                                 action: Action::DecideCase,
@@ -330,7 +306,13 @@ impl Reader {
             return;
         };
         let path = receipt.path().to_owned();
-        if !self.now_feed.actions.pending_notes.insert(path.clone()) {
+        if !self
+            .now_feed
+            .state
+            .actions
+            .pending_notes
+            .insert(path.clone())
+        {
             return;
         }
         cx.notify();
@@ -346,7 +328,7 @@ impl Reader {
                 if this.vault_root != root {
                     return;
                 }
-                let actions = &mut this.now_feed.actions;
+                let actions = &mut this.now_feed.state.actions;
                 actions.pending_notes.remove(&path);
                 match result {
                     Ok(()) => {
@@ -374,6 +356,7 @@ impl Reader {
         let questions = row.inline_questions()?;
         let busy = self
             .now_feed
+            .state
             .actions
             .pending_requests
             .contains(&(row.source.clone(), row.request_id.clone()));
@@ -467,7 +450,13 @@ impl Reader {
             return;
         };
         let key = (row.source.clone(), row.request_id.clone());
-        if !self.now_feed.actions.pending_requests.insert(key.clone()) {
+        if !self
+            .now_feed
+            .state
+            .actions
+            .pending_requests
+            .insert(key.clone())
+        {
             return;
         }
         cx.notify();
@@ -495,7 +484,7 @@ impl Reader {
                 if this.vault_root != root {
                     return;
                 }
-                this.now_feed.actions.pending_requests.remove(&key);
+                this.now_feed.state.actions.pending_requests.remove(&key);
                 match result {
                     Ok(()) => {
                         this.confirm_waiting_answer(key);
@@ -544,7 +533,12 @@ impl Reader {
             return None;
         };
         let source = self.now_manager_source(path, cx)?;
-        let busy = self.now_feed.actions.pending_manager.contains(&item.id);
+        let busy = self
+            .now_feed
+            .state
+            .actions
+            .pending_manager
+            .contains(&item.id);
         let key = format!("manager:{}", item.id);
         let field = input(&self.vault_root, &key, "Answer the manager", window, cx);
         let reader = cx.weak_entity();
@@ -601,7 +595,13 @@ impl Reader {
             reader_toast::error("Connect to T3 to answer the question", window, cx);
             return;
         };
-        if !self.now_feed.actions.pending_manager.insert(id.to_owned()) {
+        if !self
+            .now_feed
+            .state
+            .actions
+            .pending_manager
+            .insert(id.to_owned())
+        {
             return;
         }
         cx.notify();
@@ -624,10 +624,10 @@ impl Reader {
                 if this.vault_root != root {
                     return;
                 }
-                this.now_feed.actions.pending_manager.remove(&id);
+                this.now_feed.state.actions.pending_manager.remove(&id);
                 match result {
                     Ok(_) => {
-                        this.now_feed.actions.sent.insert(id);
+                        this.now_feed.state.actions.sent.insert(id);
                         reader_toast::transient(format!("Sent to {project} manager"), window, cx);
                     }
                     Err(error) => reader_toast::error(format!("Send failed: {error}"), window, cx),
