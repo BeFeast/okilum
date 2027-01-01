@@ -36,6 +36,7 @@ pub mod lucide;
 pub mod macos_cli;
 pub mod new_project_dialog;
 pub mod note_paste_settings;
+pub mod now_feed;
 pub mod now_feed_navigation;
 pub mod now_feed_widgets;
 pub mod now_ideas;

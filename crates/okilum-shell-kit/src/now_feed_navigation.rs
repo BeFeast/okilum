@@ -1,30 +1,9 @@
 //! Keyboard navigation model for the unified Now feed (#3296, epic #3241).
-use crate::reader_sidebar;
+use crate::now_feed::{Entry, RowId};
 use crate::tree_typeahead::{find_label_match, printable_key_text, Typeahead};
 use gpui::{FocusHandle, Keystroke, ScrollHandle};
-use okilum_core::now_feed::{FeedOpen, PresentedGroup, PresentedItem, PresentedRow};
+use okilum_core::now_feed::FeedOpen;
 use std::time::Instant;
-
-const HIDDEN_KEY: &str = "feed-waiting-hidden";
-
-#[derive(Clone, PartialEq, Eq)]
-pub enum RowId {
-    Section(String),
-    Item(String),
-}
-
-pub enum Entry<'a> {
-    Heading(&'a PresentedGroup, bool),
-    Fold(&'a str, usize, bool),
-    Item(&'a PresentedItem, String, &'static str),
-    Label(&'a str),
-    Intention,
-    Hidden {
-        count: usize,
-        expandable: bool,
-        open: bool,
-    },
-}
 
 pub struct Stop {
     pub id: RowId,
@@ -215,89 +194,7 @@ impl Navigation {
     }
 }
 
-pub fn entries<'a>(
-    groups: &'a [PresentedGroup],
-    sidebar: &reader_sidebar::State,
-) -> Vec<Entry<'a>> {
-    let mut entries = Vec::new();
-    for group in groups {
-        let key = group_key(group);
-        let open = !sidebar.now_collapsed.contains(&key);
-        entries.push(Entry::Heading(group, open));
-        if !open {
-            continue;
-        }
-        if group.id == "available" {
-            entries.push(Entry::Intention);
-        }
-        for section in &group.sections {
-            entries.extend(section.title.map(Entry::Label));
-            for row in &section.rows {
-                match row {
-                    PresentedRow::Item(item) => {
-                        entries.push(Entry::Item(item, key.clone(), "now-feed-row"));
-                    }
-                    PresentedRow::Fold {
-                        project,
-                        count,
-                        items,
-                    } => {
-                        let key = fold_key(project);
-                        let open = sidebar.now_expanded.contains(&key);
-                        entries.push(Entry::Fold(project, *count, open));
-                        if open {
-                            entries.extend(
-                                items
-                                    .iter()
-                                    .map(|item| Entry::Item(item, key.clone(), "now-feed-row")),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        if group.id == "waiting" && group.hidden_count > 0 {
-            let expandable = !group.hidden.is_empty();
-            let open = expandable && sidebar.now_expanded.contains(HIDDEN_KEY);
-            if open {
-                entries.extend(
-                    group
-                        .hidden
-                        .iter()
-                        .map(|item| Entry::Item(item, HIDDEN_KEY.to_owned(), "now-feed-hidden")),
-                );
-            }
-            entries.push(Entry::Hidden {
-                count: group.hidden_count,
-                expandable,
-                open,
-            });
-        }
-    }
-    entries
-}
-
-pub fn group_key(group: &PresentedGroup) -> String {
-    format!("feed-{}", group.id)
-}
-
-fn fold_key(project: &str) -> String {
-    format!("feed-fold-{project}")
-}
-
 impl Entry<'_> {
-    pub fn id(&self) -> Option<RowId> {
-        match self {
-            Self::Heading(group, _) => Some(RowId::Section(group_key(group))),
-            Self::Fold(project, ..) => Some(RowId::Section(fold_key(project))),
-            Self::Item(item, ..) => Some(RowId::Item(item.id.clone())),
-            Self::Hidden {
-                expandable: true, ..
-            } => Some(RowId::Section(HIDDEN_KEY.to_owned())),
-            _ => None,
-        }
-    }
-
     pub fn stop(&self, child_index: usize) -> Option<Stop> {
         let id = self.id()?;
         let (label, action) = match self {
