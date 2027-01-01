@@ -5,8 +5,12 @@
 //! runs then instead of after the window opened. It holds no note: whatever
 //! asks for the first window (the saved session, `--vault`, or a link that
 //! arrives from the system) picks its own note from the prepared vault.
+use crate::diagnostic_trace::Trace;
 use crate::reader_cache::{self, validate_external_cache};
-use okilum_core::vault::{warm::StartupSnapshot, Vault};
+use okilum_core::vault::{
+    warm::{StartupSnapshot, SNAPSHOT_FILE},
+    Note, Vault,
+};
 use okilum_shell_kit::reader_tree;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,9 +29,63 @@ pub struct Warm {
     pub snapshot: StartupSnapshot,
     pub vault: Vault,
     pub tree: Box<reader_tree::Listing>,
+    pub quick_open_inventory: Vec<Note>,
     pub lease: Option<Arc<reader_cache::Lease>>,
     root: PathBuf,
     base: PathBuf,
+}
+
+pub fn read_snapshot(base: &Path, root: &Path, trace: Option<&Trace>) -> Option<StartupSnapshot> {
+    validate_external_cache(base, root).ok()?;
+    let _phase = trace.map(|trace| trace.phase("startup_snapshot_load"));
+    let result = StartupSnapshot::load(base, root);
+    if let Some(trace) = trace {
+        trace.event(
+            "warm_cache",
+            serde_json::json!({
+                "found": result.is_ok(),
+                "reason": result.as_ref().err().map(|error| format!("{error:#}")),
+                "startup_bytes": std::fs::metadata(base.join("reader-startup.json")).ok().map(|metadata| metadata.len()),
+                "source_bank_bytes": std::fs::metadata(base.join(SNAPSHOT_FILE)).ok().map(|metadata| metadata.len()),
+            }),
+        );
+    }
+    result.ok()
+}
+
+pub fn prepare_inventory(
+    root: &Path,
+    selection: Option<&str>,
+    snapshot: Option<&StartupSnapshot>,
+    preloaded: Option<(Vault, Vec<Note>)>,
+    trace: Option<&Trace>,
+) -> (Vault, Option<Vec<Note>>) {
+    let phase = trace.map(|trace| trace.phase("cached_inventory_construct"));
+    let (mut vault, inventory) = match preloaded {
+        Some((vault, inventory)) => (vault, Some(inventory)),
+        None => (
+            snapshot.map(StartupSnapshot::vault).unwrap_or_else(|| {
+                Vault::before_inventory(
+                    root,
+                    selection.filter(|note| !note.is_empty()).map(str::to_owned),
+                )
+            }),
+            None,
+        ),
+    };
+    vault.root = root.to_owned();
+    drop(phase);
+    let inventory = vault.inventory_scanned.then(|| {
+        inventory.unwrap_or_else(|| {
+            let _phase = trace.map(|trace| trace.phase("cached_quick_open_inventory"));
+            quick_open_inventory(&vault)
+        })
+    });
+    (vault, inventory)
+}
+
+fn quick_open_inventory(vault: &Vault) -> Vec<Note> {
+    okilum_core::quick_open::inventory(vault.notes.iter().cloned(), &vault.entries)
 }
 
 struct Slot {
@@ -102,10 +160,12 @@ impl Warm {
         let snapshot = StartupSnapshot::load(&base, &root).ok()?;
         let vault = snapshot.vault();
         let tree = Box::new(reader_tree::Listing::new(&vault.entries));
+        let quick_open_inventory = quick_open_inventory(&vault);
         Some(Self {
             snapshot,
             vault,
             tree,
+            quick_open_inventory,
             lease,
             root,
             base,
@@ -157,6 +217,7 @@ mod tests {
         let vault = fixture.path().canonicalize().unwrap().join("vault");
         std::fs::create_dir(&vault).unwrap();
         std::fs::write(vault.join("a.md"), "# A").unwrap();
+        std::fs::write(vault.join("attachment.txt"), "Attachment").unwrap();
         let base = fixture.path().join("cache");
         let spawn = |root: &Path| {
             super::spawn(root, &base, |root, base| {
@@ -183,6 +244,12 @@ mod tests {
             .finish(&vault, &base)
             .expect("a saved vault is ready for its first window");
         assert!(warm.vault.entries.iter().any(|entry| entry.path == "a.md"));
+        let quick_open_paths: Vec<_> = warm
+            .quick_open_inventory
+            .iter()
+            .map(|note| note.path.as_str())
+            .collect();
+        assert_eq!(quick_open_paths, ["a.md", "attachment.txt"]);
         // Another vault, or this one with another cache, reads for itself.
         let other = fixture.path().join("other");
         assert!(spawn(&vault).unwrap().finish(&other, &base).is_none());

@@ -4709,6 +4709,29 @@ fn file_identity(path: &Path) -> (u64, std::time::SystemTime, Vec<u8>) {
     )
 }
 
+#[test]
+fn warm_quick_open_inventory_is_prepared_before_ui_delivery() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("vault");
+    let cache = fixture.path().join("cache");
+    warm_tail_fixture(&root, 12);
+    let root = root.canonicalize().unwrap();
+    let cold = warm_tail_launch(&root, &cache, fixture.path().join("cold"));
+    assert!(phase_ms(&cold.events, "cached_quick_open_inventory").is_none());
+
+    let warm = warm_tail_launch(&root, &cache, fixture.path().join("warm"));
+    let ready = warm.events.iter().position(|event| {
+        event["phase"] == "first_worker_ready"
+            && event["details"]["warm"] == true
+            && event["details"]["notes"] == 13
+    });
+    let ready = ready.expect("the cached vault must reach first worker publication");
+    assert!(
+        phase_ms(&warm.events[..ready], "cached_quick_open_inventory").is_some(),
+        "build the warm name inventory before handing the document to the UI"
+    );
+}
+
 /// #652: an unchanged warm relaunch publishes identical Ready data without
 /// rewriting the source bank; a changed note still rewrites it.
 #[test]
