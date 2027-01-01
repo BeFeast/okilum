@@ -473,13 +473,15 @@ def same_program(path, executable):
 
 
 class SyncHelpers:
-    """The Sync helpers started from `executables`: the installed bundle and the
+    """The launchd helpers started from `executables`: the installed bundle and the
     copies this Sprint keeps of it. A process belongs here only by the kernel's
     path and its owner. A name alone makes the answer unknown, never a match."""
 
     def __init__(self, kernel, uid, executables):
         self.kernel, self.uid, self.executables = kernel, uid, executables
         self.name = os.path.basename(executables[0])
+        self.label = ('New draft shortcut helper' if self.name == 'okilum-draft-shortcut'
+                      else 'Sync helper')
 
     def named_like_helper(self, name):
         # The kernel may cut a name: 15 characters on Linux, 16 in pbi_comm.
@@ -556,7 +558,7 @@ class SyncHelpers:
         for pid, start in captured:
             state = self.state(pid, start)
             if state == 'running':
-                print(f'Sync helper (pid {pid}) still runs the replaced binary; '
+                print(f'{self.label} (pid {pid}) still runs the replaced binary; '
                       'SIGTERM so launchd restarts it from the new bundle.', flush=True)
                 # Checked again right before the signal: a reused pid is never signalled.
                 state = self.state(pid, start)
@@ -572,7 +574,7 @@ class SyncHelpers:
                     continue
             if state != 'gone':
                 left = True
-                print(f'WARNING: Sync helper (pid {pid}): unknown whether it is still the replaced one; '
+                print(f'WARNING: {self.label} (pid {pid}): unknown whether it is still the replaced one; '
                       f'not signalled ({state}).')
         deadline = time.monotonic() + wait
         while True:
@@ -582,8 +584,8 @@ class SyncHelpers:
             time.sleep(0.2)
         for pid, _ in signalled:
             left = True
-            print(f'WARNING: Sync helper (pid {pid}) still runs {wait}s after SIGTERM; '
-                  'left running, no SIGKILL (it would orphan its Sync runtime).')
+            print(f'WARNING: {self.label} (pid {pid}) still runs {wait}s after SIGTERM; '
+                  'left running, no SIGKILL.')
         return not left
 
     def restart(self, snapshot, target, stop_wait, confirm_wait):
@@ -597,10 +599,10 @@ class SyncHelpers:
             if len(entry) == 4 and self.state(int(entry[2]), entry[3]) == 'gone':
                 ended = True
                 continue
-            print('WARNING: Sync helper: unknown whether one runs from the replaced bundle; '
+            print(f'WARNING: {self.label}: unknown whether one runs from the replaced bundle; '
                   f'nothing was signalled for it: {entry[1]}.')
         if not entries:
-            print('Sync helper: none ran from the replaced bundle.')
+            print(f'{self.label}: none ran from the replaced bundle.')
         if captured:
             ended = ended or all(self.state(*entry) == 'gone' for entry in captured)
             if not self.stop(captured, stop_wait):
@@ -608,19 +610,19 @@ class SyncHelpers:
         elif not ended:
             return
         if ended:
-            print('Sync helper: the replaced one had already ended.')
+            print(f'{self.label}: the replaced one had already ended.')
         # The app or launchd may have started the new one already. Otherwise start it
         # now rather than after launchd's 30 s throttle.
         if self.report_new(captured):
             return
-        if captured and not kickstart(target):
+        if captured and not kickstart(target, label=self.label):
             return
         self.confirm(captured, confirm_wait)
 
     def report_new(self, captured):
         for kind, pid, start, path in (entry for entry in self.find() if entry[0] == 'helper'):
             if (int(pid), start) not in captured and same_program(path, self.executables[0]):
-                print(f'Sync helper: pid {pid} runs from the new bundle ({path}).')
+                print(f'{self.label}: pid {pid} runs from the new bundle ({path}).')
                 return True
         return False
 
@@ -635,7 +637,7 @@ class SyncHelpers:
             return
         seen = '; '.join(f'pid {entry[1]} runs {entry[3]}' for entry in self.find()
                          if entry[0] == 'helper' and (int(entry[1]), entry[2]) not in captured)
-        print(f'WARNING: Sync helper: none seen running from the new bundle within {wait}s'
+        print(f'WARNING: {self.label}: none seen running from the new bundle within {wait}s'
               f'{" (" + seen + ")" if seen else ""}; launchd may still start it.')
 
 
@@ -643,7 +645,7 @@ def parse_helpers(snapshot):
     return [line.split('\t') for line in snapshot.splitlines() if line]
 
 
-def kickstart(target, wait=5):
+def kickstart(target, wait=5, label="Sync helper"):
     """Ask launchd to start the agent now. True unless launchctl reported a failure.
     launchctl can hang and ignore SIGTERM, so only this command itself is killed."""
     command = f'launchctl kickstart {target}'
@@ -651,7 +653,7 @@ def kickstart(target, wait=5):
         process = subprocess.Popen(['launchctl', 'kickstart', target], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     except OSError as error:
-        print(f'WARNING: Sync helper restart request failed: {command}: {error}')
+        print(f'WARNING: {label} restart request failed: {command}: {error}')
         return False
     try:
         output, _ = process.communicate(timeout=wait)
@@ -660,13 +662,13 @@ def kickstart(target, wait=5):
         with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=1)
         print(f"WARNING: {command} did not answer within {wait} s; "
-              "the Sync helper may start only after launchd's 30 s throttle.")
+              f"the {label} may start only after launchd's 30 s throttle.")
         return True
     if process.returncode != 0:
-        print(f'WARNING: Sync helper restart request failed: {command} exit {process.returncode}: '
+        print(f'WARNING: {label} restart request failed: {command} exit {process.returncode}: '
               + ' '.join(output.split()))
         return False
-    print(f'Sync helper: {command} exit 0.')
+    print(f'{label}: {command} exit 0.')
     return True
 
 
@@ -1668,7 +1670,7 @@ recheck_before_swap() {
     other_rc=0; check_no_other_running_instances || other_rc=$?
     if ((other_rc == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi
     ((other_rc == 0)) || return "$other_rc"
-    snapshot_sync_helper
+    snapshot_bundle_helpers
     if ! python3 "$reporter" --sparkle-quiet "$app"; then
         echo 'Sprint deferred: Sparkle installer appeared during the pre-swap visual check or process list is unavailable.'
         return "$SPRINT_DEFERRED"
@@ -1969,7 +1971,10 @@ SYNC_HELPER=okilum-sync-supervisor
 SYNC_HELPER_LABEL=com.befeast.okilum.sync
 SYNC_HELPER_WAIT=${OKILUM_SPRINT_SYNC_HELPER_WAIT:-15}
 SYNC_HELPER_CONFIRM_WAIT=${OKILUM_SPRINT_SYNC_HELPER_CONFIRM_WAIT:-10}
-old_sync_helper=      # snapshot_sync_helper
+old_sync_helper=
+DRAFT_HELPER=okilum-draft-shortcut
+DRAFT_HELPER_LABEL=com.befeast.okilum.draft-shortcut
+old_draft_helper=
 CLOSED_BY_SPRINT=0    # stays 1 until Okilum is open again: reopen_closed_app
 APP_ACTIVITY=unknown
 APP_IDLE=0
@@ -2124,7 +2129,7 @@ stop_installed_app() {
     for ((attempt=0; ; attempt+=step)); do
         if ((attempt % 5 == 0)); then remember_sparkle_installer || return $?; fi
         # This wait can last for hours, and the user may quit at any time.
-        if ((attempt && attempt % 60 == 0)); then snapshot_sync_helper; fi
+        if ((attempt && attempt % 60 == 0)); then snapshot_bundle_helpers; fi
         if ! live=$(live_identities "$captured" okilum); then
             echo 'Sprint deferred: process list unavailable; Okilum was not sent Quit.'
             return "$SPRINT_DEFERRED"
@@ -2145,7 +2150,7 @@ stop_installed_app() {
         printf 'Okilum activity: %s, idle %ss; asking Okilum to quit.\n' "$APP_ACTIVITY" "$APP_IDLE"
     fi
     CLOSED_BY_SPRINT=1
-    snapshot_sync_helper
+    snapshot_bundle_helpers
     # The path form targets this bundle, not a QA copy with the same bundle ID.
     if ! reply=$(osascript -e "if application \"$app\" is running then" \
             -e 'with timeout of 10 seconds' -e "tell application \"$app\" to quit" \
@@ -2211,36 +2216,46 @@ close_for_replacement() {
 # The restart waits until the launch outcome is settled. Before that a failed
 # check brings the previous bundle back, and its helper must still be running:
 # one restarted from the rejected build would go on running a deleted file.
-sync_helper_executables() {
-    local bundle
+bundle_helper() {
+    local name=$1 bundle executables=()
+    shift
     for bundle in "$app" "${backup:-}" "${staged_next:-}"; do
-        if [[ -n $bundle ]]; then printf '%s\n' "$bundle/Contents/MacOS/$SYNC_HELPER"; fi
+        if [[ -n $bundle ]]; then executables+=("$bundle/Contents/MacOS/$name"); fi
     done
+    python3 "$reporter" --sync-helper "$@" "${executables[@]}"
 }
-# $1 = find with the snapshot so far, or restart with a snapshot (see the reporter).
-sync_helper() {
-    local executables=() line
-    while IFS= read -r line; do executables+=("$line"); done < <(sync_helper_executables)
-    python3 "$reporter" --sync-helper "$@" ${executables[@]+"${executables[@]}"}
+# Taken before Quit and renewed before the swap. Keep known live processes
+# when their executable disappears during a Sparkle update.
+snapshot_bundle_helper() {
+    local name=$1 variable=$2 found known newline=$'\n'
+    local unreadable=$'unknown\tthe process list could not be read'
+    known=${!variable}
+    if found=$(bundle_helper "$name" find "$known"); then
+        printf -v "$variable" '%s' "$found"
+    elif [[ $known != *"$unreadable"* ]]; then
+        printf -v "$variable" '%s' "${known:+$known$newline}$unreadable"
+    fi
 }
-# Taken before Okilum is asked to quit and again right before the swap, because
-# a prepared Sparkle update replaces the bundle in between and deletes the
-# helper's file (27.12). A helper of the last snapshot stays in the new one only
-# as the same live process, so the snapshot can be renewed any number of times:
-# what ended is dropped, and what the app started since is found by its path.
-# An unreadable process list is no reason to keep the old Okilum, but it is not
-# "none". What was known stays: every process is checked again before a signal.
 snapshot_sync_helper() {
-    local found newline=$'\n' unreadable=$'unknown\tthe process list could not be read'
-    if found=$(sync_helper find "$old_sync_helper"); then
-        old_sync_helper=$found
-    elif [[ $old_sync_helper != *"$unreadable"* ]]; then
-        old_sync_helper="${old_sync_helper:+$old_sync_helper$newline}$unreadable"
+    snapshot_bundle_helper "$SYNC_HELPER" old_sync_helper
+}
+snapshot_bundle_helpers() {
+    snapshot_sync_helper
+    if [[ -x ${staged_next:-}/Contents/MacOS/$DRAFT_HELPER &&
+          -f ${staged_next:-}/Contents/Library/LaunchAgents/$DRAFT_HELPER_LABEL.plist ]]; then
+        snapshot_bundle_helper "$DRAFT_HELPER" old_draft_helper
     fi
 }
 restart_old_sync_helper() {
-    sync_helper restart "$1" "gui/$(id -u)/$SYNC_HELPER_LABEL" "$SYNC_HELPER_WAIT" "$SYNC_HELPER_CONFIRM_WAIT" ||
+    bundle_helper "$SYNC_HELPER" restart "$1" "gui/$(id -u)/$SYNC_HELPER_LABEL" \
+        "$SYNC_HELPER_WAIT" "$SYNC_HELPER_CONFIRM_WAIT" ||
         echo 'WARNING: Sync helper: unknown whether one runs from the replaced bundle; the check failed.'
+}
+restart_old_draft_helper() {
+    [[ -n $old_draft_helper && -x $app/Contents/MacOS/$DRAFT_HELPER &&
+       -f $app/Contents/Library/LaunchAgents/$DRAFT_HELPER_LABEL.plist ]] || return 0
+    bundle_helper "$DRAFT_HELPER" restart "$old_draft_helper" "gui/$(id -u)/$DRAFT_HELPER_LABEL" \
+        "$SYNC_HELPER_WAIT" "$SYNC_HELPER_CONFIRM_WAIT"
 }
 finish_heavy_build() {
     if ((heavy_build_active)); then
@@ -2665,7 +2680,7 @@ emit_sprint_event ready
 # every step checks its own status.
 prepare_replacement() {
     local other_rc closed remaining
-    snapshot_sync_helper
+    snapshot_bundle_helpers
     # Recheck for any other running Okilum instance (including a relocated copy started during the build).
     other_rc=0; check_no_other_running_instances || other_rc=$?
     if ((other_rc == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi
@@ -2695,8 +2710,8 @@ prepare_replacement() {
     other_rc=0; check_no_other_running_instances || other_rc=$?
     if ((other_rc == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi
     ((other_rc == 0)) || return "$other_rc"
-    # Renew the snapshot of the running Sync helper before publishing the atomic swap.
-    snapshot_sync_helper
+    # Renew the snapshots of the running helpers before publishing the atomic swap.
+    snapshot_bundle_helpers
     if ! python3 "$reporter" --sparkle-quiet "$app"; then
         echo 'Sprint deferred: Sparkle installer appeared before the swap or process list is unavailable.'
         return "$SPRINT_DEFERRED"
@@ -2787,6 +2802,8 @@ install_ready=0
 # here can fail a Sprint that is already installed.
 restart_old_sync_helper "$old_sync_helper" ||
     echo 'WARNING: Sync helper: the restart did not finish; Okilum stays installed.'
+restart_old_draft_helper ||
+    echo 'WARNING: New draft shortcut helper: the restart did not finish; Okilum stays installed.'
 write_context
 cp "$context" "$root/sprint-context.json"
 if ! sprint_no_launch; then emit_sprint_event installed; fi

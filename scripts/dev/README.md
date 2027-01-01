@@ -117,10 +117,10 @@ What it does:
    Sprint notes the helper before it asks Okilum to quit and again before the
    swap, because a prepared Sparkle update can replace the bundle in between.
    The log then names the helper that runs from the new bundle, or says
-   `unknown` when the process could not be identified. A running New draft
-   shortcut helper (`okilum-draft-shortcut`) is not restarted: it keeps the
-   shortcut and opens the app at the same path, but runs its old code until the
-   next login or until the shortcut is turned off and on in Settings.
+   `unknown` when the process could not be identified. Sprint also restarts a
+   running New draft shortcut helper (`okilum-draft-shortcut`) once the launch
+   outcome is settled and the installed bundle provides the helper. It uses the
+   existing launchd registration, preserving the shortcut setting and approval.
 5. **One registered app:** the staged and previous bundles live in
    `staging.noindex`, which Spotlight does not index, and are unregistered from
    LaunchServices. Any other registered `com.befeast.okilum` bundle (copies left

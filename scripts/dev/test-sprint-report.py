@@ -1192,8 +1192,8 @@ exit {result}
         writable = script.index('check_target_writable "$app" || exit 1\n    stage_next_bundle')
         close = script.index('closed=0; close_for_replacement || closed=$?')
         installer = script.index('--wait-for-sparkle "$app" "$sparkle_seen"')
-        snapshot = script.index('swap.\n    snapshot_sync_helper\n')
-        first = script.index('prepare_replacement() {\n    local other_rc closed remaining\n    snapshot_sync_helper\n')
+        snapshot = script.index('swap.\n    snapshot_bundle_helpers\n')
+        first = script.index('prepare_replacement() {\n    local other_rc closed remaining\n    snapshot_bundle_helpers\n')
         self.assertLess(first, close)
         swap = script.index('swap_sprint_bundle\nprintf')
         restart = script.index('# Only now: rollback is disarmed.')
@@ -1690,7 +1690,9 @@ case "$*" in
     'build '*'-p okilum-sync-supervisor')
         if [[ -e $HOME/sleeper ]]; then cp "$HOME/sleeper" "$profile/okilum-sync-supervisor"
         else touch "$profile/okilum-sync-supervisor"; fi ;;
-    'build '*'-p okilum-draft-shortcut') echo draft-helper > "$profile/okilum-draft-shortcut" ;;
+    'build '*'-p okilum-draft-shortcut')
+        if [[ -e $HOME/draft-sleeper ]]; then cp "$HOME/sleeper" "$profile/okilum-draft-shortcut"
+        else echo draft-helper > "$profile/okilum-draft-shortcut"; fi ;;
     'run '*bundled_plist*) touch "${!#}/sync.plist" ;;
     'run '*macos_app_icon*) mkdir -p "${!#}" ;;
     *) exit 99 ;;
@@ -2047,6 +2049,40 @@ exec {shlex.quote(sys.executable)} "$@"
             outer = calls.index(f'--force --options runtime --sign {identity} {stage}')
             self.assertLess(signed, outer, calls)
             self.assertLess(outer, calls.index(f'--verify --deep --strict {stage}'), calls)
+
+    def test_sprint_restarts_the_running_draft_helper_from_the_new_bundle(self):
+        with self.sprint_flow() as (home, app, _, run), self.native_processes(home) as start:
+            (home / 'app-open').unlink()
+            (home / 'draft-sleeper').touch()
+            (home / 'bin/launchctl').write_text(LAUNCHCTL.replace(LAUNCHD_NAME, self.DRAFT_HELPER))
+            old = start(app / self.DRAFT_HELPER, self.DRAFT_HELPER)
+            result = run(no_launch=True)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn('New draft shortcut helper: launchctl kickstart', output)
+            self.assertEqual(old.wait(timeout=5), -signal.SIGTERM, output)
+            self.assertRegex((home / 'launchctl-calls').read_text(),
+                             r'^kickstart gui/\d+/com\.befeast\.okilum\.draft-shortcut\n$')
+            self.assertLess(output.index('launch check deferred'), output.index('SIGTERM so launchd'))
+            new = (home / 'launchd-pids').read_text().strip()
+            self.assertIn(f'New draft shortcut helper: pid {new} runs from the new bundle ({app / self.DRAFT_HELPER}).',
+                          output)
+
+    def test_deferred_install_and_rollback_leave_the_running_draft_helper_alone(self):
+        for rollback in (False, True):
+            with self.subTest(rollback=rollback), self.sprint_flow() as (home, app, _, run), \
+                    self.native_processes(home) as start:
+                (home / 'bin/launchctl').write_text(LAUNCHCTL.replace(LAUNCHD_NAME, self.DRAFT_HELPER))
+                old = start(app / self.DRAFT_HELPER, self.DRAFT_HELPER)
+                if rollback:
+                    (home / 'app-open').unlink()
+                    (home / 'broken-launch').touch()
+                result = run()
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1 if rollback else 75, output)
+                self.assertEqual((app / 'Contents/marker').read_text(), 'installed-100')
+                self.assertIsNone(old.poll(), output)
+                self.assertFalse((home / 'launchctl-calls').exists(), output)
 
     def test_missing_draft_shortcut_file_stops_before_the_install(self):
         for name in (self.DRAFT_HELPER, self.DRAFT_PLIST):
