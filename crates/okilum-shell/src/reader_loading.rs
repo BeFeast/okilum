@@ -12,6 +12,7 @@ const MAX_MEMORY_SEARCH_BYTES: usize = 128 * 1024 * 1024;
 const HISTORY_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 use loading_ui::{warm_phase_needs_progress, warm_publish_needs_progress};
 use okilum_shell_kit::load_failure::{Action, LoadFailure, LOCATION_UNAVAILABLE};
+use okilum_shell_platform::startup_vault;
 use okilum_shell_text::reader_loading_ui as loading_ui;
 use okilum_shell_viewers::reader_folder_listing::{preparation_warning, quick_vault};
 
@@ -525,35 +526,26 @@ fn prepare_first_existing_document(
             serde_json::json!({ "used": warm.is_some() }),
         );
     }
-    let (warm, warm_vault, tree, quick_open_inventory) = match warm {
+    let (warm, preloaded, tree) = match warm {
         Some(warm) => {
             scoped_opts.cache_lease = warm.lease;
             (
                 Some(warm.snapshot),
-                Some(warm.vault),
+                Some((warm.vault, warm.quick_open_inventory)),
                 Some(warm.tree),
-                Some(warm.quick_open_inventory),
             )
         }
-        None => (None, None, None, None),
+        None => (None, None, None),
     };
-    if opts.index_dir.is_none() {
-        if let Some(root) = &candidate_root {
-            scoped_opts.cache_lease = acquire_cache_lease(root, &scoped_opts);
-        }
+    if let (None, Some(root)) = (&opts.index_dir, &candidate_root) {
+        scoped_opts.cache_lease = acquire_cache_lease(root, &scoped_opts);
     }
     let opts = &scoped_opts;
-    let snapshot = warm.or_else(|| candidate_root.as_ref().and_then(|root| {
-        let base = reader_open::cache_path_for(root, opts)
-            .ok()?;
-        validate_external_cache(&base, root).ok()?;
-        let _phase = opts.diagnostics.as_ref().map(|trace| trace.phase("startup_snapshot_load"));
-        let result = okilum_core::vault::warm::StartupSnapshot::load(&base, root);
-        if let Some(trace) = &opts.diagnostics {
-            trace.event("warm_cache", serde_json::json!({ "found": result.is_ok(), "reason": result.as_ref().err().map(|error| format!("{error:#}")), "startup_bytes": std::fs::metadata(base.join("reader-startup.json")).ok().map(|m| m.len()), "source_bank_bytes": std::fs::metadata(base.join(okilum_core::vault::warm::SNAPSHOT_FILE)).ok().map(|m| m.len()) }));
-        }
-        result.ok()
-    }));
+    let snapshot = warm.or_else(|| {
+        let root = candidate_root.as_deref()?;
+        let base = reader_open::cache_path_for(root, opts).ok()?;
+        startup_vault::read_snapshot(&base, root, opts.diagnostics.as_ref())
+    });
     let cached_primary = candidate_root
         .as_ref()
         .and_then(|root| {
@@ -656,29 +648,13 @@ fn prepare_first_existing_document(
             rel
         }
     });
-    let inventory_phase = opts
-        .diagnostics
-        .as_ref()
-        .map(|trace| trace.phase("cached_inventory_construct"));
-    let mut vault = warm_vault
-        .or_else(|| snapshot.as_ref().map(|snapshot| snapshot.vault()))
-        .unwrap_or_else(|| {
-            Vault::before_inventory(
-                &intent.root,
-                selected.iter().filter(|rel| !rel.is_empty()).cloned(),
-            )
-        });
-    vault.root = intent.root.clone();
-    drop(inventory_phase);
-    let quick_open_inventory = vault.inventory_scanned.then(|| {
-        quick_open_inventory.unwrap_or_else(|| {
-            let _phase = opts
-                .diagnostics
-                .as_ref()
-                .map(|trace| trace.phase("cached_quick_open_inventory"));
-            okilum_core::quick_open::inventory(vault.notes.iter().cloned(), &vault.entries)
-        })
-    });
+    let (vault, quick_open_inventory) = startup_vault::prepare_inventory(
+        &intent.root,
+        selected.as_deref(),
+        snapshot.as_ref(),
+        preloaded,
+        opts.diagnostics.as_ref(),
+    );
     if let Some(trace) = &opts.diagnostics {
         trace.event("primary_selection", serde_json::json!({ "path": selected, "cached": selected.as_ref().is_some_and(|path| snapshot.as_ref().and_then(|s| s.source(path)).is_some()) }));
     }
