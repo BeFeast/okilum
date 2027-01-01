@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep a Linux desktop on the newest Okilum beta with consent to quit.
+"""Auto-install the Linux Okilum beta after a 15-second prompt, with Cancel deferring for 1 hour.
 
 Run by a systemd --user timer (scripts/dev/systemd/okilum-beta-deliver.*) every
 few minutes inside the graphical session. One run:
@@ -700,29 +700,29 @@ def prompt_window():
 def open_prompt(build, command=None, countdown=15):
     if command is None:
         command = [sys.executable, '-I', str(Path(__file__).resolve()), '--prompt-window']
-    child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
+    # Keep GTK diagnostics off the protocol pipes and close the file on every exit.
+    with tempfile.TemporaryFile() as stderr:
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+        child.prompt_stderr = stderr
         try:
-            child.stdin.write((json.dumps(prompt_spec(build, countdown=countdown)) + '\n').encode('utf-8'))
-            child.stdin.flush()
-        except BrokenPipeError:
-            pass
-        yield child
-    finally:
-        # Only the overlay subprocess is terminated. Okilum has its own quit path.
-        child.terminate()
-        try:
-            child.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
-        with contextlib.suppress(BrokenPipeError, OSError):
-            child.stdin.close()
-        with contextlib.suppress(OSError):
-            child.stdout.close()
-        if child.stderr is not None:
+            try:
+                child.stdin.write((json.dumps(prompt_spec(build, countdown=countdown)) + '\n').encode('utf-8'))
+                child.stdin.flush()
+            except BrokenPipeError:
+                pass
+            yield child
+        finally:
+            # Only the overlay subprocess is terminated. Okilum has its own quit path.
+            child.terminate()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+            with contextlib.suppress(BrokenPipeError, OSError):
+                child.stdin.close()
             with contextlib.suppress(OSError):
-                child.stderr.close()
+                child.stdout.close()
 
 
 def prompt_failure_detail(child, wait_exit_s=0.2):
@@ -736,16 +736,16 @@ def prompt_failure_detail(child, wait_exit_s=0.2):
     rc = child.poll()
     if rc is not None:
         parts.append(f'exit {rc}')
-    stderr = getattr(child, 'stderr', None)
+    stderr = getattr(child, 'prompt_stderr', None)
     if stderr is not None:
-        try:
-            if select.select([stderr], [], [], 0.1)[0]:
-                raw = os.read(stderr.fileno(), 512)
-                text = ' '.join(raw.decode('utf-8', errors='replace').split())
-                if text:
-                    parts.append(text[:200])
-        except (OSError, ValueError):
-            pass
+        with contextlib.suppress(OSError, ValueError):
+            fd = stderr.fileno()
+            # pread leaves the write offset alone even when the child is still alive.
+            offset = max(0, os.fstat(fd).st_size - 512)
+            raw = os.pread(fd, 512, offset)
+            text = ' '.join(raw.decode('utf-8', errors='replace').split())
+            if text:
+                parts.append(text[-200:])
     return '; '.join(parts)
 
 
