@@ -2091,7 +2091,7 @@ fn configured_first_document_reconciles_pending_embeds_and_scan_time_edits(
     visual.run_until_parked();
     let (history, position) = reader.read_with(visual, |v, cx| {
         (
-            v.navigation_history().clone(),
+            v.navigation_history().to_vec(),
             v.content().read(cx).list_state().logical_scroll_top(),
         )
     });
@@ -2112,7 +2112,7 @@ fn configured_first_document_reconciles_pending_embeds_and_scan_time_edits(
             .note_source()
             .contains("EmbeddedPositiveControl changed before watcher"));
         assert!(!v.note_source().contains("pending target"));
-        assert_eq!(*v.navigation_history(), history);
+        assert_eq!(v.navigation_history(), history);
         let now = v.content().read(cx).list_state().logical_scroll_top();
         assert_eq!(now.item_ix, position.item_ix);
         assert_eq!(now.offset_in_item, position.offset_in_item);
@@ -2135,7 +2135,7 @@ fn configured_first_document_reconciles_pending_embeds_and_scan_time_edits(
         assert!(v.deleted_current(), "{:?}", v.link_notice());
         assert!(v.note_source().contains("ScanTimePositiveControl"));
         assert_eq!(*v.current_rel(), "start.md");
-        assert_eq!(*v.navigation_history(), history);
+        assert_eq!(v.navigation_history(), history);
     });
 }
 
@@ -4082,7 +4082,7 @@ fn cancelled_prepublication_and_superseded_open_preserve_current_document(cx: &m
     let (late_release, late_hold) = async_channel::bounded(1);
     reader.update_in(visual, |v, window, cx| {
         let content = v.content().entity_id();
-        let history = v.navigation_history().clone();
+        let history = v.navigation_history().to_vec();
         v.start_loading(
             Opts {
                 vault: Some(root.join("missing")),
@@ -4094,7 +4094,7 @@ fn cancelled_prepublication_and_superseded_open_preserve_current_document(cx: &m
         );
         v.cancel_loading(cx);
         assert_eq!(v.content().entity_id(), content);
-        assert_eq!(*v.navigation_history(), history);
+        assert_eq!(v.navigation_history(), history);
         assert_eq!(*v.vault_root(), root.join("a"));
         assert!(v.document_ready());
     });
@@ -4118,7 +4118,7 @@ fn cancelled_prepublication_and_superseded_open_preserve_current_document(cx: &m
     reader.update_in(visual, |v, _, cx| {
         assert_eq!(*v.current_rel(), "second.md");
         assert_eq!(*v.vault_root(), root.join("b"));
-        assert_eq!(*v.navigation_history(), ["second.md"]);
+        assert_eq!(v.navigation_history(), ["second.md"]);
         assert!(v.link_notice().is_none());
         assert!(*v.loading().active());
         v.cancel_loading(cx);
@@ -5033,14 +5033,14 @@ fn inventory_completion_does_not_reopen_initial_document(cx: &mut TestAppContext
     visual.run_until_parked();
     let (content, history) = reader.update_in(visual, |v, _, _| {
         assert_eq!(*v.current_rel(), "second.md");
-        (v.content().entity_id(), v.navigation_history().clone())
+        (v.content().entity_id(), v.navigation_history().to_vec())
     });
     release.try_send(()).unwrap();
     visual.run_until_parked();
     reader.update_in(visual, |v, _, _| {
         assert_eq!(*v.current_rel(), "second.md");
         assert_eq!(v.content().entity_id(), content);
-        assert_eq!(*v.navigation_history(), history);
+        assert_eq!(v.navigation_history(), history);
         assert!(v.vault().inventory_complete);
         assert!(
             v.searcher().is_some(),
@@ -5068,7 +5068,7 @@ fn inventory_completion_does_not_reopen_initial_document(cx: &mut TestAppContext
         assert!(v.document_ready(), "previous document remains usable");
         assert_eq!(*v.current_rel(), "second.md");
         assert_eq!(v.content().entity_id(), content);
-        assert_eq!(*v.navigation_history(), history);
+        assert_eq!(v.navigation_history(), history);
         assert!(!*v.loading().published());
         assert!(!*v.loading().active());
         assert!(v.loading().phase().contains("no readable"));
