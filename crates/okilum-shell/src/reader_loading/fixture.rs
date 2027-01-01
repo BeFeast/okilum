@@ -857,7 +857,7 @@ impl ReaderMut<'_> {
         self.0.trash_pending
     }
     pub fn push_trashed(&mut self, item: crate::reader_trash_fs::Trashed) {
-        self.0.trash_undo.push(item);
+        self.0.trash_undo.push_fixture(item, Vec::new());
     }
     pub fn push_trash_progress(&self, window: &mut Window, cx: &mut ReaderCx) {
         self.0.fixture_push_trash_progress(window, cx.0);
