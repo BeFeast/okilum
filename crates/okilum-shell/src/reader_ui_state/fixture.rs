@@ -60,7 +60,7 @@ impl ReaderView<'_> {
         self.reader.pane.content.clone()
     }
     pub fn agent_queue(&self) -> &okilum_core::agent_edit_queue::DocumentQueue {
-        &self.reader.pane.agent_edit_queue
+        self.reader.pane.agent_edit_queue.document()
     }
     /// What Agent: Queue edit takes now, or the reason that it shows.
     pub fn queue_selection(&self) -> Result<(std::ops::Range<usize>, String), &'static str> {

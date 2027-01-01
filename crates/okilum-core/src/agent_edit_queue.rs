@@ -41,8 +41,6 @@ pub struct AgentEditAnchor {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DocumentQueue {
     pub items: Vec<AgentEditAnchor>,
-    /// A batch of this queue is on its way to T3; Send waits for its outcome.
-    pub sending: bool,
     /// Per note, the source text its anchors were last placed in. A note's
     /// anchors are only ever compared with that note's own text.
     texts: BTreeMap<String, String>,
