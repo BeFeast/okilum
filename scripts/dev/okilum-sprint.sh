@@ -1424,6 +1424,14 @@ verify_target_bundle_path() {
         esac
     fi
 }
+# A test or review copy that happens to be open is never the target while the
+# installed app exists. Sprint used to update such a copy in place; macOS then
+# reopened it after a restart, and Sync, which belongs to the installed app,
+# refused to start. The open copy defers the swap (check_no_other_running_instances).
+runs_beside_installed_app() {
+    local installed="$HOME/Applications/Okilum.app"
+    [[ $1 != "$installed" && $1 != "$legacy_app" ]] && bundle_is_valid "$installed"
+}
 resolve_target_app() {
     local default_app="$HOME/Applications/Okilum.app"
     local running_out running=() line
@@ -1443,7 +1451,7 @@ resolve_target_app() {
         printf 'Multiple Okilum instances are running; quit the extra copy or set OKILUM_SPRINT_APP:\n' >&2
         printf '  %s\n' "${running[@]}" >&2
         return 1
-    elif ((${#running[@]} == 1)); then
+    elif ((${#running[@]} == 1)) && ! runs_beside_installed_app "${running[0]}"; then
         verify_target_bundle_path "${running[0]}" || return 1
         app=${running[0]}
         init_swap_paths

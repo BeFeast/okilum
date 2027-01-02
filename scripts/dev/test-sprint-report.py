@@ -2528,6 +2528,35 @@ exec {shlex.quote(sys.executable)} "$@"
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn(f'APP={relocated}', result.stdout)
 
+    def test_running_review_copy_is_not_targeted_while_the_installed_app_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            home = state / 'home'
+            root = state / 'sprint'
+            root.mkdir()
+            installed = self.make_bundle(home / 'Applications/Okilum.app', build='100')
+            review = self.make_bundle(home / 'work/qa/bundle/Okilum.app', build='110')
+            ps_mock = (
+                '#!/bin/bash\n'
+                f'printf "%s %s %s\\n" 4242 {os.getuid()} '
+                f'{shlex.quote(str(review / "Contents/MacOS/okilum"))}\n'
+            )
+            result = self.run_helpers(
+                state,
+                f'HOME={shlex.quote(str(home))}\n'
+                f'root={shlex.quote(str(root))}\n'
+                'legacy_app="$HOME/Legacy/Okilum.app"\n'
+                'resolve_target_app\n'
+                'printf "APP=%s\\n" "$app"\n'
+                'rc=0; check_no_other_running_instances || rc=$?\n'
+                'printf "RECHECK_RC=%s\\n" "$rc"\n',
+                mocks={'ps': ps_mock},
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f'APP={installed}\n', result.stdout)
+            self.assertIn('RECHECK_RC=75', result.stdout, 'the open copy must defer the swap')
+            self.assertIn(str(review), result.stdout)
+
     def test_explicit_okilum_sprint_app_override_is_verified_and_honored(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory).resolve()
