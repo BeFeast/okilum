@@ -1428,9 +1428,15 @@ verify_target_bundle_path() {
 # installed app exists. Sprint used to update such a copy in place; macOS then
 # reopened it after a restart, and Sync, which belongs to the installed app,
 # refused to start. The open copy defers the swap (check_no_other_running_instances).
+# -ef: the installed app reported by another spelling of its path (symlinked
+# parent, letter case) is still that app, and its processes are found only by the
+# spelling they run from. An interrupted swap that left just a validated backup
+# counts as installed, so its recovery is not skipped for the open copy.
 runs_beside_installed_app() {
     local installed="$HOME/Applications/Okilum.app"
-    [[ $1 != "$installed" && $1 != "$legacy_app" ]] && bundle_is_valid "$installed"
+    [[ ! $1 -ef $installed && ! $1 -ef $legacy_app ]] || return 1
+    bundle_is_valid "$installed" ||
+        { [[ ! -e $installed ]] && has_validated_recovery_backup "$installed"; }
 }
 resolve_target_app() {
     local default_app="$HOME/Applications/Okilum.app"

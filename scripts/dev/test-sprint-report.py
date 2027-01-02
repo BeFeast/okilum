@@ -2557,6 +2557,63 @@ exec {shlex.quote(sys.executable)} "$@"
             self.assertIn('RECHECK_RC=75', result.stdout, 'the open copy must defer the swap')
             self.assertIn(str(review), result.stdout)
 
+    def test_installed_app_running_by_an_aliased_path_keeps_its_processes_visible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            home = state / 'home'
+            root = state / 'sprint'
+            root.mkdir()
+            self.make_bundle(home / 'Applications/Okilum.app', build='100')
+            (state / 'alias').symlink_to(home)
+            running = state / 'alias/Applications/Okilum.app'
+            ps_mock = (
+                '#!/bin/bash\n'
+                f'printf "%s %s %s\\n" 4242 {os.getuid()} '
+                f'{shlex.quote(str(running / "Contents/MacOS/okilum"))}\n'
+            )
+            result = self.run_helpers(
+                state,
+                f'HOME={shlex.quote(str(home))}\n'
+                f'root={shlex.quote(str(root))}\n'
+                'legacy_app="$HOME/Legacy/Okilum.app"\n'
+                'resolve_target_app\n'
+                'printf "APP=%s\\n" "$app"\n',
+                mocks={'ps': ps_mock},
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # Process checks match the path the app runs from, so that spelling stays.
+            self.assertIn(f'APP={running}\n', result.stdout)
+
+    def test_recoverable_installed_app_wins_over_a_running_review_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            home = state / 'home'
+            root = state / 'sprint'
+            root.mkdir()
+            installed = home / 'Applications/Okilum.app'
+            work = installed.parent / f'.okilum-sprint-{MODULE["target_key"](str(installed))}.noindex'
+            review = self.make_bundle(home / 'work/qa/bundle/Okilum.app', build='110')
+            ps_mock = (
+                '#!/bin/bash\n'
+                f'printf "%s %s %s\\n" 4242 {os.getuid()} '
+                f'{shlex.quote(str(review / "Contents/MacOS/okilum"))}\n'
+            )
+            for backup, expected in ((False, review), (True, installed)):
+                with self.subTest(backup=backup):
+                    if backup:
+                        self.make_bundle(work / 'previous-Okilum.app', build='100')
+                    result = self.run_helpers(
+                        state,
+                        f'HOME={shlex.quote(str(home))}\n'
+                        f'root={shlex.quote(str(root))}\n'
+                        'legacy_app="$HOME/Legacy/Okilum.app"\n'
+                        'resolve_target_app\n'
+                        'printf "APP=%s\\n" "$app"\n',
+                        mocks={'ps': ps_mock},
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(f'APP={expected}\n', result.stdout)
+
     def test_explicit_okilum_sprint_app_override_is_verified_and_honored(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory).resolve()
