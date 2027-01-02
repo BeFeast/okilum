@@ -1430,13 +1430,16 @@ verify_target_bundle_path() {
 # refused to start. The open copy defers the swap (check_no_other_running_instances).
 # -ef: the installed app reported by another spelling of its path (symlinked
 # parent, letter case) is still that app, and its processes are found only by the
-# spelling they run from. An interrupted swap that left just a validated backup
-# counts as installed, so its recovery is not skipped for the open copy.
+# spelling they run from. A link at an install path is not an installed app. An
+# absent or damaged app with a validated backup counts as installed, so its
+# recovery is not skipped for the open copy.
 runs_beside_installed_app() {
-    local installed="$HOME/Applications/Okilum.app"
-    [[ ! $1 -ef $installed && ! $1 -ef $legacy_app ]] || return 1
-    bundle_is_valid "$installed" ||
-        { [[ ! -e $installed ]] && has_validated_recovery_backup "$installed"; }
+    local installed="$HOME/Applications/Okilum.app" place
+    for place in "$installed" "$legacy_app"; do
+        if [[ ! -L $place && $1 -ef $place ]]; then return 1; fi
+    done
+    # A link there is selected too: the target check then refuses it by name.
+    [[ -L $installed ]] || bundle_is_valid "$installed" || has_validated_recovery_backup "$installed"
 }
 resolve_target_app() {
     local default_app="$HOME/Applications/Okilum.app"
