@@ -1424,6 +1424,23 @@ verify_target_bundle_path() {
         esac
     fi
 }
+# A test or review copy that happens to be open is never the target while the
+# installed app exists. Sprint used to update such a copy in place; macOS then
+# reopened it after a restart, and Sync, which belongs to the installed app,
+# refused to start. The open copy defers the swap (check_no_other_running_instances).
+# -ef: the installed app reported by another spelling of its path (symlinked
+# parent, letter case) is still that app, and its processes are found only by the
+# spelling they run from. A link at an install path is not an installed app. An
+# absent or damaged app with a validated backup counts as installed, so its
+# recovery is not skipped for the open copy.
+runs_beside_installed_app() {
+    local installed="$HOME/Applications/Okilum.app" place
+    for place in "$installed" "$legacy_app"; do
+        if [[ ! -L $place && $1 -ef $place ]]; then return 1; fi
+    done
+    # A link there is selected too: the target check then refuses it by name.
+    [[ -L $installed ]] || bundle_is_valid "$installed" || has_validated_recovery_backup "$installed"
+}
 resolve_target_app() {
     local default_app="$HOME/Applications/Okilum.app"
     local running_out running=() line
@@ -1443,7 +1460,7 @@ resolve_target_app() {
         printf 'Multiple Okilum instances are running; quit the extra copy or set OKILUM_SPRINT_APP:\n' >&2
         printf '  %s\n' "${running[@]}" >&2
         return 1
-    elif ((${#running[@]} == 1)); then
+    elif ((${#running[@]} == 1)) && ! runs_beside_installed_app "${running[0]}"; then
         verify_target_bundle_path "${running[0]}" || return 1
         app=${running[0]}
         init_swap_paths
@@ -1451,7 +1468,8 @@ resolve_target_app() {
     fi
     app="$default_app"
     # Keep default_app if an interrupted swap left a validated backup for it.
-    if [[ ! -e $app ]] && ! has_validated_recovery_backup "$default_app" &&
+    # A broken link there is refused below, not replaced by the legacy app.
+    if [[ ! -e $app && ! -L $app ]] && ! has_validated_recovery_backup "$default_app" &&
           [[ -e $legacy_app/Contents && -w ${legacy_app%/*} && -w $legacy_app ]]; then
         app=$legacy_app
     fi

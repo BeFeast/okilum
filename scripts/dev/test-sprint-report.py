@@ -1740,7 +1740,8 @@ case "$*" in
     'rev-parse --show-toplevel') pwd ;;
     'rev-parse --path-format=absolute --git-common-dir') echo "$HOME/checkout/.git" ;;
     'rev-parse HEAD') cat "$HOME/sha" ;;
-    archive*) cat "$HOME/tools.tar" ;;
+    # tar may stop at the end marker before cat has written the padding (SIGPIPE).
+    archive*) cat "$HOME/tools.tar" || [[ $? == 141 ]] ;;
 esac
 ''',
                 'machine-lease': '''
@@ -2527,6 +2528,157 @@ exec {shlex.quote(sys.executable)} "$@"
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn(f'APP={relocated}', result.stdout)
+
+    def test_running_review_copy_is_not_targeted_while_the_installed_app_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            home = state / 'home'
+            root = state / 'sprint'
+            root.mkdir()
+            installed = self.make_bundle(home / 'Applications/Okilum.app', build='100')
+            review = self.make_bundle(home / 'work/qa/bundle/Okilum.app', build='110')
+            ps_mock = (
+                '#!/bin/bash\n'
+                f'printf "%s %s %s\\n" 4242 {os.getuid()} '
+                f'{shlex.quote(str(review / "Contents/MacOS/okilum"))}\n'
+            )
+            result = self.run_helpers(
+                state,
+                f'HOME={shlex.quote(str(home))}\n'
+                f'root={shlex.quote(str(root))}\n'
+                'legacy_app="$HOME/Legacy/Okilum.app"\n'
+                'resolve_target_app\n'
+                'printf "APP=%s\\n" "$app"\n'
+                'rc=0; check_no_other_running_instances || rc=$?\n'
+                'printf "RECHECK_RC=%s\\n" "$rc"\n',
+                mocks={'ps': ps_mock},
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f'APP={installed}\n', result.stdout)
+            self.assertIn('RECHECK_RC=75', result.stdout, 'the open copy must defer the swap')
+            self.assertIn(str(review), result.stdout)
+
+    def test_installed_app_running_by_an_aliased_path_keeps_its_processes_visible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            home = state / 'home'
+            root = state / 'sprint'
+            root.mkdir()
+            self.make_bundle(home / 'Applications/Okilum.app', build='100')
+            (state / 'alias').symlink_to(home)
+            running = state / 'alias/Applications/Okilum.app'
+            ps_mock = (
+                '#!/bin/bash\n'
+                f'printf "%s %s %s\\n" 4242 {os.getuid()} '
+                f'{shlex.quote(str(running / "Contents/MacOS/okilum"))}\n'
+            )
+            result = self.run_helpers(
+                state,
+                f'HOME={shlex.quote(str(home))}\n'
+                f'root={shlex.quote(str(root))}\n'
+                'legacy_app="$HOME/Legacy/Okilum.app"\n'
+                'resolve_target_app\n'
+                'printf "APP=%s\\n" "$app"\n',
+                mocks={'ps': ps_mock},
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # Process checks match the path the app runs from, so that spelling stays.
+            self.assertIn(f'APP={running}\n', result.stdout)
+
+    def test_recoverable_installed_app_wins_over_a_running_review_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            home = state / 'home'
+            root = state / 'sprint'
+            root.mkdir()
+            installed = home / 'Applications/Okilum.app'
+            work = installed.parent / f'.okilum-sprint-{MODULE["target_key"](str(installed))}.noindex'
+            review = self.make_bundle(home / 'work/qa/bundle/Okilum.app', build='110')
+            ps_mock = (
+                '#!/bin/bash\n'
+                f'printf "%s %s %s\\n" 4242 {os.getuid()} '
+                f'{shlex.quote(str(review / "Contents/MacOS/okilum"))}\n'
+            )
+            for case, expected in (('absent', review), ('absent, backup', installed),
+                                   ('damaged, backup', installed)):
+                with self.subTest(case=case):
+                    if case == 'absent, backup':
+                        self.make_bundle(work / 'previous-Okilum.app', build='100')
+                    elif case == 'damaged, backup':
+                        (installed / 'Contents').mkdir(parents=True)
+                    result = self.run_helpers(
+                        state,
+                        f'HOME={shlex.quote(str(home))}\n'
+                        f'root={shlex.quote(str(root))}\n'
+                        'legacy_app="$HOME/Legacy/Okilum.app"\n'
+                        'resolve_target_app\n'
+                        'printf "APP=%s\\n" "$app"\n',
+                        mocks={'ps': ps_mock},
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(f'APP={expected}\n', result.stdout)
+
+    def test_link_at_an_install_path_does_not_make_a_review_copy_the_target(self):
+        for linked in ('legacy', 'installed'):
+            with self.subTest(linked=linked), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory).resolve()
+                home = state / 'home'
+                root = state / 'sprint'
+                root.mkdir()
+                installed = home / 'Applications/Okilum.app'
+                legacy = state / 'system/Okilum.app'
+                review = self.make_bundle(home / 'work/qa/bundle/Okilum.app', build='110')
+                link = legacy if linked == 'legacy' else installed
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(review)
+                if linked == 'legacy':
+                    self.make_bundle(installed, build='100')
+                ps_mock = (
+                    '#!/bin/bash\n'
+                    f'printf "%s %s %s\\n" 4242 {os.getuid()} '
+                    f'{shlex.quote(str(review / "Contents/MacOS/okilum"))}\n'
+                )
+                result = self.run_helpers(
+                    state,
+                    f'HOME={shlex.quote(str(home))}\n'
+                    f'root={shlex.quote(str(root))}\n'
+                    f'legacy_app={shlex.quote(str(legacy))}\n'
+                    'resolve_target_app || exit 41\n'
+                    'printf "APP=%s\\n" "$app"\n',
+                    mocks={'ps': ps_mock},
+                )
+                if linked == 'legacy':
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(f'APP={installed}\n', result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 41, result.stdout + result.stderr)
+                    self.assertIn('Refusing symlink target', result.stderr)
+
+    def test_broken_link_at_the_install_path_is_refused_instead_of_using_legacy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            home = state / 'home'
+            root = state / 'sprint'
+            root.mkdir()
+            legacy = self.make_bundle(state / 'system/Okilum.app', build='90')
+            review = self.make_bundle(home / 'work/qa/bundle/Okilum.app', build='110')
+            installed = home / 'Applications/Okilum.app'
+            installed.parent.mkdir(parents=True)
+            installed.symlink_to(state / 'missing/Okilum.app')
+            row = f'printf "%s %s %s\\n" 4242 {os.getuid()} {shlex.quote(str(review / "Contents/MacOS/okilum"))}\n'
+            for running in ('', row):
+                with self.subTest(running=bool(running)):
+                    result = self.run_helpers(
+                        state,
+                        f'HOME={shlex.quote(str(home))}\n'
+                        f'root={shlex.quote(str(root))}\n'
+                        f'legacy_app={shlex.quote(str(legacy))}\n'
+                        'resolve_target_app || exit 41\n'
+                        'printf "APP=%s\\n" "$app"\n',
+                        mocks={'ps': '#!/bin/bash\n' + (running or 'exit 0\n')},
+                    )
+                    self.assertEqual(result.returncode, 41, result.stdout + result.stderr)
+                    self.assertIn('Refusing symlink target', result.stderr)
 
     def test_explicit_okilum_sprint_app_override_is_verified_and_honored(self):
         with tempfile.TemporaryDirectory() as directory:
