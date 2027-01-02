@@ -823,6 +823,30 @@ pub fn reader_document(vault: &Vault, rel: &str) -> anyhow::Result<ReaderDocumen
     Ok(document)
 }
 
+/// Read a note for direct Source-mode opening without rendering the hidden Read
+/// view (#4675). Read-only encodings fall back to [`reader_document_from_source`]
+/// so the Read view still has rendered content when Source cannot open.
+pub fn source_only_document(vault: &Vault, rel: &str) -> anyhow::Result<ReaderDocument> {
+    let (raw, from, encoding) = {
+        let _phase = crate::open_diagnostics::phase("read_source");
+        read_source(vault, rel)?
+    };
+    if encoding.read_only() {
+        let mut document = reader_document_from_source(vault, from, &raw);
+        document.encoding = encoding;
+        return Ok(document);
+    }
+    let frontmatter = crate::properties::frontmatter_block(&raw).map(str::to_owned);
+    Ok(ReaderDocument {
+        canonical_source: raw.into(),
+        encoding,
+        rendered: String::new(),
+        original_body: String::new(),
+        links: Vec::new(),
+        frontmatter,
+    })
+}
+
 /// Derive Reader input from a captured source. A provisional vault keeps embeds
 /// pending until reconciliation, so a warm first publication need not hydrate them.
 pub fn reader_document_from_source(vault: &Vault, from: &str, raw: &str) -> ReaderDocument {

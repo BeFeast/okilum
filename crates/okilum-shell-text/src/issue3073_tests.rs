@@ -540,7 +540,11 @@ fn issue3073_first_source_frame_wraps_the_note_once(cx: &mut TestAppContext) {
         let relayout = state
             .last_relayout()
             .expect("the first frame records its re-wrap");
-        assert_eq!(relayout.rows, 20_001, "every source row was wrapped");
+        assert!(
+            relayout.rows > 0 && relayout.rows < 2_000,
+            "large Source note defers off-screen wrapping on first frame (#4675), wrapped {} rows",
+            relayout.rows
+        );
     });
     // The same size again: no re-wrap. A new width: one more.
     visual.update(|window, cx| window.draw(cx).clear(cx));

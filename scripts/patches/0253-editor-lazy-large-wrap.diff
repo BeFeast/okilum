@@ -1,0 +1,309 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index 76a88bdf..7455c04f 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -4420,19 +4420,22 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+             .map(|l| l.wrapping_indent != wrapping_indent)
+             .unwrap_or(true);
+ 
++        let mut relayout_started = None;
+         if font_changed || wrap_width_changed || wrapping_indent_changed {
+             self.state.update(cx, |state, cx| {
+                 state.record_layout_diagnostic(|d| d.metric_changes += 1);
+                 let started = std::time::Instant::now();
++                let before_rewrapped = state.display_map.rewrapped_lines();
+                 if state.display_map.set_font_and_layout(
+                     font_changed.then(|| (font.clone(), text_size)),
+                     wrap_width,
+                     wrapping_indent,
+                     cx,
+                 ) {
++                    relayout_started = Some((started, before_rewrapped));
+                     state.last_relayout = Some(super::Relayout {
+                         duration: started.elapsed(),
+-                        rows: state.text.lines_len(),
++                        rows: (state.display_map.rewrapped_lines() - before_rewrapped) as usize,
+                     });
+                     state.record_layout_diagnostic(|d| d.relayouts += 1);
+                 }
+@@ -4450,7 +4453,20 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+         // Spacers move every row below them, so they are placed once the text
+         // is wrapped to this width and before anything is laid out by row.
+         self.ask_for_spacers(cx);
+-        self.state.update(cx, |state, _| {
++        self.state.update(cx, |state, cx| {
++            let count = state.display_map.buffer_line_count();
++            if count > 0 {
++                let cursor_row = state.text.offset_to_point(state.cursor()).row.min(count - 1);
++                state.display_map.ensure_rows_wrapped(cursor_row..cursor_row + 1, cx);
++                if let Some(line) = state.pending_top_line {
++                    let target = line.min(count - 1);
++                    state.display_map.ensure_rows_wrapped(target..target + 1, cx);
++                }
++                if let Some((line, _)) = state.pending_top_anchor {
++                    let target = line.min(count - 1);
++                    state.display_map.ensure_rows_wrapped(target..target + 1, cx);
++                }
++            }
+             if let Some((offset, old_y_f64, affinity)) = state.zoom_anchor.take() {
+                 let row = state.display_map.offset_to_display_row(offset, affinity);
+                 let new_y_f64 = row as f64 * f64::from(f32::from(line_height));
+@@ -4520,6 +4536,40 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+             bounds.size.height,
+             resolved_scroll_y_f64,
+         );
++        let wrapped_visible = self.state.update(cx, |state, cx| {
++            state.display_map.ensure_rows_wrapped(visible_range.clone(), cx)
++        });
++        if let Some((started, before_rewrapped)) = relayout_started {
++            self.state.update(cx, |state, _| {
++                state.last_relayout = Some(super::Relayout {
++                    duration: started.elapsed(),
++                    rows: (state.display_map.rewrapped_lines() - before_rewrapped) as usize,
++                });
++            });
++        }
++        let state = self.state.read(cx);
++        let (
++            visible_range,
++            visible_buffer_lines,
++            anchor_display_row,
++            visible_top,
++            visible_display_rows,
++        ) = if wrapped_visible {
++            self.calculate_visible_range(
++                &state,
++                line_height,
++                bounds.size.height,
++                resolved_scroll_y_f64,
++            )
++        } else {
++            (
++                visible_range,
++                visible_buffer_lines,
++                anchor_display_row,
++                visible_top,
++                visible_display_rows,
++            )
++        };
+         let spacer_rows = if state.display_map.spacer_row_count() > 0 {
+             visible_buffer_lines
+                 .iter()
+diff --git a/crates/base/src/input/base/movement.rs b/crates/base/src/input/base/movement.rs
+index 2f6dabcb..a96ea45f 100644
+--- a/crates/base/src/input/base/movement.rs
++++ b/crates/base/src/input/base/movement.rs
+@@ -285,6 +285,21 @@ impl<M: InputModeKind> InputBaseState<M> {
+             MoveDirection::Down
+         };
+ 
++        let lines = self.display_map.buffer_line_count();
++        if lines > 0 {
++            let span = move_lines.unsigned_abs().max(1);
++            let rows: Vec<usize> = self
++                .selections
++                .iter()
++                .map(|sel| self.text.offset_to_point(sel.cursor_offset()).row.min(lines - 1))
++                .collect();
++            for row in rows {
++                let start = row.saturating_sub(span);
++                let end = (row + span + 1).min(lines);
++                self.display_map.ensure_rows_wrapped(start..end, cx);
++            }
++        }
++
+         self.move_all_cursors(
+             move |s, sel| {
+                 let (effective, anchor, affinity) = if sel.is_empty() || !collapse {
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index c842cfdf..fc79d40a 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -4496,6 +4496,13 @@ impl<M: InputModeKind> InputBaseState<M> {
+ 
+         let row = point.row;
+ 
++        // Ensure rows around the target are wrapped before resolving its display row (#4675).
++        let lines = self.display_map.buffer_line_count();
++        if lines > 0 {
++            let clamped = row.min(lines - 1);
++            self.display_map.ensure_rows_wrapped(clamped..clamped + 1, cx);
++        }
++
+         // Resolve the wrapped row even when the target is outside the last layout.
+         let display_row = self
+             .display_map
+diff --git a/crates/base/src/input/editor/display_map/display_map.rs b/crates/base/src/input/editor/display_map/display_map.rs
+index 9c5aa396..68f942c2 100644
+--- a/crates/base/src/input/editor/display_map/display_map.rs
++++ b/crates/base/src/input/editor/display_map/display_map.rs
+@@ -618,6 +618,15 @@ impl DisplayMap {
+         rewrapped
+     }
+ 
++    /// Wrap any deferred or stale buffer lines in `rows` (plus overscan) on demand (#4675).
++    pub fn ensure_rows_wrapped(&mut self, rows: Range<usize>, cx: &mut App) -> bool {
++        let rewrapped = self.wrap_map.ensure_rows_wrapped(rows, cx);
++        if rewrapped {
++            self.rebuild_fold_projection();
++        }
++        rewrapped
++    }
++
+     /// Whether the document is wrapped with this font and size.
+     pub fn font_is(&self, font: &Font, font_size: Pixels) -> bool {
+         self.wrap_map.font_is(font, font_size)
+diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
+index 01137785..85c47991 100644
+--- a/crates/base/src/input/editor/display_map/text_wrapper.rs
++++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
+@@ -411,6 +411,15 @@ enum Reuse {
+ /// Rewrapping only the stale runs pays off while at most one row in this many is stale.
+ const ROWS_PER_STALE_ROW: usize = 64;
+ 
++/// Documents with more buffer lines than this defer soft-wrapping to the visible
++/// viewport and cursor neighborhood so opening a 10 MiB file does not block the
++/// UI thread wrapping hundreds of thousands of off-screen lines (#4675).
++const LAZY_WRAP_MIN_LINES: usize = 4_096;
++
++/// Extra buffer lines wrapped above and below a requested window so small
++/// scrolls and vertical cursor steps hit already-wrapped rows.
++const LAZY_WRAP_OVERSCAN: usize = 128;
++
+ /// A line with soft wrapped lines info.
+ #[derive(Debug, Clone)]
+ pub(crate) struct LineItem {
+@@ -716,6 +725,10 @@ impl TextWrapper {
+         if self.lines.summary().valid_widths.contains(width) {
+             return;
+         }
++        if self.lines_count() > LAZY_WRAP_MIN_LINES {
++            self.version = self.version.wrapping_add(1);
++            return;
++        }
+         match self.stale_rows(width) {
+             Some(stale_rows) => {
+                 let edits: Vec<(Range<usize>, Rope)> = stale_rows
+@@ -807,6 +820,7 @@ impl TextWrapper {
+             self.font_size = font_size;
+             self.monospace = None;
+             self.char_widths.clear();
++            self.width_measurements.borrow_mut().clear();
+             font_changed = true;
+         }
+         let width_changed = wrap_width != self.wrap_width;
+@@ -814,6 +828,15 @@ impl TextWrapper {
+         if !font_changed && !width_changed && !indent_changed {
+             return false;
+         }
++        if wrap_width.is_some() && self.lines_count() > LAZY_WRAP_MIN_LINES {
++            self.wrap_width = wrap_width;
++            self.wrapping_indent = wrapping_indent;
++            if (font_changed || indent_changed) && self.rewrapped_lines > 0 {
++                self.lines = Self::unwrapped_lines(&self.text);
++            }
++            self.version = self.version.wrapping_add(1);
++            return true;
++        }
+         if !font_changed && !indent_changed {
+             self.set_wrap_width(wrap_width, cx);
+             return true;
+@@ -824,6 +847,68 @@ impl TextWrapper {
+         true
+     }
+ 
++    fn unwrapped_lines(text: &Rope) -> SumTree<LineItem> {
++        let last_row = text.offset_to_point(text.len()).row;
++        let mut lines = LinesFrom::new(text, 0);
++        let items = (0..=last_row).map(|_| {
++            let (_, line_str) = lines.next().unwrap_or((text.len(), Cow::Borrowed("")));
++            let len = line_str.len();
++            let mut wrapped_lines = SmallVec::<[Range<usize>; 1]>::new();
++            wrapped_lines.push(0..len);
++            LineItem {
++                len,
++                indent: 0,
++                wrapped_lines,
++                valid_widths: WidthRange::empty(),
++            }
++        });
++        SumTree::from_iter(items, &())
++    }
++
++    /// Wrap any stale or deferred buffer lines intersecting `rows` (plus overscan).
++    /// Returns `true` if any rows were wrapped.
++    pub(crate) fn ensure_rows_wrapped(&mut self, rows: Range<usize>, cx: &mut App) -> bool {
++        let Some(wrap_width) = self.wrap_width else {
++            return false;
++        };
++        let count = self.lines_count();
++        if count == 0 || self.lines.summary().valid_widths.contains(wrap_width) {
++            return false;
++        }
++        let start = rows.start.min(count).saturating_sub(LAZY_WRAP_OVERSCAN);
++        let end = rows.end.saturating_add(LAZY_WRAP_OVERSCAN).min(count);
++        if start >= end {
++            return false;
++        }
++        let mut cursor = self.lines.cursor::<BufferRows>(&());
++        cursor.seek(&BufferRows(start), Bias::Right);
++        let mut row_splices: Vec<(usize, usize, usize, usize)> = Vec::new();
++        for row in start..end {
++            let Some(item) = cursor.item() else {
++                break;
++            };
++            if !item.valid_widths.contains(wrap_width) {
++                match row_splices.last_mut() {
++                    Some(last) if last.1 + 1 == row => {
++                        last.1 = row;
++                        last.3 = row;
++                    }
++                    _ => row_splices.push((row, row, row, row)),
++                }
++            }
++            cursor.next();
++        }
++        drop(cursor);
++        if row_splices.is_empty() {
++            return false;
++        }
++        let text = self.text.clone();
++        self.with_wrap_line(Reuse::Measurements, cx, |this, wrap_line| {
++            this.splice_row_ranges(&text, &row_splices, wrap_line);
++        });
++        true
++    }
++
+     pub(crate) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
+         if self.font.eq(&font) && self.font_size == font_size {
+             return;
+@@ -842,8 +927,13 @@ impl TextWrapper {
+         }
+         self._initialized = true;
+         // The first layout wraps `text` from scratch, whatever rows were made before it.
+-        self.lines = SumTree::new(&());
+         self.text = text.clone();
++        if self.wrap_width.is_none() {
++            self.lines = Self::unwrapped_lines(text);
++            self.version = self.version.wrapping_add(1);
++            return true;
++        }
++        self.lines = SumTree::new(&());
+         self.update_all(text, cx);
+         true
+     }
+diff --git a/crates/base/src/input/editor/display_map/wrap_map.rs b/crates/base/src/input/editor/display_map/wrap_map.rs
+index d033e54d..5151bca2 100644
+--- a/crates/base/src/input/editor/display_map/wrap_map.rs
++++ b/crates/base/src/input/editor/display_map/wrap_map.rs
+@@ -182,6 +182,10 @@ impl WrapMap {
+         self.wrapper.set_layout(font, wrap_width, wrapping_indent, cx)
+     }
+ 
++    pub(super) fn ensure_rows_wrapped(&mut self, rows: Range<usize>, cx: &mut App) -> bool {
++        self.wrapper.ensure_rows_wrapped(rows, cx)
++    }
++
+     pub(super) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
+         self.wrapper.set_font(font, font_size, cx);
+     }
