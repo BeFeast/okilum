@@ -10,7 +10,7 @@
 //! width instead, so the reference here is gpui's wrapping rule with tab-stop
 //! widths: it equals gpui's wrapper on every line without a tab, and on lines
 //! with tabs it gives the rows the editor paints.
-use ::core::prelude::v1::test;
+use core::prelude::v1::test;
 use gpui::*;
 use gpui_component::{
     input::{DisplayMap, Editor, EditorState, Rope, TabSize, WrappingIndent},
@@ -563,6 +563,93 @@ fn issue3073_first_source_frame_wraps_the_note_once(cx: &mut TestAppContext) {
             state.layout_diagnostics().unwrap().relayouts,
             2,
             "a new width wraps once"
+        );
+    });
+}
+
+/// #4675: Jumping to EOF (`MoveToEnd`) in a large lazily-wrapped Source note
+/// must keep the final buffer line visible in the viewport even when overscan
+/// wrapping adds wrapped rows above the viewport top.
+#[gpui::test]
+fn issue4675_ctrl_end_keeps_eof_line_visible_with_lazy_wrap(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let mut note: String = (0..10_000)
+        .map(|i| {
+            format!(
+                "Row {i:05} of a long note with enough words to soft-wrap across multiple visual rows in a narrow viewport.\n"
+            )
+        })
+        .collect();
+    note.push_str("```text\nroute: river -> harbor\npace: steady\n```\n");
+    let last_row = note.lines().count();
+    let fence_row = last_row - 1;
+    let mut input = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .line_number(false)
+                .folding(false)
+                .searchable(true)
+                .soft_wrap(true)
+                .wrapping_indent(WrappingIndent::None);
+            state.set_value(note.clone(), window, cx);
+            state
+        });
+        input = Some(state.clone());
+        Root::new(cx.new(|_| Surface(state)), window, cx)
+    });
+    let input = input.unwrap();
+    visual.simulate_resize(size(px(480.), px(320.)));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Jump to EOF (Ctrl+End / MoveToEnd) and draw frames so overscan wraps above viewport.
+    input.update_in(visual, |state, window, cx| {
+        state.focus(window, cx);
+    });
+    visual.dispatch_action(gpui_component::input::MoveToEnd);
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+
+    input.read_with(visual, |state, _| {
+        assert_eq!(state.cursor(), note.len(), "caret moved to exact EOF");
+        let visible = state.visible_row_range().expect("visible row range");
+        assert!(
+            visible.contains(&fence_row),
+            "final fence row {fence_row} must remain visible after MoveToEnd, got visible_row_range={visible:?}"
+        );
+    });
+
+    // Resize at EOF must keep the final fence visible.
+    visual.simulate_resize(size(px(380.), px(320.)));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    input.read_with(visual, |state, _| {
+        let visible = state.visible_row_range().expect("visible row range after resize");
+        assert!(
+            visible.contains(&fence_row),
+            "final fence row {fence_row} must remain visible after resize at EOF, got visible_row_range={visible:?}"
+        );
+    });
+
+    // Typing at EOF must retain the edit and keep the final line visible.
+    input.update_in(visual, |state, window, cx| {
+        state.insert("EOF_OK", window, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    input.read_with(visual, |state, _| {
+        assert!(state.value().ends_with("EOF_OK"), "edit retained at EOF");
+        let visible = state
+            .visible_row_range()
+            .expect("visible row range after edit");
+        assert!(
+            visible.contains(&last_row),
+            "edited EOF line {last_row} must remain visible, got visible_row_range={visible:?}"
         );
     });
 }

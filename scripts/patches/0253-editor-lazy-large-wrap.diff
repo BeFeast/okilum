@@ -1,7 +1,16 @@
 diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
-index 76a88bdf..7455c04f 100644
+index 76a88bdf..11e1d05e 100644
 --- a/crates/base/src/input/base/element.rs
 +++ b/crates/base/src/input/base/element.rs
+@@ -1184,7 +1184,7 @@ fn fit_content_height(
+ /// `0` outside code-editor mode. Inside it, `None` is half the viewport
+ /// (floored at [`BOTTOM_MARGIN_ROWS`] line-heights); `Some(n)` is exactly
+ /// `n` line-heights.
+-fn empty_bottom_height(
++pub(super) fn empty_bottom_height(
+     is_code_editor: bool,
+     override_rows: Option<usize>,
+     viewport_height: Pixels,
 @@ -4420,19 +4420,22 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
              .map(|l| l.wrapping_indent != wrapping_indent)
              .unwrap_or(true);
@@ -11,8 +20,9 @@ index 76a88bdf..7455c04f 100644
              self.state.update(cx, |state, cx| {
                  state.record_layout_diagnostic(|d| d.metric_changes += 1);
                  let started = std::time::Instant::now();
+-                if state.display_map.set_font_and_layout(
 +                let before_rewrapped = state.display_map.rewrapped_lines();
-                 if state.display_map.set_font_and_layout(
++                if state.display_map.set_font_and_layout_lazy(
                      font_changed.then(|| (font.clone(), text_size)),
                      wrap_width,
                      wrapping_indent,
@@ -48,13 +58,41 @@ index 76a88bdf..7455c04f 100644
              if let Some((offset, old_y_f64, affinity)) = state.zoom_anchor.take() {
                  let row = state.display_map.offset_to_display_row(offset, affinity);
                  let new_y_f64 = row as f64 * f64::from(f32::from(line_height));
-@@ -4520,6 +4536,40 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+@@ -4504,7 +4520,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+                 Self::prepaint_writing_modes(state, bounds.size, line_height);
+             }
+         });
+-        let (resolved_scroll_y_f64, reveal_on_resize, resize_reveal_owned) =
++        let (mut resolved_scroll_y_f64, reveal_on_resize, resize_reveal_owned) =
+             self.resolve_vertical_scroll_f64(bounds.size, line_height, window, cx);
+         let state = self.state.read(cx);
+ 
+@@ -4520,6 +4536,59 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
              bounds.size.height,
              resolved_scroll_y_f64,
          );
++        // When lazy wrapping expands overscan rows above the viewport top, keep
++        // the first visible buffer line anchored at the same screen y (#4675).
++        let anchor_line = visible_range.start;
++        let old_anchor_display_row = (!visible_range.is_empty())
++            .then(|| state.display_map.buffer_line_to_display_row(anchor_line));
 +        let wrapped_visible = self.state.update(cx, |state, cx| {
 +            state.display_map.ensure_rows_wrapped(visible_range.clone(), cx)
 +        });
++        if wrapped_visible {
++            if let Some(old_row) = old_anchor_display_row {
++                let new_row = self
++                    .state
++                    .read(cx)
++                    .display_map
++                    .buffer_line_to_display_row(anchor_line);
++                let delta_rows = new_row as isize - old_row as isize;
++                if delta_rows != 0 {
++                    resolved_scroll_y_f64 -=
++                        (delta_rows as f64) * f64::from(f32::from(line_height));
++                }
++            }
++        }
 +        if let Some((started, before_rewrapped)) = relayout_started {
 +            self.state.update(cx, |state, _| {
 +                state.last_relayout = Some(super::Relayout {
@@ -116,7 +154,7 @@ index 2f6dabcb..a96ea45f 100644
              move |s, sel| {
                  let (effective, anchor, affinity) = if sel.is_empty() || !collapse {
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index c842cfdf..fc79d40a 100644
+index c842cfdf..de0c2e9b 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
 @@ -4496,6 +4496,13 @@ impl<M: InputModeKind> InputBaseState<M> {
@@ -133,14 +171,55 @@ index c842cfdf..fc79d40a 100644
          // Resolve the wrapped row even when the target is outside the last layout.
          let display_row = self
              .display_map
+@@ -4562,9 +4569,21 @@ impl<M: InputModeKind> InputBaseState<M> {
+         // Clamp the deferred target into the same safe range that
+         // `update_scroll_offset` enforces on persist, so paint never shows an
+         // over-scrolled frame before the post-paint clamp pulls it back.
++        // Use the live display row count after `ensure_rows_wrapped` so jumping
++        // to EOF is not clamped against a stale pre-wrap content height (#4675).
++        let empty_bottom = super::element::empty_bottom_height(
++            self.is_code_editor(),
++            self.scroll_beyond_last_line,
++            bounds.size.height,
++            line_height,
++        );
++        let live_content_height_f64 = (self.display_map.display_row_count() as f64
++            * line_height_f64
++            + f64::from(f32::from(empty_bottom)))
++        .max(self.content_height_f64());
+         target_y_f64 = super::element::clamp_vertical_scroll_offset_f64(
+             target_y_f64,
+-            self.content_height_f64(),
++            live_content_height_f64,
+             f64::from(f32::from(self.input_bounds.size.height)),
+         );
+         scroll_offset.x = scroll_offset.x.min(px(0.));
 diff --git a/crates/base/src/input/editor/display_map/display_map.rs b/crates/base/src/input/editor/display_map/display_map.rs
-index 9c5aa396..68f942c2 100644
+index 9c5aa396..6848ca72 100644
 --- a/crates/base/src/input/editor/display_map/display_map.rs
 +++ b/crates/base/src/input/editor/display_map/display_map.rs
-@@ -618,6 +618,15 @@ impl DisplayMap {
+@@ -618,6 +618,33 @@ impl DisplayMap {
          rewrapped
      }
  
++    /// Viewport variant of [`Self::set_font_and_layout`] that defers off-screen
++    /// wrapping of large documents to [`Self::ensure_rows_wrapped`] (#4675).
++    pub fn set_font_and_layout_lazy(
++        &mut self,
++        font: Option<(Font, Pixels)>,
++        wrap_width: Option<Pixels>,
++        wrapping_indent: WrappingIndent,
++        cx: &mut App,
++    ) -> bool {
++        let rewrapped = self
++            .wrap_map
++            .set_layout_lazy(font, wrap_width, wrapping_indent, cx);
++        if rewrapped {
++            self.rebuild_fold_projection();
++        }
++        rewrapped
++    }
++
 +    /// Wrap any deferred or stale buffer lines in `rows` (plus overscan) on demand (#4675).
 +    pub fn ensure_rows_wrapped(&mut self, rows: Range<usize>, cx: &mut App) -> bool {
 +        let rewrapped = self.wrap_map.ensure_rows_wrapped(rows, cx);
@@ -154,7 +233,7 @@ index 9c5aa396..68f942c2 100644
      pub fn font_is(&self, font: &Font, font_size: Pixels) -> bool {
          self.wrap_map.font_is(font, font_size)
 diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
-index 01137785..85c47991 100644
+index 01137785..42c4d7c1 100644
 --- a/crates/base/src/input/editor/display_map/text_wrapper.rs
 +++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
 @@ -411,6 +411,15 @@ enum Reuse {
@@ -173,18 +252,38 @@ index 01137785..85c47991 100644
  /// A line with soft wrapped lines info.
  #[derive(Debug, Clone)]
  pub(crate) struct LineItem {
-@@ -716,6 +725,10 @@ impl TextWrapper {
-         if self.lines.summary().valid_widths.contains(width) {
-             return;
-         }
-+        if self.lines_count() > LAZY_WRAP_MIN_LINES {
-+            self.version = self.version.wrapping_add(1);
-+            return;
-+        }
-         match self.stale_rows(width) {
-             Some(stale_rows) => {
-                 let edits: Vec<(Range<usize>, Rope)> = stale_rows
-@@ -807,6 +820,7 @@ impl TextWrapper {
+@@ -798,6 +807,30 @@ impl TextWrapper {
+         wrap_width: Option<Pixels>,
+         wrapping_indent: WrappingIndent,
+         cx: &mut App,
++    ) -> bool {
++        self.set_layout_inner(font, wrap_width, wrapping_indent, false, cx)
++    }
++
++    /// Like [`Self::set_layout`], but defers soft-wrapping of off-screen rows for
++    /// large documents (`> LAZY_WRAP_MIN_LINES`) to on-demand [`Self::ensure_rows_wrapped`]
++    /// calls from the viewport (#4675).
++    pub(crate) fn set_layout_lazy(
++        &mut self,
++        font: Option<(Font, Pixels)>,
++        wrap_width: Option<Pixels>,
++        wrapping_indent: WrappingIndent,
++        cx: &mut App,
++    ) -> bool {
++        self.set_layout_inner(font, wrap_width, wrapping_indent, true, cx)
++    }
++
++    fn set_layout_inner(
++        &mut self,
++        font: Option<(Font, Pixels)>,
++        wrap_width: Option<Pixels>,
++        wrapping_indent: WrappingIndent,
++        lazy: bool,
++        cx: &mut App,
+     ) -> bool {
+         let mut font_changed = false;
+         if let Some((font, font_size)) = font
+@@ -807,6 +840,7 @@ impl TextWrapper {
              self.font_size = font_size;
              self.monospace = None;
              self.char_widths.clear();
@@ -192,11 +291,11 @@ index 01137785..85c47991 100644
              font_changed = true;
          }
          let width_changed = wrap_width != self.wrap_width;
-@@ -814,6 +828,15 @@ impl TextWrapper {
+@@ -814,6 +848,15 @@ impl TextWrapper {
          if !font_changed && !width_changed && !indent_changed {
              return false;
          }
-+        if wrap_width.is_some() && self.lines_count() > LAZY_WRAP_MIN_LINES {
++        if lazy && wrap_width.is_some() && self.lines_count() > LAZY_WRAP_MIN_LINES {
 +            self.wrap_width = wrap_width;
 +            self.wrapping_indent = wrapping_indent;
 +            if (font_changed || indent_changed) && self.rewrapped_lines > 0 {
@@ -208,7 +307,7 @@ index 01137785..85c47991 100644
          if !font_changed && !indent_changed {
              self.set_wrap_width(wrap_width, cx);
              return true;
-@@ -824,6 +847,68 @@ impl TextWrapper {
+@@ -824,6 +867,68 @@ impl TextWrapper {
          true
      }
  
@@ -277,7 +376,7 @@ index 01137785..85c47991 100644
      pub(crate) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
          if self.font.eq(&font) && self.font_size == font_size {
              return;
-@@ -842,8 +927,13 @@ impl TextWrapper {
+@@ -842,8 +947,13 @@ impl TextWrapper {
          }
          self._initialized = true;
          // The first layout wraps `text` from scratch, whatever rows were made before it.
@@ -293,13 +392,24 @@ index 01137785..85c47991 100644
          true
      }
 diff --git a/crates/base/src/input/editor/display_map/wrap_map.rs b/crates/base/src/input/editor/display_map/wrap_map.rs
-index d033e54d..5151bca2 100644
+index d033e54d..6fa93e24 100644
 --- a/crates/base/src/input/editor/display_map/wrap_map.rs
 +++ b/crates/base/src/input/editor/display_map/wrap_map.rs
-@@ -182,6 +182,10 @@ impl WrapMap {
+@@ -182,6 +182,21 @@ impl WrapMap {
          self.wrapper.set_layout(font, wrap_width, wrapping_indent, cx)
      }
  
++    pub(super) fn set_layout_lazy(
++        &mut self,
++        font: Option<(Font, Pixels)>,
++        wrap_width: Option<Pixels>,
++        wrapping_indent: WrappingIndent,
++        cx: &mut App,
++    ) -> bool {
++        self.wrapper
++            .set_layout_lazy(font, wrap_width, wrapping_indent, cx)
++    }
++
 +    pub(super) fn ensure_rows_wrapped(&mut self, rows: Range<usize>, cx: &mut App) -> bool {
 +        self.wrapper.ensure_rows_wrapped(rows, cx)
 +    }
