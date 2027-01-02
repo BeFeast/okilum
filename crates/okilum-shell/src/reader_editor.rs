@@ -72,9 +72,9 @@ use super::*;
 use crate::platform::labels::Os;
 pub(crate) use block_entry::OpenRenderedBlock;
 pub(crate) use external_edit::{OpenBlockExternally, StopBlockExternally};
-use gpui_component::RopeExt as _;
 use gpui_component::input::clipboard::{ClipboardPasteEvent, ClipboardReadError, PasteMode};
 use gpui_component::input::{Editor, EditorState, WrappingIndent};
+use gpui_component::RopeExt as _;
 use okilum_shell_editor::line_numbers;
 use okilum_shell_editor::projection::{
     ActiveSource, MarkerClick, MarkerKind, ProjectionProvider, SourceClick, SourceMutation,
@@ -112,8 +112,8 @@ use okilum_core::source_projection::revision::Text as DraftText;
 use okilum_shell_platform::reader_instance::close_wait;
 use okilum_shell_text::reader_editor_format::{image_embed_start, replace_clean_source};
 use okilum_shell_text::reader_save::{
-    LifecycleSave, SaveOutcome, conflict_copy_rel, edit_error_text, file_access_notice,
-    missing_source, pending_agents_revision,
+    conflict_copy_rel, edit_error_text, file_access_notice, missing_source,
+    pending_agents_revision, LifecycleSave, SaveOutcome,
 };
 
 /// The pause in typing after which an edit is saved (#1353).
@@ -5247,10 +5247,11 @@ mod tests {
                 .count(),
             0
         );
-        assert!(
-            FileEditor::has_unsaved_draft(&root.join("first.md"), &state.join("editor-drafts"))
-                .unwrap()
-        );
+        assert!(FileEditor::has_unsaved_draft(
+            &root.join("first.md"),
+            &state.join("editor-drafts")
+        )
+        .unwrap());
         drop(readers);
     }
 
@@ -5358,18 +5359,16 @@ mod tests {
         });
         committed.set(false);
         visual.update(|_, cx| {
-            assert!(
-                crate::updater::protect_verified_install(
-                    cx,
-                    true,
-                    || {
-                        committed.set(true);
-                        Ok(())
-                    },
-                    || refused.set(true),
-                )
-                .is_err()
-            );
+            assert!(crate::updater::protect_verified_install(
+                cx,
+                true,
+                || {
+                    committed.set(true);
+                    Ok(())
+                },
+                || refused.set(true),
+            )
+            .is_err());
         });
         assert!(!committed.get());
         assert!(refused.get());
@@ -5492,10 +5491,9 @@ mod tests {
         });
         visual.run_until_parked();
         reader.update_in(visual, |r, window, cx| {
-            assert!(
-                r.restore_source_version(original, "bad", window, cx)
-                    .is_err()
-            );
+            assert!(r
+                .restore_source_version(original, "bad", window, cx)
+                .is_err());
             assert!(r.save_source(cx));
         });
         // Typed at byte zero: after the BOM (#1093).
@@ -5534,10 +5532,9 @@ mod tests {
         assert!(versions.versions.iter().any(|v| v.text == edited));
         std::fs::write(root.join("note.md"), "external").unwrap();
         reader.update_in(visual, |r, window, cx| {
-            assert!(
-                r.restore_source_version(original, &edited, window, cx)
-                    .is_err()
-            );
+            assert!(r
+                .restore_source_version(original, &edited, window, cx)
+                .is_err());
         });
         assert_eq!(
             std::fs::read_to_string(root.join("note.md")).unwrap(),
@@ -6758,16 +6755,14 @@ mod tests {
         visual.run_until_parked();
         reader.update_in(visual, |reader, _, cx| {
             assert_eq!(reader.vault_root, first);
-            assert!(
-                reader
-                    .pane
-                    .editing
-                    .as_ref()
-                    .unwrap()
-                    .conflict
-                    .disk()
-                    .is_some()
-            );
+            assert!(reader
+                .pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .conflict
+                .disk()
+                .is_some());
             assert!(!reader.save_source(cx));
             assert_eq!(
                 std::fs::read_to_string(first.join("note.md")).unwrap(),
@@ -6899,16 +6894,14 @@ mod tests {
         visual.run_until_parked();
         reader.update_in(visual, |reader, window, cx| {
             assert_eq!(reader.pane.current_rel, "first.md");
-            assert!(
-                reader
-                    .pane
-                    .editing
-                    .as_ref()
-                    .unwrap()
-                    .conflict
-                    .disk()
-                    .is_some()
-            );
+            assert!(reader
+                .pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .conflict
+                .disk()
+                .is_some());
             assert!(!reader.save_source(cx));
             std::fs::write(root.join("first.md"), "external v2").unwrap();
             assert!(!reader.save_source(cx));
@@ -6987,17 +6980,15 @@ mod tests {
             assert!(reader.pane.note_source.contains("Second"));
             assert!(!reader.pane.note_source.contains("recover me"));
         });
-        assert!(
-            std::fs::read_dir(directory.join("state/editor-drafts"))
-                .unwrap()
-                .flatten()
-                .any(|entry| {
-                    entry.path().extension().is_some_and(|ext| ext == "json")
-                        && std::fs::read_to_string(entry.path())
-                            .unwrap()
-                            .contains("recover meSecond")
-                })
-        );
+        assert!(std::fs::read_dir(directory.join("state/editor-drafts"))
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry.path().extension().is_some_and(|ext| ext == "json")
+                    && std::fs::read_to_string(entry.path())
+                        .unwrap()
+                        .contains("recover meSecond")
+            }));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -7100,17 +7091,15 @@ mod tests {
                 "visible Read TextView prepared from canonical snapshot, got {status:?}"
             );
         });
-        assert!(
-            std::fs::read_dir(directory.join("state/editor-drafts"))
-                .unwrap()
-                .flatten()
-                .any(|entry| {
-                    entry.path().extension().is_some_and(|ext| ext == "json")
-                        && std::fs::read_to_string(entry.path())
-                            .unwrap()
-                            .contains("unsaved draft")
-                })
-        );
+        assert!(std::fs::read_dir(directory.join("state/editor-drafts"))
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry.path().extension().is_some_and(|ext| ext == "json")
+                    && std::fs::read_to_string(entry.path())
+                        .unwrap()
+                        .contains("unsaved draft")
+            }));
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[gpui::test]
@@ -7172,15 +7161,14 @@ mod tests {
         });
         reference_visual.run_until_parked();
         reference.read_with(reference_visual, |r, _| {
-            assert!(
-                !r.pane
-                    .editing
-                    .as_ref()
-                    .unwrap()
-                    .live_preview
-                    .completed_navigation_bytes()
-                    .is_empty()
-            );
+            assert!(!r
+                .pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .live_preview
+                .completed_navigation_bytes()
+                .is_empty());
         });
         let input = reference.read_with(reference_visual, |r, _| {
             r.pane.editing.as_ref().unwrap().input.clone()
@@ -7193,13 +7181,12 @@ mod tests {
             okilum_core::link_rewrite::Preview::prepare(&root, "start.md", "New/renamed.md")
                 .unwrap();
         source.update_in(source_visual, |r, window, cx| {
-            assert!(
-                r.apply_link_move(&preview, window, cx)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("unsaved edits")
-            )
+            assert!(r
+                .apply_link_move(&preview, window, cx)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("unsaved edits"))
         });
         assert!(root.join("start.md").exists());
         assert!(!root.join("New/renamed.md").exists());
@@ -7294,18 +7281,16 @@ mod tests {
             assert_eq!(editing.input.read(cx).value().as_ref(), "edited [[start]]");
             assert!(!editing.store.dirty());
             assert_eq!(r.sidebar.pinned, ["start.md"]);
-            assert!(
-                r.sidebar
-                    .recent
-                    .iter()
-                    .any(|(path, time)| path == "start.md" && *time == 123)
-            );
-            assert!(
-                !r.sidebar
-                    .recent
-                    .iter()
-                    .any(|(path, _)| path == "New/renamed.md")
-            );
+            assert!(r
+                .sidebar
+                .recent
+                .iter()
+                .any(|(path, time)| path == "start.md" && *time == 123));
+            assert!(!r
+                .sidebar
+                .recent
+                .iter()
+                .any(|(path, _)| path == "New/renamed.md"));
             assert_eq!(
                 r.tree_revealed, "ref.md",
                 "reloaded current note is revealed"
