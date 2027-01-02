@@ -16,8 +16,6 @@ use okilum_shell_kit::reader_side_panel::{
 };
 
 pub(super) use okilum_shell_kit::reader_side_panel::cache_panels;
-#[cfg(any(test, feature = "reader-test-support"))]
-pub(crate) use okilum_shell_kit::reader_side_panel::set_cache_in_tests;
 
 pub(crate) struct SidePanel {
     reader: WeakEntity<Reader>,

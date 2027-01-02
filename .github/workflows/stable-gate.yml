@@ -1,11 +1,17 @@
+# Stable (main) merge admission: PR title/body must cite owner approval or a
+# stable regression fix. Forgejo workflows deliberately avoid pull_request
+# triggers (release admission); this gate runs on GitHub where PR checks live.
 name: stable-gate
 on:
   pull_request:
     branches: [main]
     types: [opened, edited, synchronize, reopened]
+permissions:
+  contents: read
 jobs:
   check:
-    runs-on: light
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Require owner approval link or stable fix
         env:

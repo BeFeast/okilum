@@ -411,7 +411,7 @@ impl PaneReader {
     /// What the window shows, both panes together.
     pub fn shown_notice(&self, visual: &mut VisualTestContext) -> Option<String> {
         self.entity.read_with(visual, |r, _| {
-            reader_toast::notice_text(&[
+            okilum_shell_kit::reader_toast::notice_text(&[
                 r.link_notice.clone(),
                 r.split
                     .as_ref()

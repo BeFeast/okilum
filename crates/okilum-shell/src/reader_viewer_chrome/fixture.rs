@@ -79,14 +79,14 @@ pub struct CachedPanels(());
 
 impl CachedPanels {
     pub fn on() -> Self {
-        crate::reader_side_panel::set_cache_in_tests(true);
+        okilum_shell_kit::reader_side_panel::set_cache_in_tests(true);
         Self(())
     }
 }
 
 impl Drop for CachedPanels {
     fn drop(&mut self) {
-        crate::reader_side_panel::set_cache_in_tests(false);
+        okilum_shell_kit::reader_side_panel::set_cache_in_tests(false);
     }
 }
 

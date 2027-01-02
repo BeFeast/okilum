@@ -186,7 +186,9 @@ impl Reader {
         self.pane.navigation.flash = Some((block, serial));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(deep_link::FLASH_DURATION).await;
+            cx.background_executor()
+                .timer(deep_link::FLASH_DURATION)
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if deep_link::flash_matches_serial(this.pane.navigation.flash, serial) {
                     this.pane.navigation.flash = None;
