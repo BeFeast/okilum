@@ -20,6 +20,10 @@ import urllib.request
 REPOSITORY = 'BeFeast/okilum'
 WORKFLOWS = {'linux': 'linux-release.yml', 'macos': 'macos-release.yml',
              'windows': 'windows-diagnostic.yml'}
+# Branch protection on Forgejo main requires `stable-gate / check (pull_request)`.
+# This is the sole Forgejo workflow with a pull_request trigger: one metadata-only
+# job (no checkout, no release dispatch). Every other workflow must stay PR-free.
+FORGEJO_STABLE_POLICY_WORKFLOW = 'stable-gate.yml'
 # Source-pinned certification contexts. Stable requires shell-full on its exact
 # candidate; Beta never reads either of them.
 REQUIRED = ('fast / check (workflow_dispatch)', 'fast / shell-full (workflow_dispatch)')

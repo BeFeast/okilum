@@ -615,6 +615,33 @@ class WorkflowContract(unittest.TestCase):
     def load(self, path):
         return yaml.load((ROOT / path).read_text(), Loader=yaml.BaseLoader)
 
+    def assert_metadata_only_pr_policy(self, data):
+        """Forgejo's required Stable policy workflow; cannot enqueue release jobs."""
+        self.assertEqual(data['name'], 'stable-gate')
+        self.assertEqual(set(data.get('on', {})), {'pull_request'})
+        trigger = data['on']['pull_request']
+        self.assertEqual(trigger['branches'], ['main'])
+        self.assertEqual(trigger['types'], ['opened', 'edited', 'synchronize', 'reopened'])
+        self.assertNotIn('permissions', data)
+        self.assertNotIn('concurrency', data)
+        self.assertEqual(set(data['jobs']), {'check'})
+        job = data['jobs']['check']
+        self.assertEqual(job['runs-on'], 'light')
+        self.assertNotIn('needs', job)
+        self.assertEqual(len(job['steps']), 1)
+        step = job['steps'][0]
+        self.assertNotIn('uses', step)
+        self.assertEqual(set(step['env']), {'PR_BODY', 'PR_TITLE'})
+        self.assertIn('github.event.pull_request', step['env']['PR_BODY'])
+        self.assertIn('github.event.pull_request', step['env']['PR_TITLE'])
+        blob = yaml.dump(data)
+        self.assertNotIn('checkout', blob.lower())
+        self.assertNotIn('secrets.', blob)
+        self.assertNotIn('hourly_beta', blob)
+        self.assertNotIn('workflow_dispatch', blob)
+        self.assertNotIn('-release', blob)
+        self.assertNotIn('actions/', blob)
+
     def test_main_retains_full_certification_without_pr_triggers(self):
         data = self.load('.forgejo/workflows/fast.yml')
         self.assertEqual(set(data['on']), {'schedule', 'workflow_dispatch'})
@@ -685,11 +712,19 @@ class WorkflowContract(unittest.TestCase):
             self.assertEqual(report['steps'][-1]['env']['JOB_RESULTS'], '${{ toJSON(needs) }}')
 
     def test_no_forgejo_workflow_can_enqueue_pr_jobs(self):
-        for path in (ROOT / '.forgejo/workflows').glob('*.y*ml'):
+        policy = hourly.FORGEJO_STABLE_POLICY_WORKFLOW
+        policy_present = False
+        for path in sorted((ROOT / '.forgejo/workflows').glob('*.y*ml')):
             with self.subTest(workflow=path.name):
-                events = self.load(path.relative_to(ROOT)).get('on', {})
+                data = self.load(path.relative_to(ROOT))
+                events = data.get('on', {})
+                if path.name == policy:
+                    policy_present = True
+                    self.assert_metadata_only_pr_policy(data)
+                    continue
                 self.assertNotIn('pull_request', events)
                 self.assertNotIn('pull_request_target', events)
+        self.assertTrue(policy_present, policy)
         jobs = self.load('.forgejo/workflows/fast.yml')['jobs']
         self.assertNotIn('if', jobs['shell-full'])
         self.assertEqual(jobs['sync-source-sharing']['if'], "inputs.certification_source == ''")
