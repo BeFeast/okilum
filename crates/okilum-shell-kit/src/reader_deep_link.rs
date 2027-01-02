@@ -303,19 +303,28 @@ mod tests {
             route_open_link(true, true, &Position::default()),
             OpenLinkRoute::SameEditingNote(EditorLandingAction::None)
         );
-        assert_eq!(route_open_link(true, false, &line), OpenLinkRoute::SwitchEditingNote);
+        assert_eq!(
+            route_open_link(true, false, &line),
+            OpenLinkRoute::SwitchEditingNote
+        );
     }
 
     #[test]
     fn route_first_link_handles_bare_direct_and_restored_editor() {
-        assert_eq!(route_first_link("a.md", &Position::default(), true), FirstLinkRoute::Noop);
+        assert_eq!(
+            route_first_link("a.md", &Position::default(), true),
+            FirstLinkRoute::Noop
+        );
 
         let pos = Position {
             line: Some(4),
             column: Some(2),
             ..Default::default()
         };
-        assert_eq!(route_first_link("a.md", &pos, false), FirstLinkRoute::OpenLink);
+        assert_eq!(
+            route_first_link("a.md", &pos, false),
+            FirstLinkRoute::OpenLink
+        );
         assert_eq!(
             route_first_link("a.md", &pos, true),
             FirstLinkRoute::DeferRestoredEditor(EditLanding {
@@ -331,7 +340,10 @@ mod tests {
     #[test]
     fn take_prepared_and_restored_edit_landings_respect_generation_and_rel() {
         let mut pending = Some(EditLanding::for_created_note(7, "notes/a.md"));
-        assert_eq!(take_prepared_edit_landing(&mut pending, 6, false, "notes/a.md"), None);
+        assert_eq!(
+            take_prepared_edit_landing(&mut pending, 6, false, "notes/a.md"),
+            None
+        );
         assert!(pending.is_some());
 
         let taken = take_prepared_edit_landing(&mut pending, 7, false, "notes/a.md");
@@ -339,7 +351,10 @@ mod tests {
         assert!(pending.is_none());
 
         let mut mismatch = Some(EditLanding::for_created_note(9, "notes/a.md"));
-        assert_eq!(take_prepared_edit_landing(&mut mismatch, 9, false, "notes/b.md"), None);
+        assert_eq!(
+            take_prepared_edit_landing(&mut mismatch, 9, false, "notes/b.md"),
+            None
+        );
         assert!(mismatch.is_none());
 
         let mut restored = Some(EditLanding::for_link(
@@ -351,7 +366,10 @@ mod tests {
             },
         ));
         let landing = take_restored_edit_landing(&mut restored, "notes/a.md").unwrap();
-        assert_eq!(landing.action(), EditorLandingAction::Notice(FRAGMENT_IN_EDITOR));
+        assert_eq!(
+            landing.action(),
+            EditorLandingAction::Notice(FRAGMENT_IN_EDITOR)
+        );
         assert!(restored.is_none());
     }
 

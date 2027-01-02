@@ -4,8 +4,6 @@
 //! receipt live in `okilum_shell_platform::reader_toast` (epic #3241).
 use super::*;
 use gpui_component::{notification::Notification, WindowExt};
-#[cfg(any(test, feature = "reader-test-support"))]
-pub(super) use okilum_shell_kit::reader_toast::notice_text;
 pub(super) use okilum_shell_kit::reader_toast::{
     clear_window_notice, recovery_message, recovery_offer_key, Notice, ToastKey, ToastState,
     FOLDER_NOTICE, NOTE_WATCHER_NOTICE, SEARCH_NOTICE, WATCHER_NOTICE,

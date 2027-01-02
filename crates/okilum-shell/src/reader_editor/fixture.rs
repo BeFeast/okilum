@@ -82,7 +82,7 @@ pub fn fail_next_autosave_copy() {
 }
 
 pub fn set_panel_cache(cached: bool) {
-    crate::reader_side_panel::set_cache_in_tests(cached);
+    okilum_shell_kit::reader_side_panel::set_cache_in_tests(cached);
 }
 
 pub fn record_closes_with_drawn_controls(state: &std::path::Path, cx: &mut App) {

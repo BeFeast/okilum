@@ -20,7 +20,7 @@ impl ReaderView<'_> {
         self.reader.link_click_notice.as_ref()
     }
     pub fn persistent_notice_text(&self) -> Option<String> {
-        super::notice_text(&[
+        okilum_shell_kit::reader_toast::notice_text(&[
             self.reader.link_notice.clone(),
             self.reader
                 .split
