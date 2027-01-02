@@ -3436,6 +3436,7 @@ impl Reader {
             Ok(()) => {
                 self.pane.editing = None;
                 self.resume_code_presentation(cx);
+                self.restore_read_from_canonical_snapshot(cx);
                 self.ui_state.source_mode = false;
                 self.ui_state.read_chosen = Some(self.pane.current_rel.clone());
                 self.ui_state.auto_edit = false;
@@ -3450,6 +3451,56 @@ impl Reader {
             }
         }
         cx.notify();
+    }
+
+    /// Materialize the Read view from the last accepted canonical snapshot when
+    /// a Source-only open parks back to Read (e.g. after a failed Save on a
+    /// deleted file), without rereading from disk (#4675, PR #4677).
+    fn restore_read_from_canonical_snapshot(&mut self, cx: &mut Context<Self>) {
+        if self.pane.use_html
+            || self.pane.file_preview.is_some()
+            || !self.pane.note_source.is_empty()
+        {
+            return;
+        }
+        let Some(canonical) = self.pane.note_canonical_source.clone() else {
+            return;
+        };
+        if canonical.is_empty() {
+            return;
+        }
+        let doc = okilum_core::render::reader_document_from_source(
+            &self.vault,
+            &self.pane.current_rel,
+            &canonical,
+        );
+        let rendered = doc.rendered;
+        let original_body = doc.original_body;
+        let identities = doc.links;
+        self.invalidate_links();
+        self.pane.link_presentations = Arc::default();
+        self.pane.link_original_source = Some(Arc::from(original_body.as_str()));
+        self.pane.link_rendered_source = Some(Arc::from(rendered.as_str()));
+        self.pane.link_identities = Arc::new(identities);
+        let configured = reader_plugins(
+            self.vault_root.clone(),
+            TextView::new(&self.pane.content),
+            cx.entity().downgrade(),
+            self.sel_format,
+            self.pane.link_presentations.clone(),
+            &self.pane.link_identities,
+            self.agent_document_enabled(cx),
+        );
+        self.pane.content.update(cx, |s, cx| {
+            configured.prepare_state(s, cx);
+            s.set_search_query("", cx);
+            s.set_text_with_source(&rendered, Some(SharedString::from(original_body)), cx);
+        });
+        self.pane.outline = note_outline(&rendered);
+        self.outline_list
+            .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
+        self.pane.note_source = rendered;
+        self.refresh_link_preparation(cx);
     }
     /// #1296: scroll the new editor to the Reader's top block and start the
     /// caret there, so typing stays in view; a restored selection (#1095)
@@ -6937,6 +6988,117 @@ mod tests {
                     && std::fs::read_to_string(entry.path())
                         .unwrap()
                         .contains("recover meSecond")
+            }));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// #4675 / PR #4677: Parking a Source-only opened note after a failed Save
+    /// on a deleted file must restore the visible Read document and its link
+    /// identities from the last accepted canonical snapshot without rereading
+    /// from disk, while keeping the recovery notice and draft intact.
+    #[gpui::test]
+    async fn park_source_restores_linked_reader_from_canonical_snapshot_after_delete(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::test_init(cx);
+            bind_keys(cx);
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "okilum-park-linked-restore-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(directory.join("notes")).unwrap();
+        let root = directory.join("notes").canonicalize().unwrap();
+        std::fs::write(root.join("first.md"), "# First\n\nTarget note.\n").unwrap();
+        std::fs::write(
+            root.join("linked.md"),
+            "# Linked\n\nSee [[first]] in restored Read.\n",
+        )
+        .unwrap();
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let r = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        vault: Some(root.clone()),
+                        open_path: Some(root.join("first.md")),
+                        index_dir: Some(directory.join("index")),
+                        session_directory: Some(directory.join("state")),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(r.clone());
+            Root::new(r, window, cx)
+        });
+        let reader = reader.unwrap();
+        visual.run_until_parked();
+        reader.update_in(visual, |reader, window, cx| {
+            reader.toggle_source(window, cx);
+            assert!(reader.pane.editing.is_some());
+            reader.open_note("linked.md", None, window, cx);
+        });
+        visual.run_until_parked();
+        reader.update_in(visual, |reader, window, cx| {
+            assert_eq!(reader.pane.current_rel, "linked.md");
+            assert!(reader.pane.editing.is_some(), "opened directly in Source");
+            reader
+                .pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .input
+                .clone()
+                .update(cx, |input, cx| {
+                    input.replace_text_in_range(Some(0..0), "unsaved draft\n", window, cx);
+                });
+        });
+        visual.run_until_parked();
+        std::fs::remove_file(root.join("linked.md")).unwrap();
+        reader.update_in(visual, |reader, window, cx| {
+            assert!(!reader.save_source(cx));
+            assert!(reader.pane.editing.as_ref().unwrap().save_failed);
+            reader.park_source(window, cx);
+            assert!(reader.pane.editing.is_none());
+            assert!(
+                reader.pane.note_source.contains("restored Read"),
+                "Read note_source restored from canonical snapshot, got {:?}",
+                reader.pane.note_source
+            );
+            assert!(!reader.pane.note_source.contains("unsaved draft"));
+            assert!(
+                !reader.pane.link_identities.is_empty(),
+                "link identities restored for linked note"
+            );
+            assert!(
+                reader
+                    .link_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Draft kept in recovery")),
+                "recovery notice preserved, got {:?}",
+                reader.link_notice
+            );
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        reader.read_with(visual, |reader, cx| {
+            let status = reader.pane.content.read(cx).preparation_status();
+            assert!(
+                status.as_ref().is_some_and(|s| s.is_ok()),
+                "visible Read TextView prepared from canonical snapshot, got {status:?}"
+            );
+        });
+        assert!(std::fs::read_dir(directory.join("state/editor-drafts"))
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry.path().extension().is_some_and(|ext| ext == "json")
+                    && std::fs::read_to_string(entry.path())
+                        .unwrap()
+                        .contains("unsaved draft")
             }));
         std::fs::remove_dir_all(directory).unwrap();
     }

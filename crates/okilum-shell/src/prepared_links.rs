@@ -232,7 +232,18 @@ impl Reader {
             .then(|| self.outside_notes.clone())
             .flatten();
         let rel = rel.to_owned();
+        let fallback_rel = rel.clone();
         let html = self.pane.use_html;
+        let source_only = self.ui_state.source_mode
+            && !self.read_only
+            && !html
+            && location.0.is_none()
+            && location.1.is_none()
+            && landing.is_none()
+            && !Path::new(&rel).is_absolute()
+            && rel.to_ascii_lowercase().ends_with(".md")
+            && !okilum_core::excalidraw::is_drawing(&rel)
+            && rel != okilum_core::ai_digest::VIEW_PATH;
         let landing_line = match &landing {
             Some(Landing::Line(line)) => Some(*line),
             _ => None,
@@ -312,6 +323,9 @@ impl Reader {
                         })?;
                         let document = if html && !Path::new(&rel).is_absolute() {
                             PreparedDocument::html(&vault, &rel, None)
+                        } else if source_only {
+                            okilum_core::render::source_only_document(&vault, &rel)
+                                .map(|document| document.into())
                         } else {
                             okilum_core::render::reader_document(&vault, &rel).map(|document| {
                                 document.into()
@@ -443,6 +457,15 @@ impl Reader {
                         // Keep navigation and rename keys in the navigator.
                         if tree_had_focus {
                             this.tree_focus.focus(window, cx);
+                        }
+                        if source_only && this.pane.editing.is_none() {
+                            this.prepare_link_document(
+                                &fallback_rel,
+                                Landing::Top,
+                                None,
+                                window,
+                                cx,
+                            );
                         }
                     } else {
                         // #2817: the Settings default opens a note in Edit.
