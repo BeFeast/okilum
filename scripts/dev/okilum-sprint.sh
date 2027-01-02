@@ -1468,7 +1468,8 @@ resolve_target_app() {
     fi
     app="$default_app"
     # Keep default_app if an interrupted swap left a validated backup for it.
-    if [[ ! -e $app ]] && ! has_validated_recovery_backup "$default_app" &&
+    # A broken link there is refused below, not replaced by the legacy app.
+    if [[ ! -e $app && ! -L $app ]] && ! has_validated_recovery_backup "$default_app" &&
           [[ -e $legacy_app/Contents && -w ${legacy_app%/*} && -w $legacy_app ]]; then
         app=$legacy_app
     fi

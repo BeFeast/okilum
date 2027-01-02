@@ -1740,7 +1740,8 @@ case "$*" in
     'rev-parse --show-toplevel') pwd ;;
     'rev-parse --path-format=absolute --git-common-dir') echo "$HOME/checkout/.git" ;;
     'rev-parse HEAD') cat "$HOME/sha" ;;
-    archive*) cat "$HOME/tools.tar" ;;
+    # tar may stop at the end marker before cat has written the padding (SIGPIPE).
+    archive*) cat "$HOME/tools.tar" || [[ $? == 141 ]] ;;
 esac
 ''',
                 'machine-lease': '''
@@ -2650,6 +2651,32 @@ exec {shlex.quote(sys.executable)} "$@"
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertIn(f'APP={installed}\n', result.stdout)
                 else:
+                    self.assertEqual(result.returncode, 41, result.stdout + result.stderr)
+                    self.assertIn('Refusing symlink target', result.stderr)
+
+    def test_broken_link_at_the_install_path_is_refused_instead_of_using_legacy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            home = state / 'home'
+            root = state / 'sprint'
+            root.mkdir()
+            legacy = self.make_bundle(state / 'system/Okilum.app', build='90')
+            review = self.make_bundle(home / 'work/qa/bundle/Okilum.app', build='110')
+            installed = home / 'Applications/Okilum.app'
+            installed.parent.mkdir(parents=True)
+            installed.symlink_to(state / 'missing/Okilum.app')
+            row = f'printf "%s %s %s\\n" 4242 {os.getuid()} {shlex.quote(str(review / "Contents/MacOS/okilum"))}\n'
+            for running in ('', row):
+                with self.subTest(running=bool(running)):
+                    result = self.run_helpers(
+                        state,
+                        f'HOME={shlex.quote(str(home))}\n'
+                        f'root={shlex.quote(str(root))}\n'
+                        f'legacy_app={shlex.quote(str(legacy))}\n'
+                        'resolve_target_app || exit 41\n'
+                        'printf "APP=%s\\n" "$app"\n',
+                        mocks={'ps': '#!/bin/bash\n' + (running or 'exit 0\n')},
+                    )
                     self.assertEqual(result.returncode, 41, result.stdout + result.stderr)
                     self.assertIn('Refusing symlink target', result.stderr)
 
